@@ -17,13 +17,20 @@
 //! or worse, a dev server silently hopping to another port while everything configured against
 //! the real one breaks. A busy port fails the run naming its holder; `--kill-ports` kills the
 //! holders and proceeds.
+//!
+//! Each git worktree is its own instance (`flow::instance`): a linked worktree's slot shifts every
+//! declared port and the tunnel's, each process gets `PORT` plus the rendered `[dev] env`, and with
+//! `[dev] proxy` set the instance is served at `<name>.<project>.localhost` through `midas proxy`.
 
+use crate::cmd::proxy;
 use crate::core::exit::{CliError, CliResult};
 use crate::core::Ctx;
 use crate::flow::config::{pscale_branch_from_git, FlowConfig};
+use crate::flow::instance::{self, Instance, TemplateVars};
 use crate::manifest::{DevProcess, Manifest};
 use notify::Watcher;
 use procgroup::Group;
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, IsTerminal};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -51,9 +58,25 @@ pub fn run(ctx: &Ctx, only: Vec<String>, no_watch: bool, kill_ports: bool) -> Cl
         }
     };
 
+    let branch = crate::proc::capture(
+        "git",
+        &["-C", &root.to_string_lossy(), "branch", "--show-current"],
+    )
+    .unwrap_or_default();
+    let (inst, project) = resolve_instance(ctx, &root, branch.trim())?;
+    let mut cfg = FlowConfig::from_manifest(&manifest);
+    cfg.port = inst.port(cfg.port);
+    if inst.slot > 0 {
+        ctx.out.step(format!(
+            "instance {} — slot {}, ports +{}",
+            inst.name,
+            inst.slot,
+            inst.offset()
+        ));
+    }
+
     // Build the run list: the tunnel (if enabled) first, then the configured processes.
     let mut procs: Vec<DevProcess> = Vec::new();
-    let cfg = FlowConfig::from_manifest(&manifest);
     let mut tunnel_port: Option<u16> = None;
     if manifest.dev.tunnel {
         let branch = tunnel_branch(ctx, &manifest, &cfg);
@@ -70,10 +93,27 @@ pub fn run(ctx: &Ctx, only: Vec<String>, no_watch: bool, kill_ports: bool) -> Cl
             cwd: None,
             watch: Vec::new(),
             port: Some(cfg.port),
+            env: BTreeMap::new(),
         });
         tunnel_port = Some(cfg.port);
     }
-    procs.extend(manifest.dev.processes.iter().cloned());
+    procs.extend(manifest.dev.processes.iter().cloned().map(|mut p| {
+        p.port = p.port.map(|port| inst.port(port));
+        p
+    }));
+    // Every declared port, before the `only` filter: `{port.api}` must resolve while running `web`.
+    let ports: BTreeMap<String, u16> = procs
+        .iter()
+        .filter_map(|p| p.port.map(|port| (p.name.clone(), port)))
+        .collect();
+    let proxy_target = match &manifest.dev.proxy {
+        Some(name) => Some(*ports.get(name).ok_or_else(|| {
+            CliError::usage(format!(
+                "[dev] proxy = {name:?} names no process with a `port`"
+            ))
+        })?),
+        None => None,
+    };
     if no_watch {
         for p in &mut procs {
             p.watch.clear();
@@ -95,11 +135,48 @@ pub fn run(ctx: &Ctx, only: Vec<String>, no_watch: bool, kill_ports: bool) -> Cl
     // started yet. Project leftovers are how an undeclared `port` still gets reclaimed:
     // midian-style manifests list `api` without `port = 8080`, and a previous `midas`
     // that died hard leaves `target/debug/server` orphaned on 8080.
-    ensure_ports_free(ctx, &procs, kill_ports, &root)?;
+    let others = other_worktrees(&root);
+    ensure_ports_free(ctx, &procs, kill_ports, &root, &others)?;
 
     // Preflight: a JS process whose deps aren't installed dies with `vite: command not found` (127).
     // Install them once, up front, so `midas dev` works straight after `midas touch project`.
     ensure_js_deps(ctx, &procs, &root)?;
+
+    // The `.localhost` front door. A proxy that can't start (port 80 taken by something else) is a
+    // warning, not a failure: the host still resolves to loopback, just on the process's own port.
+    let host = inst.host(&project);
+    let mut route: Option<proxy::Route> = None;
+    let url = match proxy_target {
+        Some(target) => match proxy::ensure_running() {
+            Ok(proxy_port) => {
+                route = Some(proxy::Route {
+                    host: host.clone(),
+                    port: target,
+                    pid: std::process::id(),
+                    root: root.clone(),
+                });
+                proxy::url_for(&host, proxy_port)
+            }
+            Err(e) => {
+                ctx.out.warn(format!(
+                    "proxy unavailable ({e}) — serving {host} on :{target} directly"
+                ));
+                format!("http://{host}:{target}")
+            }
+        },
+        None => String::new(),
+    };
+    let envs = process_envs(&manifest, &procs, &inst, &ports, &url, &host)?;
+    if let Some(r) = &route {
+        if let Err(e) = proxy::register(r.clone()) {
+            ctx.out
+                .warn(format!("could not register {host} with the proxy: {e}"));
+            route = None;
+        }
+    }
+    if !url.is_empty() {
+        ctx.out.success(format!("serving {url}"));
+    }
 
     let color = !ctx.global.no_color
         && std::env::var_os("NO_COLOR").is_none()
@@ -107,13 +184,13 @@ pub fn run(ctx: &Ctx, only: Vec<String>, no_watch: bool, kill_ports: bool) -> Cl
 
     let mut migrate_failure: Option<String> = None;
     let isolated = {
-        let gb = crate::proc::capture("git", &["branch", "--show-current"]).unwrap_or_default();
-        let gb = gb.trim();
+        let gb = branch.trim();
         !gb.is_empty() && crate::flow::pscale::is_data_isolated(&cfg, gb)
     };
     let width = procs.iter().map(|p| p.name.len()).max().unwrap_or(3);
 
-    // Ctrl-C just flips the flag; the main loop owns teardown (no killing in signal context).
+    // Ctrl-C, SIGTERM and SIGHUP (a closed terminal) just flip the flag; the main loop owns
+    // teardown, so the process groups never outlive `midas dev` (no killing in signal context).
     let shutdown = Arc::new(AtomicBool::new(false));
     {
         let s = shutdown.clone();
@@ -132,7 +209,7 @@ pub fn run(ctx: &Ctx, only: Vec<String>, no_watch: bool, kill_ports: bool) -> Cl
 
     for (i, p) in procs.iter().enumerate() {
         let prefix = make_prefix(&p.name, width, COLORS[i % COLORS.len()], color);
-        let mut child = spawn(p, &root)
+        let mut child = spawn(p, &root, &envs[i])
             .map_err(|e| CliError::tool(anyhow::anyhow!("spawn {:?}: {e}", p.name)))?;
         group.register(&child);
 
@@ -176,7 +253,7 @@ pub fn run(ctx: &Ctx, only: Vec<String>, no_watch: bool, kill_ports: bool) -> Cl
                     if manifest.dev.migrate {
                         if isolated {
                             if let Err(e) =
-                                crate::cmd::migrate::apply_pending(ctx, &manifest, &root)
+                                crate::cmd::migrate::apply_pending(ctx, &cfg, &root, inst.slot > 0)
                             {
                                 ctx.out.warn(format!("migrate failed: {e}"));
                                 migrate_failure = Some(e.to_string());
@@ -255,7 +332,7 @@ pub fn run(ctx: &Ctx, only: Vec<String>, no_watch: bool, kill_ports: bool) -> Cl
             ctx.out.step(format!("{name} changed — restarting"));
             procgroup::kill_tree(child);
             group.unregister(child.id());
-            match spawn(&procs[idx], &root) {
+            match spawn(&procs[idx], &root, &envs[idx]) {
                 Ok(mut next) => {
                     group.register(&next);
                     if let Some(out) = next.stdout.take() {
@@ -281,10 +358,109 @@ pub fn run(ctx: &Ctx, only: Vec<String>, no_watch: bool, kill_ports: bool) -> Cl
         ctx.out.warn(format!("migrate failed earlier: {msg}"));
     }
     group.teardown(&mut children);
+    if let Some(r) = &route {
+        let _ = proxy::unregister(&r.host, r.pid);
+    }
     for r in readers {
         let _ = r.join();
     }
     Ok(())
+}
+
+/// This checkout's instance and the repo's project name. Outside git, the root is slot 0.
+fn resolve_instance(ctx: &Ctx, root: &Path, branch: &str) -> Result<(Instance, String), CliError> {
+    match instance::Repo::at(root) {
+        Ok(repo) => {
+            let (inst, added) = repo.current(branch).map_err(CliError::tool)?;
+            if added {
+                ctx.out.info(format!(
+                    "registered this worktree as instance {:?} (slot {})",
+                    inst.name, inst.slot
+                ));
+            }
+            Ok((inst, repo.project()))
+        }
+        Err(_) => {
+            let project = root
+                .file_name()
+                .map(|n| crate::flow::config::slugify(&n.to_string_lossy()).replace('_', "-"))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "project".into());
+            let inst = Instance {
+                name: project.clone(),
+                slot: 0,
+                path: root.to_path_buf(),
+                branch: branch.to_string(),
+            };
+            Ok((inst, project))
+        }
+    }
+}
+
+/// Env for each process, in `procs` order: `MIDAS_INSTANCE`/`MIDAS_SLOT`, `PORT` when declared,
+/// then `[dev] env`, then the process's own `env` (later wins). The tunnel gets only the first two.
+fn process_envs(
+    manifest: &Manifest,
+    procs: &[DevProcess],
+    inst: &Instance,
+    ports: &BTreeMap<String, u16>,
+    url: &str,
+    host: &str,
+) -> Result<Vec<Vec<(String, String)>>, CliError> {
+    let vars = TemplateVars {
+        ports: ports.clone(),
+        url: url.to_string(),
+        host: host.to_string(),
+        name: inst.name.clone(),
+        slot: inst.slot,
+    };
+    procs
+        .iter()
+        .map(|p| {
+            let mut env = vec![
+                ("MIDAS_INSTANCE".to_string(), inst.name.clone()),
+                ("MIDAS_SLOT".to_string(), inst.slot.to_string()),
+            ];
+            if p.name == "db" && p.cwd.is_none() && p.cmd.starts_with("pscale connect") {
+                return Ok(env);
+            }
+            if let Some(port) = p.port {
+                env.push(("PORT".into(), port.to_string()));
+            }
+            for (k, v) in manifest.dev.env.iter().chain(p.env.iter()) {
+                let value = instance::render(v, &vars)
+                    .map_err(|e| CliError::usage(format!("[dev] env {k} ({}): {e}", p.name)))?;
+                env.push((k.clone(), value));
+            }
+            Ok(env)
+        })
+        .collect()
+}
+
+/// Every other checkout of this repo. Their processes are not this instance's leftovers, even
+/// when a worktree sits inside this one (`.claude/worktrees/…`).
+fn other_worktrees(root: &Path) -> Vec<PathBuf> {
+    let Ok(out) = crate::proc::capture(
+        "git",
+        &[
+            "-C",
+            &root.to_string_lossy(),
+            "worktree",
+            "list",
+            "--porcelain",
+        ],
+    ) else {
+        return Vec::new();
+    };
+    let me = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    out.lines()
+        .filter_map(|l| l.strip_prefix("worktree "))
+        .map(|p| {
+            let p = PathBuf::from(p);
+            p.canonicalize().unwrap_or(p)
+        })
+        .filter(|p| *p != me)
+        .collect()
 }
 
 /// Resolve the tunnel branch: explicit override, else the paired branch for the current git branch
@@ -361,7 +537,13 @@ fn ensure_js_deps(ctx: &Ctx, procs: &[DevProcess], root: &Path) -> CliResult {
 /// free port while everything configured against the declared one (ORIGIN, callback URLs)
 /// keeps pointing at the stale listener. With `kill`, the holders get the TERM → grace →
 /// KILL ladder and the run proceeds once each port frees up.
-fn ensure_ports_free(ctx: &Ctx, procs: &[DevProcess], kill: bool, root: &Path) -> CliResult {
+fn ensure_ports_free(
+    ctx: &Ctx,
+    procs: &[DevProcess],
+    kill: bool,
+    root: &Path,
+    others: &[PathBuf],
+) -> CliResult {
     /// One busy port's holders as `(pid, command)`; command may be empty when unresolvable.
     type Holders = Vec<(u32, String)>;
     let mut busy: Vec<(String, u16, Holders)> = Vec::new();
@@ -374,7 +556,7 @@ fn ensure_ports_free(ctx: &Ctx, procs: &[DevProcess], kill: bool, root: &Path) -
     // Orphans from a previous `midas` (PPID 1, cwd/exe still under this repo) are invisible
     // to the declared-port walk when `port` was omitted — which is how midian ships today.
     let explicit_cwds = explicit_process_cwds(procs, root);
-    for (port, holders) in ports::project_listeners(root, &explicit_cwds) {
+    for (port, holders) in ports::project_listeners(root, &explicit_cwds, others) {
         if busy.iter().any(|(_, p, _)| *p == port) {
             continue;
         }
@@ -530,12 +712,13 @@ fn make_watcher(
     Ok(Some(watcher))
 }
 
-fn spawn(p: &DevProcess, root: &Path) -> std::io::Result<Child> {
+fn spawn(p: &DevProcess, root: &Path, env: &[(String, String)]) -> std::io::Result<Child> {
     let dir: PathBuf = match &p.cwd {
         Some(c) => root.join(c),
         None => root.to_path_buf(),
     };
     let mut cmd = shell(&p.cmd);
+    cmd.envs(env.iter().map(|(k, v)| (k, v)));
     cmd.current_dir(&dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -641,10 +824,11 @@ mod ports {
     pub fn project_listeners(
         root: &Path,
         explicit_cwds: &[PathBuf],
+        others: &[PathBuf],
     ) -> Vec<(u16, Vec<(u32, String)>)> {
         let mut by_port: BTreeMap<u16, Vec<(u32, String)>> = BTreeMap::new();
         for (port, pid, cmd) in all_listeners() {
-            if !is_project_leftover(pid, &cmd, root, explicit_cwds) {
+            if !is_project_leftover(pid, &cmd, root, explicit_cwds, others) {
                 continue;
             }
             let entry = by_port.entry(port).or_default();
@@ -660,8 +844,16 @@ mod ports {
         cwd_of_impl(pid)
     }
 
-    fn is_project_leftover(pid: u32, cmd: &str, root: &Path, explicit_cwds: &[PathBuf]) -> bool {
-        if exe_of(pid).is_some_and(|e| is_rust_target(&e) && under_root(&e, root)) {
+    fn is_project_leftover(
+        pid: u32,
+        cmd: &str,
+        root: &Path,
+        explicit_cwds: &[PathBuf],
+        others: &[PathBuf],
+    ) -> bool {
+        // Under this checkout, and not under another worktree nested inside it.
+        let mine = |p: &Path| under_root(p, root) && !others.iter().any(|o| under_root(p, o));
+        if exe_of(pid).is_some_and(|e| is_rust_target(&e) && mine(&e)) {
             return true;
         }
         let Some(cwd) = cwd_of_impl(pid) else {
@@ -670,8 +862,8 @@ mod ports {
         match cmd {
             // Vite is `node` in lsof; require an explicit process cwd (`app/web`) so a
             // repo-root `prettierd` is not treated as a leftover.
-            "node" => matches_explicit_cwd(&cwd, explicit_cwds),
-            "vite" | "bun" | "pscale" | "server" => under_root(&cwd, root),
+            "node" => matches_explicit_cwd(&cwd, explicit_cwds) && mine(&cwd),
+            "vite" | "bun" | "pscale" | "server" => mine(&cwd),
             _ => false,
         }
     }

@@ -47,7 +47,15 @@ enum Commands {
         #[arg(long)]
         kill_ports: bool,
     },
-    /// Release / branch flow: start · isolate · rebase · ship · tag · end · status · clean.
+    /// Serve `<instance>.<project>.localhost` for every running `midas dev` (started on demand by
+    /// `midas dev` when `[dev] proxy` is set).
+    Proxy {
+        /// Port to listen on (default: $MIDAS_PROXY_PORT, else 80).
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Release / branch flow: start · isolate · rebase · ship · tag · end · status · clean ·
+    /// instances · env.
     Flow {
         #[command(subcommand)]
         cmd: FlowCmd,
@@ -164,6 +172,7 @@ fn main() {
             no_watch,
             kill_ports,
         } => cmd::dev::run(&ctx, only, no_watch, kill_ports),
+        Commands::Proxy { port } => cmd::proxy::run(&ctx, port),
         Commands::Flow { cmd } => {
             let start = manifest::resolve_root(&ctx.global)?;
             let manifest = Manifest::find(&start)?.map(|(m, _)| m).unwrap_or_default();
