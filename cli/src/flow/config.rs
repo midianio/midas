@@ -20,6 +20,8 @@ pub struct FlowConfig {
     pub region: String,
     pub port: u16,
     pub api_env_local: String,
+    /// Where `midas flow env pull` writes the Vercel Development env (repo-relative).
+    pub env_file: String,
     pub env_marker: String,
     /// Bases that are intentional promotions (not wrong-base). A PR already targeting
     /// one of these is left alone; `--promote` / `--base` must name one of these.
@@ -38,6 +40,7 @@ impl Default for FlowConfig {
             region: "us-east".into(),
             port: 3309,
             api_env_local: "app/api/.env.local".into(),
+            env_file: ".env.local".into(),
             env_marker: "midas".into(),
             promotion_bases: Vec::new(),
             overlap_drafts: true,
@@ -57,6 +60,7 @@ impl FlowConfig {
             region: f.pscale_region.clone().unwrap_or(d.region),
             port: f.tunnel_port.unwrap_or(d.port),
             api_env_local: f.api_env_local.clone().unwrap_or(d.api_env_local),
+            env_file: f.env_file.clone().unwrap_or(d.env_file),
             env_marker: f.env_marker.clone().unwrap_or(d.env_marker),
             promotion_bases: f.promotion_bases.clone(),
             overlap_drafts: f.overlap_drafts.unwrap_or(d.overlap_drafts),
@@ -87,8 +91,13 @@ impl FlowConfig {
     pub fn migrate_url(&self) -> String {
         match std::env::var("MYSQL_DATABASE_URL") {
             Ok(dsn) if !dsn.trim().is_empty() => normalize_mysql_dsn(&dsn),
-            _ => format!("mysql://root@127.0.0.1:{}/{}", self.port, self.db),
+            _ => self.tunnel_url(),
         }
+    }
+
+    /// `mysql://root@127.0.0.1:PORT/DB` — the `[flow]` tunnel, ignoring the environment.
+    pub fn tunnel_url(&self) -> String {
+        format!("mysql://root@127.0.0.1:{}/{}", self.port, self.db)
     }
 }
 

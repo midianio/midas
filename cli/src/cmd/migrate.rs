@@ -67,9 +67,14 @@ pub fn run(ctx: &Ctx, cmd: MigrateCmd) -> CliResult {
 
 /// Apply pending migrations as part of `midas dev` (after the tunnel is up, before the app starts).
 /// Prints a concise line through `ctx.out`; callers decide whether to abort on failure.
-pub fn apply_pending(ctx: &Ctx, manifest: &Manifest, root: &Path) -> CliResult {
-    let cfg = FlowConfig::from_manifest(manifest);
-    let url = resolve_url(&cfg)?;
+/// `midas dev`'s pre-start migrate. A worktree instance passes its own tunnel URL, because the
+/// shell's `MYSQL_DATABASE_URL` (if any) points at the main checkout's tunnel.
+pub fn apply_pending(ctx: &Ctx, cfg: &FlowConfig, root: &Path, tunnel_only: bool) -> CliResult {
+    let url = if tunnel_only {
+        cfg.tunnel_url()
+    } else {
+        resolve_url(cfg)?
+    };
     let report = block_on(migrate::apply(&url, root)).map_err(to_cli_err)?;
     print_adopted(ctx, &report);
     if report.newly_applied.is_empty() {
