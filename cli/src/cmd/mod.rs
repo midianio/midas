@@ -9,6 +9,7 @@ pub mod explain;
 pub mod flow;
 pub mod migrate;
 pub mod new;
+pub mod proxy;
 pub mod sync;
 pub mod templates;
 pub mod touch;
