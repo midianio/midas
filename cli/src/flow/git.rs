@@ -57,6 +57,46 @@ pub fn checkout_new_from(branch: &str, base_ref: &str) -> Result<()> {
     inherit("git", &["checkout", "--no-track", "-b", branch, base_ref])
 }
 
+/// `git worktree add --no-track -b <branch> <path> <base>`, run from `main` so it works from any
+/// checkout of the repo.
+pub fn worktree_add(
+    main: &std::path::Path,
+    path: &std::path::Path,
+    branch: &str,
+    base: &str,
+) -> Result<()> {
+    let main = main.to_string_lossy();
+    let path = path.to_string_lossy();
+    // Captured: git prints "HEAD is now at …" on stdout, which is reserved for data (CLI-0003).
+    capture(
+        "git",
+        &[
+            "-C",
+            &main,
+            "worktree",
+            "add",
+            "--no-track",
+            "-b",
+            branch,
+            &path,
+            base,
+        ],
+    )
+    .map(|_| ())
+}
+
+pub fn worktree_remove(main: &std::path::Path, path: &std::path::Path) -> Result<()> {
+    let main = main.to_string_lossy();
+    let path = path.to_string_lossy();
+    capture("git", &["-C", &main, "worktree", "remove", &path]).map(|_| ())
+}
+
+/// `git status --porcelain` is empty for the checkout at `dir`.
+pub fn is_clean_at(dir: &std::path::Path) -> Result<bool> {
+    let dir = dir.to_string_lossy();
+    Ok(capture("git", &["-C", &dir, "status", "--porcelain"])?.is_empty())
+}
+
 pub fn rebase_onto(trunk: &str) -> Result<()> {
     inherit("git", &["rebase", &format!("origin/{trunk}")])
 }

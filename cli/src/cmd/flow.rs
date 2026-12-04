@@ -8,6 +8,10 @@
 //! `isolate` attaches a seeded paired pscale branch mid-work when you opted out at start.
 //! `clean` is the janitor: it prunes local feature branches whose PR merged, plus their paired
 //! pscale branches.
+//!
+//! `start --worktree` cuts the branch into its own git worktree instead of switching this checkout,
+//! and registers it as a parallel `midas dev` instance (`flow::instance`). `instances` lists them,
+//! `env pull` fills a checkout's env from Vercel Development, and `end <name>` removes one.
 
 use crate::core::exit::{CliError, CliResult};
 use crate::core::{prompt_line, Ctx};
@@ -15,6 +19,7 @@ use crate::flow::config::{
     pscale_branch_from_git, slugify, valid_branch_type, validate_slug, BRANCH_TYPES,
 };
 use crate::flow::docs::{date_only_conflict, is_canon_ref_path, ResolvedDocDate};
+use crate::flow::instance::{self, Instance, Repo};
 use crate::flow::pr::{
     classify_overlap, intended_base, retarget_decision, should_warn_overlap, Overlap,
     RetargetDecision,
@@ -24,7 +29,7 @@ use crate::manifest::Manifest;
 use clap::Subcommand;
 use serde_json::json;
 use std::io::IsTerminal;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Subcommand)]
 pub enum FlowCmd {
@@ -40,6 +45,13 @@ pub enum FlowCmd {
         /// Force git-only (no paired pscale branch)
         #[arg(long)]
         no_data: bool,
+        /// Create the branch in a new git worktree (a parallel `midas dev` instance) instead of
+        /// switching this checkout. Default path: `../<project>-<slug>`.
+        #[arg(long)]
+        worktree: bool,
+        /// Where to put the worktree (with --worktree).
+        #[arg(long, requires = "worktree")]
+        path: Option<PathBuf>,
     },
     /// Attach a seeded paired pscale branch to the current git branch (mid-work schema escape hatch).
     Isolate,
@@ -83,11 +95,22 @@ pub enum FlowCmd {
         #[arg(long)]
         message: Option<String>,
     },
-    /// Switch back to the parent branch; optionally delete the paired pscale branch.
+    /// Switch back to the trunk, or — in a worktree instance, or given its name — remove that
+    /// worktree (the git branch is kept). Optionally delete the paired pscale branch.
     End {
+        /// Worktree instance to remove (default: the one you are in, if any).
+        name: Option<String>,
         /// Also delete the paired pscale branch (destructive — its data is gone).
         #[arg(long, alias = "force")]
         delete_data: bool,
+    },
+    /// List this repo's dev instances: the main checkout plus each worktree, with ports and URL.
+    #[command(visible_alias = "ls")]
+    Instances,
+    /// Local env files.
+    Env {
+        #[command(subcommand)]
+        cmd: EnvCmd,
     },
     /// Print the active branch / paired pscale-branch state (--json for scripting).
     Status,
@@ -97,6 +120,13 @@ pub enum FlowCmd {
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+#[derive(Subcommand)]
+pub enum EnvCmd {
+    /// Pull the Vercel Development env into `[flow] env_file` (default `.env.local`) for this
+    /// checkout. Development only; links a worktree to the main checkout's Vercel project.
+    Pull,
 }
 
 const PR_TEMPLATE: &str = "## What\n- %s\n\n## Why\n-\n\n## Test plan\n- [ ] ran locally\n- [ ] tested on mobile viewport (if UI)\n- [ ] type-check + lint pass\n";
@@ -109,7 +139,20 @@ pub fn run(ctx: &Ctx, manifest: &Manifest, cmd: FlowCmd) -> CliResult {
             slug,
             with_data,
             no_data,
-        } => start(ctx, &cfg, branch_type, slug, with_data, no_data),
+            worktree,
+            path,
+        } => start(
+            ctx,
+            &cfg,
+            StartOpts {
+                branch_type,
+                slug,
+                with_data,
+                no_data,
+                worktree,
+                path,
+            },
+        ),
         FlowCmd::Isolate => isolate(ctx, &cfg),
         FlowCmd::Rebase { resolve_doc_dates } => rebase(ctx, &cfg, resolve_doc_dates),
         FlowCmd::Ship {
@@ -134,7 +177,9 @@ pub fn run(ctx: &Ctx, manifest: &Manifest, cmd: FlowCmd) -> CliResult {
             },
         ),
         FlowCmd::Tag { version, message } => tag(ctx, &cfg, version, message),
-        FlowCmd::End { delete_data } => end(ctx, &cfg, delete_data),
+        FlowCmd::End { name, delete_data } => end(ctx, &cfg, name, delete_data),
+        FlowCmd::Instances => instances(ctx, &cfg, manifest),
+        FlowCmd::Env { cmd: EnvCmd::Pull } => env_pull(ctx, &cfg),
         FlowCmd::Status => status(ctx, &cfg),
         FlowCmd::Clean { dry_run } => clean(ctx, &cfg, dry_run),
     }
@@ -151,16 +196,27 @@ fn resolve_data_isolation(ctx: &Ctx, with_data: bool, no_data: bool) -> Result<b
     }
 }
 
-fn start(
-    ctx: &Ctx,
-    cfg: &FlowConfig,
+struct StartOpts {
     branch_type: Option<String>,
     slug: Option<String>,
     with_data: bool,
     no_data: bool,
-) -> CliResult {
+    worktree: bool,
+    path: Option<PathBuf>,
+}
+
+fn start(ctx: &Ctx, cfg: &FlowConfig, opts: StartOpts) -> CliResult {
+    let StartOpts {
+        branch_type,
+        slug,
+        with_data,
+        no_data,
+        worktree,
+        path,
+    } = opts;
     git::ensure_repo()?;
-    if !git::is_clean()? {
+    // A new worktree leaves this checkout untouched, so its state doesn't matter.
+    if !worktree && !git::is_clean()? {
         return Err(CliError::expected(
             "worktree is dirty — commit or stash before starting a new branch",
         ));
@@ -209,6 +265,13 @@ fn start(
         cfg.parent.clone()
     };
 
+    // Resolve the worktree before touching pscale, so a bad name or path costs nothing.
+    let target = if worktree {
+        Some(plan_worktree(&slug, path)?)
+    } else {
+        None
+    };
+
     ctx.out.banner(format!("Starting {git_branch}"));
 
     if isolated {
@@ -224,13 +287,27 @@ fn start(
             .hint("mid-work: `midas flow isolate` attaches one later");
     }
 
-    ctx.out.step(format!("git fetch origin {}", cfg.parent));
-    git::fetch_branch(&cfg.parent)?;
-    ctx.out.step(format!(
-        "git checkout -b {git_branch} origin/{}",
-        cfg.parent
-    ));
-    git::checkout_new_from(&git_branch, &format!("origin/{}", cfg.parent))?;
+    // Branches come off the trunk; `parent` names the pscale branch, which can differ.
+    ctx.out.step(format!("git fetch origin {}", cfg.trunk));
+    git::fetch_branch(&cfg.trunk)?;
+    let base = format!("origin/{}", cfg.trunk);
+
+    if let Some((repo, path)) = target {
+        return start_worktree(
+            ctx,
+            cfg,
+            &repo,
+            &path,
+            &slug,
+            &git_branch,
+            &base,
+            &pscale_branch,
+            isolated,
+        );
+    }
+
+    ctx.out.step(format!("git checkout -b {git_branch} {base}"));
+    git::checkout_new_from(&git_branch, &base)?;
 
     env::write_api_env_local(cfg)?;
 
@@ -240,6 +317,113 @@ fn start(
     ctx.out.data(
         &json!({ "gitBranch": &git_branch, "pscaleBranch": &pscale_branch, "dataIsolated": isolated }),
         |_| git_branch.clone(),
+    );
+    Ok(())
+}
+
+/// Where `start --worktree` will put the new checkout, refusing a taken name or an existing path.
+fn plan_worktree(slug: &str, path: Option<PathBuf>) -> Result<(Repo, PathBuf), CliError> {
+    let cwd = std::env::current_dir().map_err(CliError::tool)?;
+    let repo = Repo::at(&cwd).map_err(CliError::tool)?;
+    let mut reg = repo.load().map_err(CliError::tool)?;
+    if !reg.prune_missing().is_empty() {
+        repo.save(&reg).map_err(CliError::tool)?;
+    }
+    if reg.find(slug).is_some() {
+        return Err(CliError::expected(format!(
+            "an instance named {slug:?} already exists — `midas flow instances` lists them"
+        )));
+    }
+    let path = match path {
+        Some(p) if p.is_absolute() => p,
+        Some(p) => cwd.join(p),
+        None => repo
+            .main_worktree
+            .parent()
+            .unwrap_or(&repo.main_worktree)
+            .join(format!("{}-{slug}", repo.project())),
+    };
+    if path.exists() {
+        return Err(CliError::expected(format!(
+            "{} already exists — pass --path to put the worktree elsewhere",
+            path.display()
+        )));
+    }
+    Ok((repo, path))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_worktree(
+    ctx: &Ctx,
+    cfg: &FlowConfig,
+    repo: &Repo,
+    path: &Path,
+    slug: &str,
+    git_branch: &str,
+    base: &str,
+    pscale_branch: &str,
+    isolated: bool,
+) -> CliResult {
+    ctx.out.step(format!(
+        "git worktree add -b {git_branch} {} {base}",
+        path.display()
+    ));
+    git::worktree_add(&repo.main_worktree, path, git_branch, base)?;
+
+    let mut reg = repo.load().map_err(CliError::tool)?;
+    let inst = reg
+        .add(slug, path, git_branch)
+        .map_err(|e| CliError::expected(e.to_string()))?;
+    repo.save(&reg).map_err(CliError::tool)?;
+
+    let mut wcfg = cfg.clone();
+    wcfg.port = inst.port(cfg.port);
+    env::write_api_env_in(&wcfg, &inst.path)?;
+
+    // Best effort: a missing CLI or login shouldn't strand a worktree that already exists.
+    let env_pulled = match env::vercel_pull(&wcfg, &inst.path, &repo.main_worktree) {
+        Ok(file) => {
+            ctx.out.step(format!(
+                "pulled Vercel Development env → {}",
+                file.display()
+            ));
+            true
+        }
+        Err(e) => {
+            ctx.out.warn(format!("env not pulled: {e}"));
+            ctx.out.hint(format!(
+                "then run `midas flow env pull` in {}",
+                inst.path.display()
+            ));
+            false
+        }
+    };
+
+    let host = inst.host(&repo.project());
+    ctx.out.success(format!(
+        "worktree {} ready — instance {:?}, slot {}",
+        inst.path.display(),
+        inst.name,
+        inst.slot
+    ));
+    ctx.out.info(format!(
+        "cd {} && midas dev   # serves http://{host}",
+        inst.path.display()
+    ));
+    ctx.out.data(
+        &json!({
+            "gitBranch": git_branch,
+            "pscaleBranch": pscale_branch,
+            "dataIsolated": isolated,
+            "worktree": {
+                "name": inst.name,
+                "slot": inst.slot,
+                "path": inst.path,
+                "host": host,
+                "envPulled": env_pulled,
+            },
+        }),
+        |_| inst.path.display().to_string(),
     );
     Ok(())
 }
@@ -995,8 +1179,35 @@ fn status(ctx: &Ctx, cfg: &FlowConfig) -> CliResult {
 /// also delete the paired pscale branch derived from the current git branch (if it exists). The
 /// branch name is derived from git, and `pscale::delete_branch` refuses `main`/`dev`/parent, so a
 /// stray `--delete-data` on a non-feature branch can't delete a shared branch.
-fn end(ctx: &Ctx, cfg: &FlowConfig, delete_data: bool) -> CliResult {
+fn end(ctx: &Ctx, cfg: &FlowConfig, name: Option<String>, delete_data: bool) -> CliResult {
     git::ensure_repo()?;
+    let repo =
+        Repo::at(&std::env::current_dir().map_err(CliError::tool)?).map_err(CliError::tool)?;
+    let reg = repo.load().map_err(CliError::tool)?;
+    let target = match &name {
+        Some(n) => Some(reg.find(n).cloned().ok_or_else(|| {
+            CliError::expected(format!(
+                "no worktree instance named {n:?} — `midas flow instances` lists them"
+            ))
+        })?),
+        None if !repo.is_main() => Some(
+            reg.instances
+                .iter()
+                .find(|i| i.path == repo.toplevel)
+                .cloned()
+                .unwrap_or_else(|| Instance {
+                    name: String::new(),
+                    slot: 0,
+                    path: repo.toplevel.clone(),
+                    branch: git::current_branch().unwrap_or_default(),
+                }),
+        ),
+        None => None,
+    };
+    if let Some(inst) = target {
+        return end_worktree(ctx, cfg, &repo, inst, delete_data);
+    }
+
     let git_branch = git::current_branch()?;
     if !is_feature_branch(&git_branch) {
         ctx.out.info("no active feature branch");
@@ -1004,8 +1215,8 @@ fn end(ctx: &Ctx, cfg: &FlowConfig, delete_data: bool) -> CliResult {
     }
     let pscale_branch = pscale_branch_from_git(&git_branch);
 
-    ctx.out.step(format!("git checkout {}", cfg.parent));
-    git::checkout(&cfg.parent)?;
+    ctx.out.step(format!("git checkout {}", cfg.trunk));
+    git::checkout(&cfg.trunk)?;
 
     if delete_data {
         pscale::ensure_auth()?;
@@ -1025,6 +1236,169 @@ fn end(ctx: &Ctx, cfg: &FlowConfig, delete_data: bool) -> CliResult {
 
     env::clear_api_env_local(cfg)?;
     ctx.out.success("done");
+    Ok(())
+}
+
+/// Remove a worktree instance: refuse while it has uncommitted work or a running `midas dev`, then
+/// `git worktree remove` and free its slot. The git branch stays for `flow ship` / `flow clean`.
+fn end_worktree(
+    ctx: &Ctx,
+    cfg: &FlowConfig,
+    repo: &Repo,
+    inst: Instance,
+    delete_data: bool,
+) -> CliResult {
+    let shown = inst.path.display().to_string();
+    if inst.path.exists() && !git::is_clean_at(&inst.path)? {
+        return Err(CliError::expected(format!(
+            "{shown} has uncommitted changes — commit, stash or discard them first"
+        )));
+    }
+    if crate::cmd::proxy::routes()
+        .iter()
+        .any(|r| instance::canon(&r.root) == inst.path)
+    {
+        return Err(CliError::expected(format!(
+            "`midas dev` is still running in {shown} — stop it first"
+        )));
+    }
+    ctx.out.banner(format!("Removing worktree {shown}"));
+
+    let pscale_branch = pscale_branch_from_git(&inst.branch);
+    let has_branch =
+        crate::flow::config::valid_branch_type(inst.branch.split('/').next().unwrap_or_default());
+    if delete_data && has_branch {
+        pscale::ensure_auth()?;
+        if pscale::branch_exists(cfg, &pscale_branch) {
+            ctx.out
+                .step(format!("pscale branch delete {} {}", cfg.db, pscale_branch));
+            pscale::delete_branch(cfg, &pscale_branch)?;
+        }
+    }
+
+    if inst.path.exists() {
+        ctx.out.step(format!("git worktree remove {shown}"));
+        git::worktree_remove(&repo.main_worktree, &inst.path)?;
+    }
+    let mut reg = repo.load().map_err(CliError::tool)?;
+    reg.instances.retain(|i| i.path != inst.path);
+    repo.save(&reg).map_err(CliError::tool)?;
+
+    ctx.out.success(format!("removed {shown}"));
+    if !inst.branch.is_empty() {
+        ctx.out.hint(format!(
+            "branch {} is kept — `midas flow clean` prunes it once merged",
+            inst.branch
+        ));
+    }
+    if repo.toplevel == inst.path {
+        ctx.out.hint(format!("cd {}", repo.main_worktree.display()));
+    }
+    ctx.out.data(
+        &json!({ "removed": inst.path, "name": inst.name, "branch": inst.branch }),
+        |_| format!("removed {shown}"),
+    );
+    Ok(())
+}
+
+/// The main checkout plus every registered worktree, with each one's shifted ports and, when its
+/// `midas dev` has a proxy route, its URL.
+fn instances(ctx: &Ctx, cfg: &FlowConfig, manifest: &Manifest) -> CliResult {
+    git::ensure_repo()?;
+    let repo =
+        Repo::at(&std::env::current_dir().map_err(CliError::tool)?).map_err(CliError::tool)?;
+    let mut reg = repo.load().map_err(CliError::tool)?;
+    if !reg.prune_missing().is_empty() {
+        repo.save(&reg).map_err(CliError::tool)?;
+    }
+    let project = repo.project();
+    let routes = crate::cmd::proxy::routes();
+    let proxy_port = crate::cmd::proxy::proxy_port();
+
+    let mut all = vec![repo.main_instance()];
+    all[0].branch = crate::proc::capture(
+        "git",
+        &[
+            "-C",
+            &repo.main_worktree.to_string_lossy(),
+            "branch",
+            "--show-current",
+        ],
+    )
+    .unwrap_or_default();
+    all.extend(reg.instances.iter().cloned());
+
+    let rows: Vec<serde_json::Value> = all
+        .iter()
+        .map(|i| {
+            let mut ports = serde_json::Map::new();
+            if manifest.dev.tunnel {
+                ports.insert("db".into(), json!(i.port(cfg.port)));
+            }
+            for p in &manifest.dev.processes {
+                if let Some(port) = p.port {
+                    ports.insert(p.name.clone(), json!(i.port(port)));
+                }
+            }
+            let host = i.host(&project);
+            let running = routes.iter().any(|r| r.host == host);
+            json!({
+                "name": i.name,
+                "slot": i.slot,
+                "path": i.path,
+                "branch": i.branch,
+                "host": host,
+                "url": running.then(|| crate::cmd::proxy::url_for(&host, proxy_port)),
+                "running": running,
+                "ports": ports,
+            })
+        })
+        .collect();
+
+    ctx.out.data(&json!(rows), |_| {
+        rows.iter()
+            .map(|r| {
+                let ports = r["ports"]
+                    .as_object()
+                    .map(|m| {
+                        m.iter()
+                            .map(|(k, v)| format!("{k}:{v}"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+                format!(
+                    "{:>2}  {:<20} {:<32} {}  {}",
+                    r["slot"],
+                    r["name"].as_str().unwrap_or_default(),
+                    r["url"].as_str().unwrap_or("(not running)"),
+                    ports,
+                    r["path"].as_str().unwrap_or_default(),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    Ok(())
+}
+
+/// `flow env pull` for the checkout you're in. A worktree's managed DB block gets its own port.
+fn env_pull(ctx: &Ctx, cfg: &FlowConfig) -> CliResult {
+    git::ensure_repo()?;
+    let repo =
+        Repo::at(&std::env::current_dir().map_err(CliError::tool)?).map_err(CliError::tool)?;
+    let branch = git::current_branch().unwrap_or_default();
+    let (inst, _) = repo.current(&branch).map_err(CliError::tool)?;
+    let mut wcfg = cfg.clone();
+    wcfg.port = inst.port(cfg.port);
+    let file = env::vercel_pull(&wcfg, &repo.toplevel, &repo.main_worktree)
+        .map_err(|e| CliError::expected(e.to_string()))?;
+    ctx.out
+        .success(format!("Vercel Development env → {}", file.display()));
+    ctx.out.data(
+        &json!({ "file": file, "environment": "development" }),
+        |_| file.display().to_string(),
+    );
     Ok(())
 }
 
