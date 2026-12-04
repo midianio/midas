@@ -19,7 +19,7 @@ use crate::flow::config::{
     pscale_branch_from_git, slugify, valid_branch_type, validate_slug, BRANCH_TYPES,
 };
 use crate::flow::docs::{date_only_conflict, is_canon_ref_path, ResolvedDocDate};
-use crate::flow::instance::{Instance, Repo};
+use crate::flow::instance::{self, Instance, Repo};
 use crate::flow::pr::{
     classify_overlap, intended_base, retarget_decision, should_warn_overlap, Overlap,
     RetargetDecision,
@@ -1256,7 +1256,7 @@ fn end_worktree(
     }
     if crate::cmd::proxy::routes()
         .iter()
-        .any(|r| r.root.canonicalize().unwrap_or_else(|_| r.root.clone()) == inst.path)
+        .any(|r| instance::canon(&r.root) == inst.path)
     {
         return Err(CliError::expected(format!(
             "`midas dev` is still running in {shown} — stop it first"

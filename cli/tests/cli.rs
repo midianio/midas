@@ -3465,10 +3465,15 @@ fn flow_worktree_instance_lifecycle() {
 #[test]
 fn dev_in_worktree_shifts_ports_and_renders_env() {
     let (web, api) = (free_port(), free_port());
+    let (echo, idle) = if cfg!(windows) {
+        ("echo PORT=%PORT% API=%API_URL% SLOT=%MIDAS_SLOT%", "rem")
+    } else {
+        ("echo PORT=$PORT API=$API_URL SLOT=$MIDAS_SLOT", "true")
+    };
     let (tmp, root, _origin) = instance_repo(&format!(
         "[dev]\nprocesses = [\n\
-         {{ name = \"web\", cmd = \"echo PORT=$PORT API=$API_URL SLOT=$MIDAS_SLOT\", port = {web} }},\n\
-         {{ name = \"api\", cmd = \"true\", port = {api} }},\n]\n\
+         {{ name = \"web\", cmd = \"{echo}\", port = {web} }},\n\
+         {{ name = \"api\", cmd = \"{idle}\", port = {api} }},\n]\n\
          [dev.env]\nAPI_URL = \"http://127.0.0.1:{{port.api}}\"\n"
     ));
     let home = tmp.path().join("home");

@@ -200,32 +200,52 @@ pub fn run(ctx: &Ctx, port: Option<u16>) -> CliResult {
         .build()
         .map_err(CliError::tool)?;
     rt.block_on(async move {
-        let listener = bind(port).await.map_err(|e| {
+        let listeners = bind(port).await.map_err(|e| {
             CliError::tool(anyhow::anyhow!(
                 "bind :{port}: {e} — pass --port (or set MIDAS_PROXY_PORT) to use another"
             ))
         })?;
         ctx.out
             .info(format!("midas proxy on :{port} (loopback clients only)"));
-        loop {
-            let Ok((sock, peer)) = listener.accept().await else {
-                continue;
-            };
-            if !is_loopback(peer.ip()) {
-                drop(sock);
-                continue;
-            }
-            tokio::spawn(serve(sock));
+        let loops: Vec<_> = listeners
+            .into_iter()
+            .map(|l| tokio::spawn(accept(l)))
+            .collect();
+        for l in loops {
+            let _ = l.await;
         }
+        Ok(())
     })
 }
 
-/// Dual-stack wildcard first (covers `127.0.0.1` and `::1`), then IPv4 only. Wildcard rather than
-/// loopback because that is what the OS lets a non-root user bind below 1024.
-async fn bind(port: u16) -> std::io::Result<tokio::net::TcpListener> {
-    match tokio::net::TcpListener::bind(("::", port)).await {
-        Ok(l) => Ok(l),
-        Err(_) => tokio::net::TcpListener::bind(("0.0.0.0", port)).await,
+async fn accept(listener: tokio::net::TcpListener) {
+    loop {
+        let Ok((sock, peer)) = listener.accept().await else {
+            continue;
+        };
+        if !is_loopback(peer.ip()) {
+            drop(sock);
+            continue;
+        }
+        tokio::spawn(serve(sock));
+    }
+}
+
+/// Both wildcards, kept wherever they bind: `[::]` is dual-stack on macOS and Linux (the IPv4 bind
+/// then fails and is dropped) but IPv6-only on Windows. Wildcard because that is what the OS lets a
+/// non-root user bind below 1024.
+async fn bind(port: u16) -> std::io::Result<Vec<tokio::net::TcpListener>> {
+    let mut bound = Vec::new();
+    let mut last_err = None;
+    for addr in ["::", "0.0.0.0"] {
+        match tokio::net::TcpListener::bind((addr, port)).await {
+            Ok(l) => bound.push(l),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    match (bound.is_empty(), last_err) {
+        (true, Some(e)) => Err(e),
+        _ => Ok(bound),
     }
 }
 

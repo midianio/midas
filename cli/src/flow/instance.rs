@@ -219,8 +219,20 @@ pub fn default_name(project: &str, path: &Path, branch: &str) -> String {
     }
 }
 
-fn canon(p: &Path) -> PathBuf {
-    p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
+/// Canonical path without Windows' `\\?\` verbatim prefix, which git cannot take as an argument.
+pub fn canon(p: &Path) -> PathBuf {
+    strip_verbatim(p.canonicalize().unwrap_or_else(|_| p.to_path_buf()))
+}
+
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    let Some(s) = p.to_str() else { return p };
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p
+    }
 }
 
 /// Values the `[dev] env` templates may reference.
@@ -367,5 +379,18 @@ mod tests {
         assert!(render("{port.web}", &v).is_err());
         assert!(render("{url", &v).is_err());
         assert!(render("x}", &v).is_err());
+    }
+
+    #[test]
+    fn strip_verbatim_drops_windows_prefixes() {
+        assert_eq!(
+            strip_verbatim(r"\\?\C:\a\b".into()),
+            PathBuf::from(r"C:\a\b")
+        );
+        assert_eq!(
+            strip_verbatim(r"\\?\UNC\srv\share".into()),
+            PathBuf::from(r"\\srv\share")
+        );
+        assert_eq!(strip_verbatim("/tmp/x".into()), PathBuf::from("/tmp/x"));
     }
 }
