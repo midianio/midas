@@ -38,14 +38,15 @@ agent-runnable contract is enforced once, centrally, not re-implemented per comm
 
 | Command | Key flags | stdout (`--json`) | Exit | Status |
 | --- | --- | --- | --- | --- |
-| `midas flow <verb>` | start·sync·ship·tag·end·status | per-subcommand | 0 / 1 / 2 | **shipped** |
+| `midas flow <verb>` | start·rebase·ship·tag·end·status·clean·instances·env pull; `start --worktree [--path]`, `end <name> [--delete-data]` | per-subcommand (`start --worktree` adds `worktree{name,slot,path,host,envPulled}`) | 0 / 1 / 2 / 3 | **shipped** |
 | `midas check` | `--changed`, `--base` | `{version, root, mechanical:{…}, semantic:{delegated,…}}` | 0 / 2 / 3 | **shipped** (mechanical) |
 | `midas sync` | `--check` | files touched + block version | 0 / 2 | **shipped** |
 | `midas doctor` | — | env diagnosis | 0 / 2 | **shipped** |
 | `midas touch state\|migration\|component\|module <name>` | `--dir`, `--ui`, `--no-wire`, `--force` | stamped file paths (+ `pub mod` wiring for `module`) | 0 / 2 / 3 | **shipped** |
 | `midas touch handler\|pane …` | kind-specific | stamped file paths | 0 / 3 | next |
 | `midas touch project <name>` | `--profile`, `--dir`, `--force` | created project file list | 0 / 2 / 3 | **shipped** (incl. `rust-service` + `svelte-app` skeletons) |
-| `midas dev [names…]` | (globals only) | streamed prefixed process output | 0 / 1 / 3 | **shipped** (concurrent runner + pscale tunnel; auto-migrate when isolated; `[dev]` in midas.toml) |
+| `midas dev [names…]` | (globals only) | streamed prefixed process output | 0 / 1 / 3 | **shipped** (concurrent runner + pscale tunnel; auto-migrate when isolated; `[dev]` in midas.toml; in a linked worktree runs as that instance on shifted ports with `[dev.env]` rendered; teardown on Ctrl-C/SIGTERM/SIGHUP) |
+| `midas proxy` | `--port` (default 80, or `MIDAS_PROXY_PORT`) | logs only | 0 / 1 | **shipped** (routes `<name>.<project>.localhost` to each running instance; `midas dev` starts it when `[dev] proxy` is set) |
 | `midas migrate [apply\|status]` | `--force` on apply | `{newly_applied, states[]}` | 0 / 1 / 2 / 3 | **shipped** (forward-only runner over the local tunnel; apply requires isolation unless `--force`; OPS-0008/0009) |
 | `midas setup` / `teardown` | `--no-db` / `--yes` | bootstrapped / torn down | 0 / 1 | later |
 | `midas gen types` | `--out` | written path | 0 / 1 | deferred |
@@ -92,10 +93,15 @@ tunnel_port   = 3309
 
 [dev]                      # `midas dev` — concurrent process runner (+ optional pscale tunnel)
 tunnel  = true             # raise the pscale tunnel first (migrate = false to skip auto-migrations)
+proxy   = "web"            # serve this process at http://<project>.localhost (<name>.<project>.localhost per worktree)
 processes = [
-  { name = "api", cmd = "cargo run", cwd = "app/api" },
-  { name = "web", cmd = "bun run dev", cwd = "app/web" },
+  { name = "api", cmd = "cargo run", cwd = "app/api", port = 8080 },
+  { name = "web", cmd = "bun run dev", cwd = "app/web", port = 5173 },
 ]
+
+[dev.env]                  # set on every process over its .env files; ports are this instance's (+10 per slot)
+BACKEND_URL = "http://127.0.0.1:{port.api}"   # also {port.db} (tunnel), {url}, {host}, {name}, {slot}; `{{` is a literal brace
+PUBLIC_URL  = "{url}"
 
 [deviations]               # ledgered escape hatches: convention id → reason
 "FE-0004" = "web-only — no Capacitor adapter switch"
