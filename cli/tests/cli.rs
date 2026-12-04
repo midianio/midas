@@ -4,7 +4,7 @@
 use assert_cmd::Command;
 use predicates::prelude::*;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn midas() -> Command {
     Command::cargo_bin("midas").unwrap()
@@ -2454,6 +2454,15 @@ fn canon_ref(root: &Path, slug: &str, sources: &str, reviewed: &str) {
     );
 }
 
+/// Canonical path without Windows' `\\?\` prefix, which git rejects (mirrors `instance::canon`).
+fn canon(p: &Path) -> PathBuf {
+    let c = p.canonicalize().unwrap();
+    match c.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) => PathBuf::from(rest),
+        None => c,
+    }
+}
+
 fn git(dir: &Path, args: &[&str], when: Option<&str>) {
     let mut cmd = std::process::Command::new("git");
     cmd.arg("-C").arg(dir).args(args);
@@ -3333,7 +3342,7 @@ fn free_port() -> u16 {
 /// `<tmp>/proj` with `main` pushed to a bare origin, so default worktrees land in `<tmp>`.
 fn instance_repo(dev: &str) -> (tempfile::TempDir, std::path::PathBuf, tempfile::TempDir) {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap().join("proj");
+    let root = canon(tmp.path()).join("proj");
     fs::create_dir_all(&root).unwrap();
     let origin = flow_repo(&root);
     let ver = env!("CARGO_PKG_VERSION");
@@ -3402,7 +3411,7 @@ fn flow_worktree_instance_lifecycle() {
         v["worktree"]["envPulled"], false,
         "no .vercel link in the fixture"
     );
-    let wt = tmp.path().canonicalize().unwrap().join("proj-maps");
+    let wt = canon(tmp.path()).join("proj-maps");
     assert!(
         wt.join("midas.toml").exists(),
         "worktree checked out at ../proj-maps"
@@ -3499,7 +3508,7 @@ fn dev_in_worktree_shifts_ports_and_renders_env() {
     );
 
     // A worktree made by hand is registered on first `midas dev` and shifted by one slot.
-    let side = tmp.path().canonicalize().unwrap().join("proj-side");
+    let side = canon(tmp.path()).join("proj-side");
     git(
         &root,
         &[
