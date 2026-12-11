@@ -38,7 +38,7 @@ agent-runnable contract is enforced once, centrally, not re-implemented per comm
 
 | Command | Key flags | stdout (`--json`) | Exit | Status |
 | --- | --- | --- | --- | --- |
-| `midas flow <verb>` | start·rebase·ship·tag·end·status·clean·instances·env pull; `start --worktree [--path]`, `end <name> [--delete-data]` | per-subcommand (`start --worktree` adds `worktree{name,slot,path,host,envPulled}`) | 0 / 1 / 2 / 3 | **shipped** |
+| `midas flow <verb>` | start·open·rebase·ship·tag·end·status·clean·instances·env pull; `start --worktree [--path]`, `open <branch> [--name] [--path]`, `end <name> [--delete-data]` | per-subcommand (`start --worktree` and `open` add `worktree{name,slot,path,host,envPulled}`) | 0 / 1 / 2 / 3 | **shipped** |
 | `midas check` | `--changed`, `--base` | `{version, root, mechanical:{…}, semantic:{delegated,…}}` | 0 / 2 / 3 | **shipped** (mechanical) |
 | `midas sync` | `--check` | files touched + block version | 0 / 2 | **shipped** |
 | `midas doctor` | — | env diagnosis | 0 / 2 | **shipped** |
