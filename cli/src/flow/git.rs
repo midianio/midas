@@ -85,6 +85,51 @@ pub fn worktree_add(
     .map(|_| ())
 }
 
+/// `git worktree add <path> <branch>` for a branch that already exists; with `upstream`, creates
+/// the local branch tracking it (`--track -b <branch> <path> <upstream>`).
+pub fn worktree_add_existing(
+    main: &std::path::Path,
+    path: &std::path::Path,
+    branch: &str,
+    upstream: Option<&str>,
+) -> Result<()> {
+    let main = main.to_string_lossy();
+    let path = path.to_string_lossy();
+    let mut args = vec!["-C", &main, "worktree", "add"];
+    match upstream {
+        Some(up) => args.extend(["--track", "-b", branch, &path, up]),
+        None => args.extend([&*path, branch]),
+    }
+    capture("git", &args).map(|_| ())
+}
+
+/// The checkout that has `branch` checked out, if any (git allows one worktree per branch).
+pub fn worktree_of_branch(main: &std::path::Path, branch: &str) -> Option<std::path::PathBuf> {
+    let main = main.to_string_lossy();
+    let out = capture("git", &["-C", &main, "worktree", "list", "--porcelain"]).ok()?;
+    let want = format!("branch refs/heads/{branch}");
+    let mut path = None;
+    for line in out.lines() {
+        if let Some(p) = line.strip_prefix("worktree ") {
+            path = Some(std::path::PathBuf::from(p));
+        } else if line == want {
+            return path;
+        }
+    }
+    None
+}
+
+pub fn remote_branch_exists(branch: &str) -> bool {
+    let head = format!("refs/heads/{branch}");
+    capture("git", &["ls-remote", "--exit-code", "origin", &head]).is_ok()
+}
+
+/// Fetch one branch into `refs/remotes/origin/<branch>`, whatever the configured refspec.
+pub fn fetch_remote_branch(branch: &str) -> Result<()> {
+    let spec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+    inherit("git", &["fetch", "origin", &spec])
+}
+
 pub fn worktree_remove(main: &std::path::Path, path: &std::path::Path) -> Result<()> {
     let main = main.to_string_lossy();
     let path = path.to_string_lossy();

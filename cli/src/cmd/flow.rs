@@ -1,4 +1,4 @@
-//! `midas flow` — the release/branch lifecycle: start · isolate · rebase · ship · tag · end ·
+//! `midas flow` — the release/branch lifecycle: start · open · isolate · rebase · ship · tag · end ·
 //! status · clean. Active state is derived from the current git branch (the paired pscale branch is
 //! `pscale_branch_from_git`), so there is no state file to keep in sync.
 //!
@@ -10,8 +10,9 @@
 //! pscale branches.
 //!
 //! `start --worktree` cuts the branch into its own git worktree instead of switching this checkout,
-//! and registers it as a parallel `midas dev` instance (`flow::instance`). `instances` lists them,
-//! `env pull` fills a checkout's env from Vercel Development, and `end <name>` removes one.
+//! and registers it as a parallel `midas dev` instance (`flow::instance`). `open <branch>` does the
+//! same for a branch that already exists, locally or on origin. `instances` lists them, `env pull`
+//! fills a checkout's env from Vercel Development, and `end <name>` removes one.
 
 use crate::core::exit::{CliError, CliResult};
 use crate::core::{prompt_line, Ctx};
@@ -51,6 +52,17 @@ pub enum FlowCmd {
         worktree: bool,
         /// Where to put the worktree (with --worktree).
         #[arg(long, requires = "worktree")]
+        path: Option<PathBuf>,
+    },
+    /// Open an existing branch (local, or only on origin) in a new git worktree instance.
+    Open {
+        /// Branch to open, e.g. `feat/maps` or `origin/feat/maps`
+        branch: String,
+        /// Instance name, which becomes the host (default: the branch's last path segment).
+        #[arg(long)]
+        name: Option<String>,
+        /// Where to put the worktree. Default path: `../<project>-<name>`.
+        #[arg(long)]
         path: Option<PathBuf>,
     },
     /// Attach a seeded paired pscale branch to the current git branch (mid-work schema escape hatch).
@@ -153,6 +165,7 @@ pub fn run(ctx: &Ctx, manifest: &Manifest, cmd: FlowCmd) -> CliResult {
                 path,
             },
         ),
+        FlowCmd::Open { branch, name, path } => open(ctx, &cfg, &branch, name, path),
         FlowCmd::Isolate => isolate(ctx, &cfg),
         FlowCmd::Rebase { resolve_doc_dates } => rebase(ctx, &cfg, resolve_doc_dates),
         FlowCmd::Ship {
@@ -321,7 +334,7 @@ fn start(ctx: &Ctx, cfg: &FlowConfig, opts: StartOpts) -> CliResult {
     Ok(())
 }
 
-/// Where `start --worktree` will put the new checkout, refusing a taken name or an existing path.
+/// Where `start --worktree` / `open` will put the new checkout, refusing a taken name or an existing path.
 fn plan_worktree(slug: &str, path: Option<PathBuf>) -> Result<(Repo, PathBuf), CliError> {
     let cwd = std::env::current_dir().map_err(CliError::tool)?;
     let repo = Repo::at(&cwd).map_err(CliError::tool)?;
@@ -352,6 +365,92 @@ fn plan_worktree(slug: &str, path: Option<PathBuf>) -> Result<(Repo, PathBuf), C
     Ok((repo, path))
 }
 
+/// `flow open`: check an existing branch out into its own worktree instance. A branch that exists
+/// only on origin gets a local tracking branch. Never creates a pscale branch; a paired one that
+/// already exists is what `midas dev` tunnels to there.
+fn open(
+    ctx: &Ctx,
+    cfg: &FlowConfig,
+    branch: &str,
+    name: Option<String>,
+    path: Option<PathBuf>,
+) -> CliResult {
+    git::ensure_repo()?;
+    let branch = branch.strip_prefix("origin/").unwrap_or(branch);
+    let name = match name {
+        Some(n) => slugify(&n).replace('_', "-"),
+        None => instance::default_name("", Path::new(branch), branch),
+    };
+    validate_slug(&name).map_err(CliError::tool)?;
+
+    let (repo, path) = plan_worktree(&name, path)?;
+    if let Some(at) = git::worktree_of_branch(&repo.main_worktree, branch) {
+        let hint = if !at.exists() {
+            "that directory is gone, so run `git worktree prune` first"
+        } else if instance::canon(&at) == repo.main_worktree {
+            "it is the main checkout"
+        } else {
+            "`midas flow instances` lists them"
+        };
+        return Err(CliError::expected(format!(
+            "branch {branch:?} is already checked out at {} — {hint}",
+            at.display()
+        )));
+    }
+
+    let local = git::branch_exists(branch);
+    if !local && !git::remote_branch_exists(branch) {
+        return Err(CliError::expected(format!(
+            "no branch {branch:?} locally or on origin — `midas flow start --worktree` cuts a new one"
+        )));
+    }
+
+    ctx.out.banner(format!("Opening {branch}"));
+    if local {
+        ctx.out
+            .step(format!("git worktree add {} {branch}", path.display()));
+        git::worktree_add_existing(&repo.main_worktree, &path, branch, None)?;
+    } else {
+        ctx.out.step(format!("git fetch origin {branch}"));
+        git::fetch_remote_branch(branch)?;
+        let upstream = format!("origin/{branch}");
+        ctx.out.step(format!(
+            "git worktree add --track -b {branch} {} {upstream}",
+            path.display()
+        ));
+        git::worktree_add_existing(&repo.main_worktree, &path, branch, Some(&upstream))?;
+    }
+
+    let isolated = pscale::ensure_auth().is_ok() && pscale::is_data_isolated(cfg, branch);
+    let pscale_branch = if isolated {
+        pscale_branch_from_git(branch)
+    } else {
+        cfg.parent.clone()
+    };
+    if isolated {
+        ctx.out
+            .info(format!("paired pscale branch {pscale_branch} found"));
+    } else {
+        ctx.out.info(format!(
+            "no paired pscale branch — local tunnel will hit shared `{}` branch",
+            cfg.parent
+        ));
+        ctx.out
+            .hint("`midas flow isolate` in the worktree attaches a seeded one");
+    }
+
+    register_worktree(
+        ctx,
+        cfg,
+        &repo,
+        &path,
+        &name,
+        branch,
+        &pscale_branch,
+        isolated,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start_worktree(
     ctx: &Ctx,
@@ -369,7 +468,30 @@ fn start_worktree(
         path.display()
     ));
     git::worktree_add(&repo.main_worktree, path, git_branch, base)?;
+    register_worktree(
+        ctx,
+        cfg,
+        repo,
+        path,
+        slug,
+        git_branch,
+        pscale_branch,
+        isolated,
+    )
+}
 
+/// Give a freshly added worktree its slot, DB env block and Vercel env, then report it.
+#[allow(clippy::too_many_arguments)]
+fn register_worktree(
+    ctx: &Ctx,
+    cfg: &FlowConfig,
+    repo: &Repo,
+    path: &Path,
+    slug: &str,
+    git_branch: &str,
+    pscale_branch: &str,
+    isolated: bool,
+) -> CliResult {
     let mut reg = repo.load().map_err(CliError::tool)?;
     let inst = reg
         .add(slug, path, git_branch)

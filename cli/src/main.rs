@@ -54,8 +54,8 @@ enum Commands {
         #[arg(long)]
         port: Option<u16>,
     },
-    /// Release / branch flow: start · isolate · rebase · ship · tag · end · status · clean ·
-    /// instances · env.
+    /// Release / branch flow: start · open · isolate · rebase · ship · tag · end · status ·
+    /// clean · instances · env.
     Flow {
         #[command(subcommand)]
         cmd: FlowCmd,

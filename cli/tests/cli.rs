@@ -3328,7 +3328,7 @@ fn flow_rebase_reports_superseded_when_branch_has_no_unique_diff() {
     assert_eq!(v["rebased"], false);
 }
 
-// ---- parallel instances: `flow start --worktree`, `flow instances`, `flow end <name>`, `dev`
+// ---- parallel instances: `flow start --worktree`, `flow open`, `flow instances`, `flow end <name>`, `dev`
 // port shifting + env templates, and `midas proxy` host routing.
 
 fn free_port() -> u16 {
@@ -3469,6 +3469,137 @@ fn flow_worktree_instance_lifecycle() {
 
     let missing = run(&["flow", "end", "nope"]);
     assert_eq!(missing.status.code(), Some(2));
+}
+
+#[test]
+fn flow_open_puts_an_existing_branch_in_a_worktree_instance() {
+    let (tmp, root, _origin) = instance_repo("");
+    let home = tmp.path().join("home");
+    let run = |args: &[&str]| {
+        midas()
+            .args(args)
+            .current_dir(&root)
+            .env("MIDAS_HOME", &home)
+            .output()
+            .unwrap()
+    };
+
+    // One branch that lives only on origin, one that is only local.
+    git(
+        &root,
+        &["checkout", "-q", "-b", "bot/remote-only-1a2b"],
+        None,
+    );
+    write(&root, "remote.txt", "from origin\n");
+    git(&root, &["add", "-A"], None);
+    git(&root, &["commit", "-qm", "remote work"], None);
+    git(
+        &root,
+        &["push", "-q", "origin", "bot/remote-only-1a2b"],
+        None,
+    );
+    git(&root, &["checkout", "-q", "main"], None);
+    git(&root, &["branch", "-qD", "bot/remote-only-1a2b"], None);
+    git(
+        &root,
+        &[
+            "update-ref",
+            "-d",
+            "refs/remotes/origin/bot/remote-only-1a2b",
+        ],
+        None,
+    );
+    git(&root, &["branch", "-q", "localonly"], None);
+
+    let out = run(&[
+        "--json",
+        "--yes",
+        "flow",
+        "open",
+        "origin/bot/remote-only-1a2b",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v = json_of(&out);
+    assert_eq!(v["gitBranch"], "bot/remote-only-1a2b");
+    assert_eq!(v["dataIsolated"], false);
+    assert_eq!(v["worktree"]["name"], "remote-only-1a2b");
+    assert_eq!(v["worktree"]["slot"], 1);
+    assert_eq!(v["worktree"]["host"], "remote-only-1a2b.proj.localhost");
+    let wt = canon(tmp.path()).join("proj-remote-only-1a2b");
+    assert_eq!(
+        fs::read_to_string(wt.join("remote.txt")).unwrap(),
+        "from origin\n"
+    );
+    let upstream = std::process::Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "@{u}"])
+        .current_dir(&wt)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&upstream.stdout).trim(),
+        "origin/bot/remote-only-1a2b",
+        "the new local branch tracks origin"
+    );
+    assert!(
+        fs::read_to_string(wt.join(".env"))
+            .unwrap()
+            .contains("127.0.0.1:4319"),
+        "DB block uses the slot's tunnel port"
+    );
+
+    let out = run(&[
+        "--json",
+        "--yes",
+        "flow",
+        "open",
+        "localonly",
+        "--name",
+        "Side Quest",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v = json_of(&out);
+    assert_eq!(v["gitBranch"], "localonly");
+    assert_eq!(v["worktree"]["name"], "side-quest");
+    assert_eq!(v["worktree"]["slot"], 2);
+    assert!(canon(tmp.path()).join("proj-side-quest").exists());
+
+    for (args, why) in [
+        (
+            vec!["flow", "open", "localonly", "--name", "again"],
+            "a branch already in a worktree",
+        ),
+        (vec!["flow", "open", "main"], "the main checkout's branch"),
+        (
+            vec!["flow", "open", "feat/nope"],
+            "a branch that is nowhere",
+        ),
+        (
+            vec!["flow", "open", "feat/nope", "--name", "side-quest"],
+            "a taken instance name",
+        ),
+    ] {
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(2), "{why} is an expected failure");
+    }
+    assert!(!canon(tmp.path()).join("proj-again").exists());
+    assert!(!canon(tmp.path()).join("proj-nope").exists());
+
+    let out = run(&["--json", "flow", "end", "remote-only-1a2b"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!wt.exists(), "worktree directory removed");
+    assert_eq!(json_of(&out)["branch"], "bot/remote-only-1a2b");
 }
 
 #[test]
