@@ -96,7 +96,10 @@ now.) **`dev` is the integration trunk** — every feature PRs into it; `main` i
   `PORT` and the `[dev].env` templates per process, and (with `[dev].proxy`) serves it at
   `<slug>.<project>.localhost` through `midas proxy`. Env comes from `midas flow env pull` —
   Vercel **Development** only; Preview and Production secrets never land in a checkout this way.
-  The tunnel stays on shared `dev` unless `--with-data`. `midas flow instances` lists them;
+  The tunnel stays on shared `dev` unless `--with-data`. A branch that already exists (locally or
+  only on origin, e.g. a bot's) is opened the same way with `midas flow open <branch>`, never
+  with a hand-rolled `git worktree add`; it uses the branch's paired pscale branch when one
+  exists and does not create one. `midas flow instances` lists them;
   `midas flow end <slug>` removes one and keeps its branch (`cli/src/flow/instance.rs`,
   `cli/src/cmd/proxy.rs`).
 - **OPS-0001 [review]** — Go through `midas flow` for branch/rebase/PR/tag; don't hand-roll the git

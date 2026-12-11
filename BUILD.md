@@ -52,7 +52,7 @@ Legend: ✅ done · 🚧 in progress · ⬜ todo · ⏸ deferred
      (`[dev].migrate`, default on); per-worktree instances (ports shifted by slot, `[dev.env]`
      templates) served at `<name>.<project>.localhost` by `[dev] proxy`
 - ✅ `flow/instance.rs` worktree instance registry (`<git-common-dir>/midas-instances.json`, slots
-     1–50, `flow start --worktree` · `flow end <name>` · `flow instances` · `flow env pull`)
+     1–50, `flow start --worktree` · `flow open <branch>` · `flow end <name>` · `flow instances` · `flow env pull`)
 - ✅ `cmd/proxy.rs` `midas proxy` host-routing reverse proxy (`~/.midas/routes.json`, loopback only,
      WebSocket passthrough; auto-started detached by `midas dev`)
 - ✅ `cmd/migrate.rs` + `flow/migrate.rs` migration runner (`midas migrate` / `migrate status` / `migrate stamp`):

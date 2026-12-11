@@ -1,6 +1,6 @@
 ---
 owner: midas-core
-last_reviewed: 2026-12-04
+last_reviewed: 2026-12-11
 canon: true
 sources:
   - cli/src/cmd/**

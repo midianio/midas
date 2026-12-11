@@ -38,6 +38,7 @@ code** (the midian Rust backend + Svelte frontend, and the `midflow` release CLI
 ```sh
 midas flow ship                 # release/branch flow: start·rebase·ship·tag·end·status·clean — shipped
 midas flow start feat maps --worktree  # parallel instance in ../<project>-maps, own ports + maps.<project>.localhost — shipped
+midas flow open mattrs/maps-1a2b  # same, for a branch that already exists locally or on origin  — shipped
 midas flow instances            # list instances (ports, URL); `flow end maps` removes one        — shipped
 midas check                     # mechanical lint vs the pinned standard; report drift     — shipped
                                 #   (--changed = fast pre-commit pass; pair/structure checks
