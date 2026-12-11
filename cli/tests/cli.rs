@@ -3530,9 +3530,10 @@ fn flow_open_puts_an_existing_branch_in_a_worktree_instance() {
     assert_eq!(v["worktree"]["slot"], 1);
     assert_eq!(v["worktree"]["host"], "remote-only-1a2b.proj.localhost");
     let wt = canon(tmp.path()).join("proj-remote-only-1a2b");
+    // Trimmed: Windows checks the file out with CRLF.
     assert_eq!(
-        fs::read_to_string(wt.join("remote.txt")).unwrap(),
-        "from origin\n"
+        fs::read_to_string(wt.join("remote.txt")).unwrap().trim(),
+        "from origin"
     );
     let upstream = std::process::Command::new("git")
         .args(["rev-parse", "--abbrev-ref", "@{u}"])
