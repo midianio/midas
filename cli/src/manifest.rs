@@ -94,6 +94,8 @@ pub struct FlowCfg {
     pub pscale_region: Option<String>,
     pub tunnel_port: Option<u16>,
     pub api_env_local: Option<String>,
+    /// Where `midas flow env pull` writes the Vercel Development env. Default `.env.local`.
+    pub env_file: Option<String>,
     pub env_marker: Option<String>,
     /// Bases that are intentional promotions, not wrong-base PRs (e.g. `["main"]` when
     /// trunk is `dev`). `flow ship` will not retarget a PR already aimed at one of these.
@@ -121,6 +123,13 @@ pub struct DevCfg {
     /// The processes to run concurrently.
     #[serde(default)]
     pub processes: Vec<DevProcess>,
+    /// Env vars set on every process, after `PORT`. Values are templates: `{port.<process>}`
+    /// (shifted for this worktree's slot, `db` is the tunnel), `{url}`, `{host}`, `{name}`, `{slot}`.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// The process `midas proxy` serves at `<name>.<project>.localhost`. Unset: no proxy route.
+    #[serde(default)]
+    pub proxy: Option<String>,
 }
 
 /// One `midas dev` process: a labeled shell command, optionally run in a subdirectory.
@@ -145,6 +154,9 @@ pub struct DevProcess {
     /// are still preflighted (and reclaimed with `--kill-ports`).
     #[serde(default)]
     pub port: Option<u16>,
+    /// Env vars for this process only, layered over `[dev] env` (same templates).
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
 }
 
 /// Resolve the project root every project-scoped command shares (one resolution rule, no

@@ -4,7 +4,7 @@ The L4 layer: how a change goes from clone to production. **Extracted** from the
 `.github/workflows/`, the Bun workspace scripts, `db/`, and `README.md` — and from the `midas` CLI
 itself (`cli/src/`), which now owns the flow. The `midflow` Go CLI that originally carried these
 rules is **retired**; `midas flow` replaces it entirely, and no midian repo uses Go any more. Where a
-rule names a `midas` command, `check` · `doctor` · `flow` · `dev` · `migrate` · `touch` · `sync` ·
+rule names a `midas` command, `check` · `doctor` · `flow` · `dev` · `proxy` · `migrate` · `touch` · `sync` ·
 `drift` · `explain` · `conventions` · `deviate` · `adopt` ship today; `setup` and `gen` are named
 targets that do **not** exist yet — they mark the step a human or ad-hoc script still does.
 
@@ -52,7 +52,8 @@ One-time, one path. `midas setup` will own this end-to-end (today it's three man
   (`FlowConfig::default`) and midian pins them explicitly in `midas.toml`'s `[flow]` block.
   `bun run dev` is `midas dev`, which reads `[dev]` in `midas.toml`: raise the tunnel → apply pending
   migrations when data-isolated (`migrate = true`) → run the `api` and `web` processes with
-  watch-and-restart. `midas dev
+  watch-and-restart. In a linked worktree it runs as that worktree's instance (ports shifted
+  by `10 × slot`, the tunnel included; see OPS-0001). `midas dev
   db` is the tunnel-only invocation; the tunnel always comes up whichever subset you name. A held port
   (declared on the process, or a leftover listener from this project) fails and names the holder
   unless you pass `--kill-ports`. (`app/api/package.json` still carries a
@@ -88,7 +89,16 @@ now.) **`dev` is the integration trunk** — every feature PRs into it; `main` i
 - **OPS-0007 [check]** — Branches are `<type>/<slug>` cut off `origin/<trunk>`, type ∈
   `feat | fix | chore | docs | spike` (`cli/src/flow/config.rs`, `BRANCH_TYPES`). Slugs are
   lowercased, hyphenated, ≤60 chars (`slugify`, same file). `start` refuses on a dirty worktree
-  (`cli/src/cmd/flow.rs`).
+  (`cli/src/cmd/flow.rs`), except with `--worktree`, which leaves the current checkout alone.
+- **OPS-0001 [review]** — Parallel work runs in **worktree instances**, not by juggling one
+  checkout. `midas flow start <type> <slug> --worktree` creates `../<project>-<slug>` on the new
+  branch and gives it a slot; `midas dev` there shifts every declared port by `10 × slot`, sets
+  `PORT` and the `[dev].env` templates per process, and (with `[dev].proxy`) serves it at
+  `<slug>.<project>.localhost` through `midas proxy`. Env comes from `midas flow env pull` —
+  Vercel **Development** only; Preview and Production secrets never land in a checkout this way.
+  The tunnel stays on shared `dev` unless `--with-data`. `midas flow instances` lists them;
+  `midas flow end <slug>` removes one and keeps its branch (`cli/src/flow/instance.rs`,
+  `cli/src/cmd/proxy.rs`).
 - **OPS-0001 [review]** — Go through `midas flow` for branch/rebase/PR/tag; don't hand-roll the git
   dance. `rebase` = `fetch --prune` + `rebase origin/<trunk>` + `push --force-with-lease` (with
   confirm), and prints conflict guidance instead of leaving you stranded. `--resolve-doc-dates`
@@ -148,8 +158,13 @@ now.) **`dev` is the integration trunk** — every feature PRs into it; `main` i
   `midas migrate apply --yes` against `127.0.0.1` (the local-only guard holds — CI applies *through
   the tunnel*, never to a remote host), and opens/refreshes the DR
   (`.github/workflows/db-deploy-request.yml`). **DR approval is deliberately *not* cascaded from
-  GitHub PR review** — it's a separate manual click. On merge, CI deploys the DR and deletes the
-  pscale branch (`.github/workflows/db-deploy.yml`). The legacy Go `db/cmd/migrate` binary is gone
+  GitHub PR review** — it's a separate manual click. On merge, CI deploys the DR, records the PR's
+  migration files in the target branch's ledger with `midas migrate stamp <files>` through a tunnel
+  (a DR promotes schema, never `_migrations` rows — without the stamp the target's ledger silently
+  falls behind its schema), then deletes the pscale branch (`.github/workflows/db-deploy.yml`).
+  `stamp` runs no DDL and no SQL from the files, so it is safe on a safe-migrations branch. If a
+  seeded branch still inherits a stale ledger, `midas migrate apply` records (never re-runs) pending
+  files whose every statement is already live, and stops on a half-applied one. The legacy Go `db/cmd/migrate` binary is gone
   along with the rest of the Go tree; `midas migrate` is the single runner for both local dev and CI.
 - **OPS-0009 [review]** — Clean up paired pscale branches: `midas flow end [--delete-data]`
   (`--force` was the midflow spelling and no longer exists). `--delete-data` deletes the derived

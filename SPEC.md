@@ -131,7 +131,7 @@ CLI standard, [`standards/cli/`](./standards/cli/)).
 
 | Command | Does | Status |
 | --- | --- | --- |
-| `midas flow start·rebase·ship·tag·end·status·clean` | The release/branch flow (ported from midflow). `ship` retargets a wrong-base PR onto `[flow].trunk` (promotions via `[flow].promotion_bases` / `--promote` are left alone), warns on open-PR path overlap, and reports a zero-diff branch as superseded. `rebase --resolve-doc-dates` (opt-in) keeps trunk on `last_reviewed`-only canon-ref conflicts. `ship --auto-merge` arms squash-merge; `clean` prunes local branches whose PR merged (+ their paired pscale branches). | **shipped** |
+| `midas flow start·rebase·ship·tag·end·status·clean·instances·env pull` | The release/branch flow (ported from midflow). `start --worktree` cuts the branch into its own git worktree (`../<project>-<slug>`) and registers it as a parallel `midas dev` instance; `instances` lists them with their ports and URL; `end <name>` removes one (refusing uncommitted work or a running `midas dev`); `env pull` writes the Vercel **Development** env into `[flow].env_file`. `ship` retargets a wrong-base PR onto `[flow].trunk` (promotions via `[flow].promotion_bases` / `--promote` are left alone), warns on open-PR path overlap, and reports a zero-diff branch as superseded. `rebase --resolve-doc-dates` (opt-in) keeps trunk on `last_reviewed`-only canon-ref conflicts. `ship --auto-merge` arms squash-merge; `clean` prunes local branches whose PR merged (+ their paired pscale branches). | **shipped** |
 | `midas check [--changed]` | Lint vs the pinned standard — **mechanical only**; review-tier conventions are delegated to an external agent ([§8](#8-enforcement)). The CI gate. `--changed` scopes **content** scans to files changed vs origin/<trunk>; pair/structure/drift checks keep the full tracked inventory. Date-based DOC/AGT drift is UTC and skips with `skip_reason: "shallow-history"` in a shallow clone. | **shipped** |
 | `midas drift [<from>..<to>]` | **Read-only** drift briefing for a model: diff two embedded standard versions *as outcomes against this repo* (default pinned→embedded). Runs `check`'s classifier under each version and reports the transitions — `blocking` / `action_needed` / `ledger_cleanup` — with the `file:line` worklist, plus standing drift. Never gates (exit 0); the plan a future `midas upgrade` executes ([§7](#7-drift--versioning)). | **shipped** |
 | `midas sync` | Materialize the version-stamped managed block into the repo ([§8](#agent-playbook-delivery)). | **shipped** |
@@ -144,7 +144,8 @@ CLI standard, [`standards/cli/`](./standards/cli/)).
 | `midas touch state\|migration\|component\|module` | Stamp a conventional piece — deterministic bytes (the `add-*` skills promoted to commands). `module` scaffolds the 4-file backend module + wires `pub mod` into `modules/mod.rs`. | **shipped** |
 | `midas touch handler\|pane\|…` | The remaining kinds. | next |
 | `midas touch project <name> --profile <p>` | Scaffold a conformant project: `midas.toml` (version-pinned), agent docs with the synced block, starter CI, dir shape — plus runnable skeletons: `rust-service` (`service`) and `rust-service` + `svelte-app` (`app`). | **shipped** |
-| `midas dev [names…] [--no-watch] [--kill-ports]` | Run `[dev].processes` concurrently with prefixed streaming output + one-Ctrl-C teardown (each process leads its own group). A process with `watch` paths is restarted (debounced, whole tree) when they change — the reload loop for `cargo run`; Vite/Bun reload themselves. Declared `port`s (and the tunnel's) are preflighted before anything spawns, as are leftover listeners whose cwd or executable lives under this project — so an orphaned `cargo run` child is found even when the process omitted `port`. A busy port fails the run naming its holder (`--kill-ports` kills the stale holders instead), rather than a mid-startup `AddrInUse` panic or a dev server silently hopping ports. When `[dev].tunnel`, raises the pscale tunnel (reusing `[flow]` + the paired branch) first, then applies pending migrations (`[dev].migrate`, on by default). Replaces `turbo run dev` + the tunnel sidecar. | **shipped** |
+| `midas dev [names…] [--no-watch] [--kill-ports]` | Run `[dev].processes` concurrently with prefixed streaming output + one teardown on Ctrl-C, SIGTERM or SIGHUP (each process leads its own group, so closing the terminal does not orphan children). A process with `watch` paths is restarted (debounced, whole tree) when they change — the reload loop for `cargo run`; Vite/Bun reload themselves. Declared `port`s (and the tunnel's) are preflighted before anything spawns, as are leftover listeners whose cwd or executable lives under this project — so an orphaned `cargo run` child is found even when the process omitted `port`. A busy port fails the run naming its holder (`--kill-ports` kills the stale holders instead), rather than a mid-startup `AddrInUse` panic or a dev server silently hopping ports. When `[dev].tunnel`, raises the pscale tunnel (reusing `[flow]` + the paired branch) first, then applies pending migrations (`[dev].migrate`, on by default). Replaces `turbo run dev` + the tunnel sidecar. Each git worktree is an instance: a linked worktree's slot shifts every declared port and the tunnel's by `10 × slot`, each process gets `PORT` plus the rendered `[dev].env` templates, and with `[dev].proxy` the instance is served at `<name>.<project>.localhost`. | **shipped** |
+| `midas proxy [--port]` | The machine-wide `.localhost` front door: forwards each connection by `Host` to the port a running `midas dev` registered (in `~/.midas/routes.json`), WebSockets included. Loopback clients only. Started on demand by `midas dev`; listens on 80 (`MIDAS_PROXY_PORT` overrides). | **shipped** |
 | `midas migrate [apply\|status]` | Apply the forward-only `db/migrations/` to the **local tunnel only** (OPS-0009 guard: refuses non-local targets), or report applied/pending. Checksum-ledgered; also run automatically by `midas dev`. | **shipped** |
 | `midas setup` / `midas teardown` | Bootstrap / tear down local dev (deps, pscale proxy, env, hooks). | later |
 | `midas gen types` | Regenerate the TS client from the backend OpenAPI. | later |
@@ -218,7 +219,19 @@ pscale_db     = "application"
 pscale_parent = "dev"
 pscale_region = "us-east"
 tunnel_port   = 3309
+env_file      = ".env.local"   # where `midas flow env pull` writes the Vercel Development env
 # api_env_local / env_marker — overridable per repo (env_marker defaults to "midas")
+
+[dev]                      # `midas dev`: processes, tunnel, and per-instance env
+tunnel    = true
+proxy     = "web"          # serve this process at <instance>.<project>.localhost via `midas proxy`
+processes = [
+  { name = "api", cwd = "app/api", cmd = "cargo run --bin server", port = 8080 },
+  { name = "web", cwd = "app/web", cmd = "bun run dev", port = 5173 },
+]
+[dev.env]                  # set on every process after PORT; ports are shifted for the worktree's slot
+BACKEND_URL = "http://127.0.0.1:{port.api}"   # also {port.db} (tunnel), {url}, {host}, {name}, {slot}
+PUBLIC_URL  = "{url}"
 
 [deviations]               # intentional, ledgered escape hatches: convention ID → reason
 "FE-0004" = "web-only — no Capacitor adapter switch"

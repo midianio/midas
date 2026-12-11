@@ -4,7 +4,7 @@
 use assert_cmd::Command;
 use predicates::prelude::*;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn midas() -> Command {
     Command::cargo_bin("midas").unwrap()
@@ -2454,6 +2454,15 @@ fn canon_ref(root: &Path, slug: &str, sources: &str, reviewed: &str) {
     );
 }
 
+/// Canonical path without Windows' `\\?\` prefix, which git rejects (mirrors `instance::canon`).
+fn canon(p: &Path) -> PathBuf {
+    let c = p.canonicalize().unwrap();
+    match c.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) => PathBuf::from(rest),
+        None => c,
+    }
+}
+
 fn git(dir: &Path, args: &[&str], when: Option<&str>) {
     let mut cmd = std::process::Command::new("git");
     cmd.arg("-C").arg(dir).args(args);
@@ -3317,4 +3326,357 @@ fn flow_rebase_reports_superseded_when_branch_has_no_unique_diff() {
     assert_eq!(v["superseded"], true);
     assert_eq!(v["noUniqueDiff"], true);
     assert_eq!(v["rebased"], false);
+}
+
+// ---- parallel instances: `flow start --worktree`, `flow instances`, `flow end <name>`, `dev`
+// port shifting + env templates, and `midas proxy` host routing.
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// `<tmp>/proj` with `main` pushed to a bare origin, so default worktrees land in `<tmp>`.
+fn instance_repo(dev: &str) -> (tempfile::TempDir, std::path::PathBuf, tempfile::TempDir) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = canon(tmp.path()).join("proj");
+    fs::create_dir_all(&root).unwrap();
+    let origin = flow_repo(&root);
+    let ver = env!("CARGO_PKG_VERSION");
+    write(
+        &root,
+        "midas.toml",
+        &format!(
+            "[standard]\nversion = \"{ver}\"\nprofile = \"cli\"\n\
+             [flow]\ntrunk = \"main\"\ntunnel_port = 4309\napi_env_local = \".env\"\n{dev}"
+        ),
+    );
+    write(&root, ".gitignore", ".env\n");
+    git(&root, &["add", "-A"], None);
+    git(&root, &["commit", "-qm", "init"], None);
+    git(&root, &["push", "-q", "origin", "main"], None);
+    (tmp, root, origin)
+}
+
+fn json_of(out: &std::process::Output) -> serde_json::Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
+        panic!(
+            "not JSON: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    })
+}
+
+#[test]
+fn flow_worktree_instance_lifecycle() {
+    let web = free_port();
+    let (tmp, root, _origin) = instance_repo(&format!(
+        "[dev]\nprocesses = [{{ name = \"web\", cmd = \"true\", port = {web} }}]\n"
+    ));
+    let home = tmp.path().join("home");
+    let run = |args: &[&str]| {
+        midas()
+            .args(args)
+            .current_dir(&root)
+            .env("MIDAS_HOME", &home)
+            .output()
+            .unwrap()
+    };
+
+    let out = run(&[
+        "--json",
+        "--yes",
+        "flow",
+        "start",
+        "feat",
+        "maps",
+        "--worktree",
+        "--no-data",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v = json_of(&out);
+    assert_eq!(v["gitBranch"], "feat/maps");
+    assert_eq!(v["worktree"]["name"], "maps");
+    assert_eq!(v["worktree"]["slot"], 1);
+    assert_eq!(v["worktree"]["host"], "maps.proj.localhost");
+    assert_eq!(
+        v["worktree"]["envPulled"], false,
+        "no .vercel link in the fixture"
+    );
+    let wt = canon(tmp.path()).join("proj-maps");
+    assert!(
+        wt.join("midas.toml").exists(),
+        "worktree checked out at ../proj-maps"
+    );
+    let env = fs::read_to_string(wt.join(".env")).unwrap();
+    assert!(
+        env.contains("127.0.0.1:4319"),
+        "DB block uses the slot's tunnel port: {env}"
+    );
+
+    let again = run(&[
+        "--yes",
+        "flow",
+        "start",
+        "feat",
+        "maps",
+        "--worktree",
+        "--no-data",
+    ]);
+    assert_eq!(
+        again.status.code(),
+        Some(2),
+        "a taken instance name is an expected failure"
+    );
+
+    let rows = json_of(&run(&["--json", "flow", "instances"]));
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["slot"], 0);
+    assert_eq!(rows[0]["host"], "proj.localhost");
+    assert_eq!(rows[0]["ports"]["web"], web);
+    assert_eq!(rows[1]["ports"]["web"], web + 10);
+    assert_eq!(rows[1]["running"], false);
+
+    write(&wt, "scratch.txt", "wip\n");
+    let dirty = run(&["flow", "end", "maps"]);
+    assert_eq!(
+        dirty.status.code(),
+        Some(2),
+        "uncommitted work blocks removal"
+    );
+    assert!(wt.exists());
+    fs::remove_file(wt.join("scratch.txt")).unwrap();
+
+    let out = run(&["--json", "flow", "end", "maps"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(json_of(&out)["branch"], "feat/maps");
+    assert!(!wt.exists(), "worktree directory removed");
+    let rows = json_of(&run(&["--json", "flow", "instances"]));
+    assert_eq!(rows.as_array().unwrap().len(), 1, "slot freed");
+
+    let missing = run(&["flow", "end", "nope"]);
+    assert_eq!(missing.status.code(), Some(2));
+}
+
+#[test]
+fn dev_in_worktree_shifts_ports_and_renders_env() {
+    let (web, api) = (free_port(), free_port());
+    let (echo, idle) = if cfg!(windows) {
+        ("echo PORT=%PORT% API=%API_URL% SLOT=%MIDAS_SLOT%", "rem")
+    } else {
+        ("echo PORT=$PORT API=$API_URL SLOT=$MIDAS_SLOT", "true")
+    };
+    let (tmp, root, _origin) = instance_repo(&format!(
+        "[dev]\nprocesses = [\n\
+         {{ name = \"web\", cmd = \"{echo}\", port = {web} }},\n\
+         {{ name = \"api\", cmd = \"{idle}\", port = {api} }},\n]\n\
+         [dev.env]\nAPI_URL = \"http://127.0.0.1:{{port.api}}\"\n"
+    ));
+    let home = tmp.path().join("home");
+    let dev = |dir: &Path| {
+        midas()
+            .args(["--no-color", "dev"])
+            .current_dir(dir)
+            .env("MIDAS_HOME", &home)
+            .output()
+            .unwrap()
+    };
+
+    let out = dev(&root);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!("PORT={web} API=http://127.0.0.1:{api} SLOT=0")),
+        "main checkout keeps declared ports: {stdout}"
+    );
+
+    // A worktree made by hand is registered on first `midas dev` and shifted by one slot.
+    let side = canon(tmp.path()).join("proj-side");
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "side",
+            side.to_str().unwrap(),
+        ],
+        None,
+    );
+    let out = dev(&side);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!(
+            "PORT={} API=http://127.0.0.1:{} SLOT=1",
+            web + 10,
+            api + 10
+        )),
+        "worktree ports shift by 10: {stdout}"
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("registered this worktree"));
+}
+
+#[test]
+fn dev_rejects_unknown_env_placeholder() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "midas.toml",
+        "[standard]\nversion = \"0.1.0\"\n[dev]\n\
+         processes = [{ name = \"api\", cmd = \"echo should-not-run\" }]\n\
+         [dev.env]\nX = \"{prot.api}\"\n",
+    );
+    let out = midas()
+        .args(["--no-color", "dev"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "a template typo is a usage error"
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("prot.api"));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("should-not-run"));
+}
+
+/// Send one raw HTTP/1.0 request to `port` and return the whole response.
+fn http(port: u16, host: &str, path: &str) -> String {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    write!(s, "GET {path} HTTP/1.0\r\nHost: {host}\r\n\r\n").unwrap();
+    let mut buf = String::new();
+    let _ = s.read_to_string(&mut buf);
+    buf
+}
+
+#[test]
+fn proxy_routes_by_host_header() {
+    use std::io::{Read, Write};
+    let home = tempfile::tempdir().unwrap();
+    let backend = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let backend_port = backend.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut s in backend.incoming().flatten() {
+            let mut buf = [0u8; 1024];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let seen_host =
+                String::from_utf8_lossy(&buf[..n]).contains("Host: maps.proj.localhost");
+            let body = if seen_host { "backend-ok" } else { "host-lost" };
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    write(
+        home.path(),
+        "routes.json",
+        &format!(
+            "{{\"routes\":[{{\"host\":\"maps.proj.localhost\",\"port\":{backend_port},\"pid\":{},\"root\":\"/\"}}]}}",
+            std::process::id()
+        ),
+    );
+
+    let port = free_port();
+    let mut proxy = std::process::Command::new(assert_cmd::cargo::cargo_bin("midas"))
+        .args(["proxy", "--port", &port.to_string()])
+        .env("MIDAS_HOME", home.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(std::time::Instant::now() < deadline, "proxy never listened");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    let health = http(port, "anything", "/__midas/proxy");
+    let routed = http(port, "maps.proj.localhost:80", "/");
+    let missing = http(port, "nope.localhost", "/");
+    let _ = proxy.kill();
+    let _ = proxy.wait();
+
+    assert!(health.contains("midas-proxy"), "{health}");
+    assert!(
+        routed.contains("backend-ok"),
+        "forwards with the Host intact: {routed}"
+    );
+    assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+    assert!(
+        missing.contains("maps.proj.localhost"),
+        "404 lists running hosts: {missing}"
+    );
+}
+
+/// A closed terminal sends SIGHUP: `midas dev` must tear its process groups down like Ctrl-C,
+/// not die and orphan them.
+#[cfg(unix)]
+#[test]
+fn dev_tears_down_children_on_sighup() {
+    let dir = tempfile::tempdir().unwrap();
+    let pidfile = dir.path().join("child.pid");
+    write(
+        dir.path(),
+        "midas.toml",
+        &format!(
+            "[standard]\nversion = \"0.1.0\"\n[dev]\n\
+             processes = [{{ name = \"slow\", cmd = \"sleep 300 & echo $! > {} ; wait\" }}]\n",
+            pidfile.display()
+        ),
+    );
+    let mut dev = std::process::Command::new(assert_cmd::cargo::cargo_bin("midas"))
+        .args(["--no-color", "dev"])
+        .current_dir(dir.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let child: i32 = loop {
+        if let Some(pid) = fs::read_to_string(&pidfile)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+        {
+            break pid;
+        }
+        assert!(std::time::Instant::now() < deadline, "child never started");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    unsafe { libc::kill(dev.id() as i32, libc::SIGHUP) };
+    let status = dev.wait().unwrap();
+    assert!(
+        status.success() || status.code().is_some(),
+        "exits on its own: {status:?}"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let alive = unsafe { libc::kill(child, 0) } == 0;
+    assert!(!alive, "child {child} outlived midas dev after SIGHUP");
 }

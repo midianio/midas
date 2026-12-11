@@ -47,9 +47,15 @@ Legend: ✅ done · 🚧 in progress · ⬜ todo · ⏸ deferred
 - ✅ `cmd/sync.rs` managed-block writer
 - ✅ `cmd/doctor.rs` env diagnosis
 - ✅ `cmd/dev.rs` concurrent dev orchestrator (`[dev]` in midas.toml): prefixed streaming output,
-     optional pscale tunnel (reuses `[flow]` + paired branch), per-process-group Ctrl-C teardown;
-     auto-applies pending migrations once the tunnel is up (`[dev].migrate`, default on)
-- ✅ `cmd/migrate.rs` + `flow/migrate.rs` migration runner (`midas migrate` / `migrate status`):
+     optional pscale tunnel (reuses `[flow]` + paired branch), per-process-group teardown on
+     Ctrl-C / SIGTERM / SIGHUP; auto-applies pending migrations once the tunnel is up
+     (`[dev].migrate`, default on); per-worktree instances (ports shifted by slot, `[dev.env]`
+     templates) served at `<name>.<project>.localhost` by `[dev] proxy`
+- ✅ `flow/instance.rs` worktree instance registry (`<git-common-dir>/midas-instances.json`, slots
+     1–50, `flow start --worktree` · `flow end <name>` · `flow instances` · `flow env pull`)
+- ✅ `cmd/proxy.rs` `midas proxy` host-routing reverse proxy (`~/.midas/routes.json`, loopback only,
+     WebSocket passthrough; auto-started detached by `midas dev`)
+- ✅ `cmd/migrate.rs` + `flow/migrate.rs` migration runner (`midas migrate` / `migrate status` / `migrate stamp`):
      forward-only `db/migrations/NNN_*.sql` over sqlx, no-txn `raw_sql` apply (Vitess/OPS-0008),
      `_migrations` checksum ledger (BE-0007 drift guard), local-tunnel-only guard (OPS-0009)
 - ✅ `cmd/add.rs` + `cmd/new.rs` scaffolding; `cmd/templates.rs` embedded skeletons

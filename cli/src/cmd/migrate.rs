@@ -24,6 +24,13 @@ pub enum MigrateCmd {
     },
     /// Show which migrations are applied vs pending (read-only).
     Status,
+    /// Record migrations as applied without running them — for a branch a deploy request already
+    /// migrated. No DDL, no isolation check; still loopback-only (OPS-0009).
+    Stamp {
+        /// Migration files to record (`NNN_slug.sql` or a `db/migrations/…` path).
+        #[arg(required = true)]
+        files: Vec<String>,
+    },
 }
 
 pub fn run(ctx: &Ctx, cmd: MigrateCmd) -> CliResult {
@@ -50,15 +57,26 @@ pub fn run(ctx: &Ctx, cmd: MigrateCmd) -> CliResult {
             print_status(ctx, &report);
             Ok(())
         }
+        MigrateCmd::Stamp { files } => {
+            let report = block_on(migrate::stamp(&url, &root, &files)).map_err(to_cli_err)?;
+            print_stamp(ctx, &report);
+            Ok(())
+        }
     }
 }
 
 /// Apply pending migrations as part of `midas dev` (after the tunnel is up, before the app starts).
 /// Prints a concise line through `ctx.out`; callers decide whether to abort on failure.
-pub fn apply_pending(ctx: &Ctx, manifest: &Manifest, root: &Path) -> CliResult {
-    let cfg = FlowConfig::from_manifest(manifest);
-    let url = resolve_url(&cfg)?;
+/// `midas dev`'s pre-start migrate. A worktree instance passes its own tunnel URL, because the
+/// shell's `MYSQL_DATABASE_URL` (if any) points at the main checkout's tunnel.
+pub fn apply_pending(ctx: &Ctx, cfg: &FlowConfig, root: &Path, tunnel_only: bool) -> CliResult {
+    let url = if tunnel_only {
+        cfg.tunnel_url()
+    } else {
+        resolve_url(cfg)?
+    };
     let report = block_on(migrate::apply(&url, root)).map_err(to_cli_err)?;
+    print_adopted(ctx, &report);
     if report.newly_applied.is_empty() {
         ctx.out.step("migrations up to date");
     } else {
@@ -109,12 +127,24 @@ fn block_on<F: std::future::Future>(fut: F) -> F::Output {
 /// top-level `finish`.
 fn to_cli_err(e: MigrateError) -> CliError {
     match e {
-        MigrateError::Drift(msg) => CliError::expected(msg),
+        MigrateError::Drift(msg) | MigrateError::Unknown(msg) | MigrateError::Partial(msg) => {
+            CliError::expected(msg)
+        }
         MigrateError::Failed(err) => CliError::tool(err),
     }
 }
 
+/// Say which files were recorded rather than run; the ledger changed without any SQL executing.
+fn print_adopted(ctx: &Ctx, report: &Report) {
+    for file in &report.adopted {
+        ctx.out.info(format!(
+            "adopted {file} — already in the schema, recorded only"
+        ));
+    }
+}
+
 fn print_apply(ctx: &Ctx, report: &Report) {
+    print_adopted(ctx, report);
     for file in &report.newly_applied {
         ctx.out.success(format!("applied {file}"));
     }
@@ -131,11 +161,25 @@ fn print_apply(ctx: &Ctx, report: &Report) {
     ctx.out.data(report, |_| human_summary(report));
 }
 
+fn print_stamp(ctx: &Ctx, report: &Report) {
+    for file in &report.newly_applied {
+        ctx.out.success(format!("stamped {file}"));
+    }
+    if report.newly_applied.is_empty() {
+        ctx.out.success("already recorded — nothing stamped");
+    }
+    ctx.out.data(report, |_| human_summary(report));
+}
+
 fn print_status(ctx: &Ctx, report: &Report) {
     let pending = report.states.iter().filter(|s| !s.applied).count();
     for s in &report.states {
         let mark = if s.applied { "✓" } else { "·" };
-        let tail = if s.applied { "" } else { " (pending)" };
+        let tail = match (s.applied, report.adopted.contains(&s.version)) {
+            (true, _) => "",
+            (false, true) => " (pending — already in the schema, apply will record it)",
+            (false, false) => " (pending)",
+        };
         ctx.out.info(format!("{mark} {}{tail}", s.version));
     }
     ctx.out.step(format!(

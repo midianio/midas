@@ -6,6 +6,7 @@ pub mod docs;
 pub mod env;
 pub mod gh;
 pub mod git;
+pub mod instance;
 pub mod migrate;
 pub mod pr;
 pub mod pscale;
