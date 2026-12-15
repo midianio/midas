@@ -61,6 +61,8 @@ midas agent config check        # validate midas.toml [agents] + midas.local.tom
 midas upgrade                   # carry the project to a newer standard version via codemods — deferred
 ```
 
+Claude uses `--permission-mode auto` for `workspace-write`. See the [agent permission profiles](cli/README.md#agent-permission-profiles) for all adapters.
+
 Each project carries a `midas.toml` lockfile pinning its `midas` version (which governs the CLI, the
 embedded rules, **and** the shared-package versions — one git tag), declaring per-layer stack state,
 and ledgering intentional deviations. See `SPEC.md §5` (CLI), `§7` (drift/versioning), `§8`

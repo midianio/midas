@@ -6,7 +6,7 @@
 //! | profile           | claude                           | codex                                        | grok                               | agy                              |
 //! | ----------------- | -------------------------------- | -------------------------------------------- | ---------------------------------- | -------------------------------- |
 //! | `read-only`       | `--permission-mode plan`         | `-s read-only`                               | `--sandbox read-only --always-approve` | `--mode plan --sandbox`      |
-//! | `workspace-write` | `--permission-mode acceptEdits`  | `-s workspace-write`                         | `--sandbox workspace --always-approve` | `--mode accept-edits --sandbox` |
+//! | `workspace-write` | `--permission-mode auto`  | `-s workspace-write`                         | `--sandbox workspace --always-approve` | `--mode accept-edits --sandbox` |
 //! | `full`            | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | `--sandbox off --always-approve`   | `--dangerously-skip-permissions` |
 //!
 //! There is deliberately no "extra args" passthrough: every flag an agent receives is chosen
@@ -70,7 +70,7 @@ pub fn build(spec: &RunSpec) -> Invocation {
             push(&["-p", "--output-format", "text"]);
             match spec.permission {
                 Permission::ReadOnly => push(&["--permission-mode", "plan"]),
-                Permission::WorkspaceWrite => push(&["--permission-mode", "acceptEdits"]),
+                Permission::WorkspaceWrite => push(&["--permission-mode", "auto"]),
                 Permission::Full => push(&["--dangerously-skip-permissions"]),
             }
             if let Some(m) = spec.model {
@@ -202,7 +202,7 @@ mod tests {
         );
         assert!(has_seq(
             &args(AgentId::Claude, Permission::WorkspaceWrite),
-            &["--permission-mode", "acceptEdits"]
+            &["--permission-mode", "auto"]
         ));
         assert!(args(AgentId::Claude, Permission::Full)
             .contains(&"--dangerously-skip-permissions".to_string()));

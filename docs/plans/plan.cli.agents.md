@@ -122,7 +122,7 @@ tracked.
    | Profile | claude | codex | grok | agy |
    | --- | --- | --- | --- | --- |
    | `read-only` | `--permission-mode plan` | `-s read-only` | `--sandbox read-only --always-approve` | `--mode plan --sandbox` |
-   | `workspace-write` | `--permission-mode acceptEdits` | `-s workspace-write` | `--sandbox workspace --always-approve` | `--mode accept-edits --sandbox` |
+   | `workspace-write` | `--permission-mode auto` | `-s workspace-write` | `--sandbox workspace --always-approve` | `--mode accept-edits --sandbox` |
    | `full` | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | `--sandbox off --always-approve` | `--dangerously-skip-permissions` |
 
    A read-only run that still changes the working tree is reported and exits non-zero.
@@ -285,8 +285,6 @@ when those features are ported in Phase 2. Thin history is replaced in Phase 3.
 
 ## Known limits of Phase 1
 
-- claude `workspace-write` is `acceptEdits`: edits are allowed, shell commands still follow the
-  user's own Claude allow rules. That is strict, and may be too strict for jobs that must run tests.
 - agy `read-only` is `--mode plan --sandbox`. In the air review, agy's plan mode refused shell
   commands when headless, so agy may be a weak read-only reviewer until that is tested.
 - A rate-limit phrase printed by a test at the very end of an agent's error output could still

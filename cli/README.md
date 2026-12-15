@@ -121,6 +121,14 @@ PUBLIC_URL  = "{url}"
 # a deviation entry against a `hard`-escape rule is itself a check failure
 ```
 
+## Agent permission profiles
+
+| Profile | claude | codex | grok | agy |
+| --- | --- | --- | --- | --- |
+| `read-only` | `--permission-mode plan` | `-s read-only` | `--sandbox read-only --always-approve` | `--mode plan --sandbox` |
+| `workspace-write` | `--permission-mode auto` | `-s workspace-write` | `--sandbox workspace --always-approve` | `--mode accept-edits --sandbox` |
+| `full` | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | `--sandbox off --always-approve` | `--dangerously-skip-permissions` |
+
 ## `registry/conventions.json` — the embedded catalog
 
 The machine-readable mirror of `standards/`. One object per convention; `midas check` reads this (from
