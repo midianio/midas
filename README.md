@@ -60,12 +60,15 @@ midas agent review --base main  # one independent read-only review of main...HEA
 git diff | midas agent council --skill code-review --stdin  # parallel review of unstaged edits
 midas agent status              # installed agent CLIs, plans, quota windows               — shipped
 midas agent config check        # validate midas.toml [agents] + midas.local.toml          — shipped
+midas job start ../brief.json --branch fix/parser  # local foreground job, stops for human review
+midas job status --json         # inspect jobs across checkouts
 midas upgrade                   # carry the project to a newer standard version via codemods — deferred
 ```
 
 Claude uses `--permission-mode auto` for `workspace-write`. Claude and Codex default to premium
 with a 15% reserve. See the [agent profiles](cli/README.md#agent-permission-profiles) and
 [read-only council and review guide](cli/README.md#read-only-councils-and-reviews).
+The [job guide](cli/README.md#durable-local-jobs) covers briefs, verification and exact-commit acceptance.
 
 Each project carries a `midas.toml` lockfile pinning its `midas` version (which governs the CLI, the
 embedded rules, **and** the shared-package versions — one git tag), declaring per-layer stack state,

@@ -29,7 +29,7 @@ strategy = "hybrid"
 fallback = true
 timeout_seconds = 1800
 
-# Verification profile for agent jobs (consumed by `midas job`, a later phase).
+# Base-branch verification profile for `midas job`.
 [agents.verify.default]
 commands = [
   "cargo fmt --check",

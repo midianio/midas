@@ -23,7 +23,7 @@ midas/
 │       ├── agent/            # routing, adapters, process groups, council skills and reports
 │       ├── flow/             # ported midflow → midas flow (git, gh, pscale, env, config)
 │       ├── checks/           # mechanical check kinds (banned-call, file-structure, banned-file, managed-block)
-│       └── cmd/{flow,agent,check,drift,sync,doctor,add,new,dev,migrate,touch,templates}.rs   # shipped · upgrade/gen deferred
+│       └── cmd/{flow,agent,job,check,drift,sync,doctor,add,new,dev,migrate,touch,templates}.rs   # shipped · upgrade/gen deferred
 └── registry/                 # conventions.json (embedded at build); codemods later
 ```
 
@@ -55,6 +55,7 @@ agent-runnable contract is enforced once, centrally, not re-implemented per comm
 | `midas agent explain -p <prompt>` | same routing flags | `{selected, model, fallback_order, classification, ranking[], command, policy_source}` | 0 / 2 / 3 | **shipped** (launches nothing) |
 | `midas agent status` | — | `{agents[]{installed, enabled, plan, windows[], stale…}}` | 0 / 3 | **shipped** |
 | `midas agent config check` | — | `{ok, errors[], warnings[], shared, local, detection, agents, effective}` | 0 / 2 | **shipped** (fail-closed validation of `midas.toml [agents]` and `midas.local.toml`) |
+| `midas job <verb>` | start · status · logs · report · resume · cancel · accept | [job manifest, list or log](#durable-local-jobs) | 0 / 1 / 2 / 3 / 130 | **built** |
 | `midas setup` / `teardown` | `--no-db` / `--yes` | bootstrapped / torn down | 0 / 1 | later |
 | `midas gen types` | `--out` | written path | 0 / 1 | deferred |
 | `midas upgrade` | `--to <ver>`, `--dry-run` | applied codemods + residuals | 0 / 1 | deferred |
@@ -104,9 +105,12 @@ max     = "workspace-write" # the ceiling; a branch cannot raise its own
 [agents.routing]           # strategy · soft_limit · hard_limit · fallback · timeout_seconds
 strategy = "hybrid"
 [agents.review]
+required = true               # require an independent pass before job readiness
 lenses = ["arch", "testing"]  # optional focus for the single reviewer
 allow_skill_overrides = []    # built-in names the project may replace
-# [agents.verify.<name>] · [agents.resources] — consumed by later phases.
+[agents.verify.default]
+commands = ["cargo test"]     # trusted job commands from the base branch
+# [agents.resources] is reserved for Phase 4.
 # Who has which CLI/plan/model is NOT here: it lives in each person's git-ignored midas.local.toml
 # (`[agents.<cli>]`, `[routing]`, `[quota]`, `[resources]`). Unknown keys in either file are errors.
 
@@ -214,6 +218,107 @@ This backstop also checks root `.env`, `.env.local` and `midas.local.toml` metad
 observe unrelated refs, network activity or outside writes. Outside Git the council compares
 directory entries and metadata up to 4,096 entries and refuses larger trees.
 Nested launches need `--allow-nested` and cannot exceed their parent’s permission or request full.
+
+## Durable local jobs
+
+Start from a clean Git worktree. Save a JSON brief outside the checkout, for example in
+`../parser.json`. A writing job needs a goal, at least one allowed path and a verification
+profile defined on the base branch. Only the goal and allowed paths are required in the file
+when the base defines `[agents.verify.default]`. Unknown keys are errors.
+
+```json
+{
+  "goal": "Fix parsing of empty values and add a regression test",
+  "branch": "fix/empty-values",
+  "allowed_paths": ["cli/src/parser/", "cli/tests/*.rs"],
+  "non_goals": ["Changing the file format"],
+  "acceptance": ["Empty values round-trip"],
+  "verification": "default",
+  "swa": "SWA-123"
+}
+```
+
+Each of these starts a separate job. Pick one. SWA labels are stored locally and never fetched.
+
+```sh
+midas job start ../parser.json
+midas job start SWA-123 --brief ../parser.json --agent codex
+midas job start SWA-123 --goal "Fix empty values" --allow cli/src/ --branch fix/empty-values
+```
+
+`--branch` overrides the brief branch, which defaults to the current branch. Jobs reuse the
+checkout Git lists for that branch. For Midian the local coding worker's clone is checked first.
+Otherwise flow opens a local branch, uses an existing origin tracking ref, or creates a branch
+from the local policy revision. It registers a new instance without network or environment setup.
+Writing in the primary checkout is refused. `--permission` follows the [agent profiles](#agent-permission-profiles)
+and base ceiling. Full access requires confirmation on every attempt (`--yes` without a TTY).
+
+The command stays in the foreground. It prints the job ID and progress on stderr and streams
+agent and verification output to `output.log`. In another terminal, use the printed ID for
+`J123` below. Logs show a snapshot of all attempts. Cancel requests go to the current supervisor.
+
+```sh
+midas job status --json
+midas job status J123
+midas job logs J123
+midas job report J123
+midas job cancel J123
+midas job resume J123 --agent claude
+```
+
+**Gates.** Before launching, midas pins the base policy from the primary repo's
+`origin/<trunk>` or local `<trunk>`. It requires a locally available commit containing
+`midas.toml`. `--verify NAME` selects a named profile over the brief's choice. Read-only jobs
+can omit verification when there is no default profile. Commands run sequentially via
+`sh -c` (Windows `cmd /C`) with the policy timeout per process. They run in the job checkout
+outside the agent sandbox. Use trusted repositories because a base command can run branch code.
+
+The patch covers the working copy against the starting HEAD, including nonignored new files.
+Scope checks include staged paths and both sides of renames. Patterns are repository-relative.
+`src/` includes descendants, `src/*` matches immediate entries and `**` crosses directories.
+Scope is checked after execution and cannot prevent writes. Drift, failed checks and changes to
+the snapshot block readiness. With `[agents.review] required = true`, an independent read-only
+provider reviews the brief, answer and exact patch (up to 1 MiB). The reviewer must finish with
+`MIDAS_REVIEW: PASS`. All contributing providers and a detected caller are excluded.
+
+**Recovery.** Auth or quota stops, failures, interruptions and cancellations leave a handoff.
+Resume explicitly in the same worktree at the saved HEAD and tree. A new attempt gets the prior
+report and current base policy. The provider stays the same unless changed with `--agent`.
+If the supervisor died before checkpointing, inspect the checkout first. Resume snapshots the
+remaining edits before proceeding. No background daemon, resource queue or systemd unit is used.
+
+**Human decision.** The job stops at `ready-for-review`. Inspect the patch and commit it yourself
+in the job checkout. Acceptance checks the job branch tip against the verified tree and requires
+one commit directly on the recorded starting HEAD. To pin a specific tip, pass its full SHA.
+Read-only jobs use the original HEAD. Rejection also works before committing and preserves the edits.
+
+```sh
+midas job accept J123 --reason "Reviewed and tested"
+midas job accept J456 --reject --reason "Missing the empty-input case"
+```
+
+**State and JSON.** SQLite at `$XDG_STATE_HOME/midas/state.sqlite3` (default
+`~/.local/state/midas/state.sqlite3`) owns the history. Keep state outside the checkout.
+`jobs/<id>/` holds private exports, including the brief, manifest, events, patch, checks, log,
+Markdown report, handoff on failure and outcome after a decision. Attempt directories retain
+earlier patches and required reviews. These files can contain private source and diagnostics.
+Jobs survive checkout removal and have no automatic expiry.
+
+With `--json`, listing returns an array, logs return `{id, log}`, and single-job results
+return the manifest. The following fields describe the latest attempt.
+
+| Fields | Meaning |
+| --- | --- |
+| `id`, `brief`, `repository`, `worktree`, `branch` | Local ID, resolved brief and checkout identity |
+| `base_sha`, `policy_sha`, `result_tree`, `patch_sha256` | Starting commit, policy commit and nullable snapshot IDs |
+| `agent`, `model`, `permission`, `contributors`, `attempt`, `duration_ms` | Selected provider, optional model, permissions, providers used, attempt number and elapsed time |
+| `status`, `reason`, `answer`, `review` | Current state, detail, bounded answer and optional reviewer report |
+| `changed_paths`, `scope_drift`, `checks` | Path lists and ordered `{command, exit_code, duration_ms}` results |
+| `outcome` | Null until the single human decision, then `{revision, accepted, reason}` |
+
+States are `running`, `blocked: auth`, `limited`, `failed`, `interrupted`, `cancelled`,
+`ready-for-review`, `accepted` and `rejected`. A stopped start or resume exits 2, or 130 for a
+supervisor interrupt. Successful inspection and acknowledged cancellation exit 0.
 
 ## `registry/conventions.json` — the embedded catalog
 

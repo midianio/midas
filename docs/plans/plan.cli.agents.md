@@ -13,7 +13,7 @@ Everything it does moves into midas, and the bugs a four-model review verified g
 way in. This plan also takes in the midas-native job, task, and context design from the Astra
 review.
 
-Phases 1 and 2 are built (`midas agent`). Phases 3 to 7 are planned here.
+Phases 1 to 3 are built (`midas agent` and `midas job`). Phases 4 to 7 are planned here.
 
 ## What midas owns after this
 
@@ -21,7 +21,7 @@ Phases 1 and 2 are built (`midas agent`). Phases 3 to 7 are planned here.
 | --- | --- | --- |
 | Routing and one-shot runs | `midas agent run · explain · status · config check` | 1, built |
 | Read-only councils and reviews | `midas agent council`, `midas agent review` | 2, built |
-| Durable jobs | `midas job start · status · logs · report · resume · cancel · accept` | 3 |
+| Durable jobs | `midas job start · status · logs · report · resume · cancel · accept` | 3, built |
 | Resources | jobs as systemd user units in `midas.slice`; heavy-step queue; idle previews | 4 |
 | Subscription budget | `midas budget`, `midas job queue` (backfill) | 5 |
 | Tasks and claims | `midas task add · ready · claim · show · close` | 6 |
@@ -149,7 +149,7 @@ the prompt, JSON manifest, per-call inputs, answers and stderr tails. From Phase
 
 ```text
 ~/.local/state/midas/
-  state.sqlite3            tasks, edges, claims, jobs, attempts, artifacts, outcomes
+  state.sqlite3            jobs, attempts, events, artifacts, outcomes (tasks and claims in Phase 6)
   jobs/<job-id>/
     manifest.json          agent, model, permission, base sha, worktree
     brief.json             goal, allowed paths, non-goals, acceptance, verification
@@ -159,6 +159,8 @@ the prompt, JSON manifest, per-call inputs, answers and stderr tails. From Phase
     checks.json
     report.md
     outcome.json           accepted or rejected, and why
+    handoff.md             latest stopped attempt, until ready
+    attempt-<n>/           preserved patch, handoff and optional review evidence
 ```
 
 Job results live outside the worktree, so removing a worktree cannot lose them. SQLite is the
@@ -198,7 +200,7 @@ preference, weighted by strategy. Pacing already rewards unused quota that is ab
   manifest, including timings, status, outputs, exclusion reasons and artifact path.
 - `--skill` selects a compiled-in council or a project `.midas/skills/<name>/SKILL.md`.
   Project skills use a strict TOML header and Markdown body. Replacing a built-in requires
-  an explicit name in the base ref's `[agents.review] allow_skill_overrides`.
+  an explicit name in the trusted policy's `[agents.review] allow_skill_overrides`.
   See the [CLI guide](../../cli/README.md#read-only-councils-and-reviews) for examples and schema.
 
 #### Decisions
@@ -219,7 +221,10 @@ preference, weighted by strategy. Pacing already rewards unused quota that is ab
 - Each saved council or review prunes completed runs older than 30 days to limit retention of
   private prompts and diffs. Leave incomplete directories for diagnosis and jobs for acceptance.
 
-### Phase 3: durable jobs
+### Phase 3: durable jobs (built)
+
+See the [job guide](../../cli/README.md#durable-local-jobs) for brief and output schemas,
+examples and recovery steps. All seven commands support `--json`.
 
 - `midas job start <brief|SWA-123>`: reuse or create the worktree through `midas flow`, refuse a
   writing job in the primary checkout, record the manifest and brief, stream the log.

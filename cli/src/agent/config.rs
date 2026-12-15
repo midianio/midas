@@ -34,8 +34,7 @@ pub struct SharedAgents {
     pub permissions: PermissionPolicy,
     #[serde(default)]
     pub routing: RoutingPolicy,
-    /// Named verification profiles (`[agents.verify.<name>]`). Consumed by `midas job` (later
-    /// phase); parsed strictly now so the committed schema is stable.
+    /// Named verification profiles (`[agents.verify.<name>]`) used by `midas job`.
     #[serde(default)]
     pub verify: BTreeMap<String, VerifyProfile>,
     #[serde(default)]
