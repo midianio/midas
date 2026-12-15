@@ -65,7 +65,7 @@ fn parallel_panel_uses_private_read_only_commands_and_saves_every_report() {
     for agent in ["claude", "codex", "grok"] {
         s.fake(agent, r#"
 set -eu
-[ "$MIDAS_AGENT_DEPTH" = 1 ] && [ "$AI_ROUTER_DEPTH" = 1 ] || exit 7
+[ "$MIDAS_AGENT_PERMISSION" = read-only ] && [ "$MIDAS_AGENT_DEPTH" = 1 ] && [ "$AI_ROUTER_DEPTH" = 1 ] || exit 7
 cat > "$HOME/$MIDAS_AGENT_PARENT.input"
 while [ ! -f "$HOME/claude.input" ] || [ ! -f "$HOME/codex.input" ] || [ ! -f "$HOME/grok.input" ]; do sleep 0.03; done
 echo "debug $MIDAS_AGENT_PARENT" >&2
@@ -111,7 +111,7 @@ echo "answer $MIDAS_AGENT_PARENT"
         let flags = match id {
             "codex" => "-s read-only",
             "claude" => "--permission-mode plan",
-            "grok" => "--sandbox read-only --always-approve",
+            "grok" => "--sandbox read-only --always-approve --prompt-file /dev/stdin",
             _ => panic!("unexpected agent {id}"),
         };
         let command = m["command"]
@@ -342,6 +342,8 @@ fn review_sends_only_the_committed_diff_to_one_independent_agent() {
     let v = json(&out);
     assert_eq!(v["review"]["base"], "baseline");
     assert_eq!(v["review"]["head_sha"], git_sha(&s.project));
+    assert_eq!(v["review"]["dirty"], true);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("dirty worktree"));
     assert_eq!(v["members"].as_array().unwrap().len(), 1);
     let answer = v["members"][0]["output"].as_str().unwrap();
     for part in ["+committed change", "edge cases", "testing", "ux"] {
@@ -380,6 +382,12 @@ fn project_skills_cannot_shadow_builtins_without_base_permission() {
     let args = ["--skill", "code-review", "--dry-run"];
     let v = result(&s, &args, 0);
     assert_eq!(v["skill"], "builtin/code-review");
+    s.midas()
+        .args(["agent", "council"])
+        .args(args)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("ignoring project override"));
     let custom = result(&s, &["--skill", "custom", "--dry-run"], 0);
     assert_eq!(custom["members"][0]["lenses"][0], "custom");
     git(&s.project, &["add", "midas.toml"], None);
@@ -484,4 +492,229 @@ fn non_git_mutations_and_empty_reports_fail_closed() {
     assert_eq!(v["members"][0]["status"], "empty");
     assert_eq!(v["synthesis"]["status"], "skipped");
     assert_eq!(s.log().lines().count(), 2);
+}
+
+#[test]
+fn yes_cannot_escalate_a_nested_launch() {
+    let s = panel();
+    repo(&s, "[agents.permissions]\nmax = \"full\"\n");
+    for (parent, requested) in [
+        ("full", "full"),
+        ("workspace-write", "full"),
+        ("read-only", "workspace-write"),
+        ("unknown", "workspace-write"),
+    ] {
+        s.midas()
+            .env("MIDAS_AGENT_DEPTH", "1")
+            .env("MIDAS_AGENT_PERMISSION", parent)
+            .args([
+                "agent",
+                "run",
+                "--allow-nested",
+                "--yes",
+                "--permission",
+                requested,
+                "-p",
+                "test",
+            ])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("nested launch"));
+    }
+    assert!(s.log().is_empty());
+}
+
+#[test]
+fn normal_exit_cleans_up_background_processes() {
+    let s = panel();
+    s.local(&["claude"], &[]);
+    s.fake("claude", r#"(sleep 0.4; touch "$HOME/leak") & echo answer"#);
+    result(&s, &["--no-synthesis", "test"], 0);
+    std::thread::sleep(std::time::Duration::from_millis(550));
+    assert!(!s.home.join("leak").exists());
+}
+
+#[test]
+fn dry_run_has_no_state_requirement_and_failures_show_the_last_diagnostic() {
+    let s = panel();
+    s.local(&["claude"], &[]);
+    let out = s
+        .midas()
+        .env_remove("HOME")
+        .args(["agent", "council", "--dry-run", "--json", "question"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(json(&out)["artifact_dir"].is_null());
+    s.fake("claude", "echo earlier >&2; echo reason >&2; exit 4");
+    s.midas()
+        .args(["agent", "council", "question"])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains("reason"));
+}
+
+#[test]
+fn retention_only_removes_completed_old_runs() {
+    let s = panel();
+    let parent = s.home.join(".local/state/midas/councils");
+    for name in ["1-42-council", "1-42-review", "other", "1-42-job"] {
+        write(&parent, &format!("{name}/manifest.json"), "{}");
+    }
+    write(&parent, "1-13-review/prompt.md", "active");
+    std::os::unix::fs::symlink(parent.join("other"), parent.join("1-44-review")).unwrap();
+    result(&s, &["--dry-run", "question"], 0);
+    assert!(parent.join("1-42-review").exists());
+    artifacts(&result(&s, &["question"], 0));
+    for name in ["1-42-council", "1-42-review"] {
+        assert!(!parent.join(name).exists());
+    }
+    for name in ["other", "1-42-job", "1-13-review", "1-44-review"] {
+        assert!(parent.join(name).exists());
+    }
+}
+
+#[test]
+fn member_artifact_error_still_saves_manifest_and_checks_shared_tree() {
+    let s = panel();
+    repo(&s, "");
+    s.fake("grok",r#"cdpath=$(echo "$HOME"/.local/state/midas/councils/*/grok); mkdir "$cdpath/output.md"; sleep 0.35; echo changed > .env; echo report"#);
+    git(
+        &s.project,
+        &[
+            "config",
+            "core.excludesFile",
+            s.home.join("ignore").to_str().unwrap(),
+        ],
+        None,
+    );
+    write(&s.home, "ignore", ".env\n");
+    let v = result(&s, &["question"], 2);
+    artifacts(&v);
+    let members = v["members"].as_array().unwrap();
+    assert!(members.iter().any(
+        |m| m["status"] == "error" && m["stderr_tail"].as_str().unwrap().contains("artifacts")
+    ));
+    assert!(members.iter().any(|m| m["status"] == "ok"));
+    assert_eq!(v["read_only_violation"], true);
+    assert_eq!(v["synthesis"]["status"], "skipped");
+}
+
+#[test]
+fn outside_git_walk_has_a_limit() {
+    let s = panel();
+    for i in 0..4097 {
+        write(&s.project, &i.to_string(), "");
+    }
+    s.midas()
+        .args(["agent", "council", "question"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("4096 entries"));
+    assert!(s.log().is_empty());
+}
+
+#[test]
+fn review_refuses_missing_empty_unrelated_and_oversized_ranges() {
+    let s = panel();
+    s.midas().args(["agent", "review"]).assert().code(3);
+    repo(&s, "");
+    s.midas()
+        .args(["agent", "review"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("no changes"));
+    git(&s.project, &["checkout", "-q", "--orphan", "new"], None);
+    git(&s.project, &["commit", "-qm", "other"], None);
+    s.midas()
+        .args(["agent", "review", "--base", "main"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("merge base"));
+    write(&s.project, "big", &"a".repeat(1024 * 1024));
+    git(&s.project, &["add", "big"], None);
+    git(&s.project, &["commit", "-qm", "large"], None);
+    s.midas()
+        .args(["agent", "review", "--base", "HEAD~1"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("diff exceeds"));
+    assert!(s.log().is_empty());
+}
+
+#[test]
+fn skill_header_and_project_boundary_are_strict() {
+    let s = panel();
+    let file = ".midas/skills/custom/SKILL.md";
+    let args = ["agent", "council", "--skill", "custom", "--dry-run"];
+    for body in [
+        "missing header",
+        "+++\nlenses=['arch']\nunknown=true\n+++\ntext",
+    ] {
+        write(&s.project, file, body);
+        s.midas().args(args).assert().code(3);
+    }
+    fs::remove_file(s.project.join(file)).unwrap();
+    write(&s.home, "outside", "+++\nlenses=['arch']\n+++\ntext");
+    std::os::unix::fs::symlink(s.home.join("outside"), s.project.join(file)).unwrap();
+    s.midas()
+        .args(args)
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("inside the project"));
+}
+
+#[test]
+fn interrupt_stops_all_members_and_skips_synthesis() {
+    let s = panel();
+    for name in ["grok", "claude", "codex"] {
+        s.fake(
+            name,
+            r#"(sleep 1; touch "$HOME/leak") & touch "$HOME/$MIDAS_AGENT_PARENT"; wait"#,
+        );
+    }
+    let child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("midas"))
+        .env_clear()
+        .env("HOME", &s.home)
+        .env(
+            "PATH",
+            format!("{}:{}", s.bin.display(), std::env::var("PATH").unwrap()),
+        )
+        .env("GIT_CEILING_DIRECTORIES", s._keep.path())
+        .current_dir(&s.project)
+        .args([
+            "--root",
+            s.project.to_str().unwrap(),
+            "agent",
+            "council",
+            "--timeout",
+            "5",
+            "--json",
+            "question",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    for _ in 0..250 {
+        if ["grok", "codex", "claude"]
+            .iter()
+            .all(|n| s.home.join(n).exists())
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(130));
+    let v = json(&out);
+    artifacts(&v);
+    assert!(v["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|m| m["status"] == "interrupted"));
+    assert_eq!(v["synthesis"]["status"], "skipped");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert!(!s.home.join("leak").exists());
 }

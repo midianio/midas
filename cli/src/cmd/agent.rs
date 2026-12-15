@@ -384,6 +384,7 @@ fn run_agent(ctx: &Ctx, args: RunArgs) -> CliResult {
     exec::nested_guard(&process_env, args.allow_nested).map_err(CliError::expected)?;
 
     let r = route_prompt(ctx, &args.route, args.allow_nested)?;
+    exec::nested_permission(&process_env, r.permission).map_err(CliError::expected)?;
     if r.permission == Permission::Full
         && !ctx.confirm(
             &format!(

@@ -91,6 +91,11 @@ pub fn council(ctx: &Ctx, args: CouncilArgs) -> CliResult {
         let (lenses, skill) = if let Some(name) = args.skill {
             let skill = skills::load(&workspace.root, &settings.shared, &name)
                 .map_err(|e| CliError::usage(format!("{e:#}")))?;
+            if skill.ignored_override {
+                ctx.out.warn(format!(
+                    "ignoring project override of {name} without trusted policy permission"
+                ));
+            }
             prompt = format!("{}\n\n{prompt}", skill.instructions);
             (skill.lenses, Some(skill.source))
         } else if args.lenses.is_empty() {
@@ -129,6 +134,11 @@ pub fn review(ctx: &Ctx, args: ReviewArgs) -> CliResult {
             })?;
         let (review, diff) = Review::diff(&workspace.root, base)
             .map_err(|e| CliError::expected(format!("{e:#}")))?;
+        if review.dirty {
+            ctx.out.warn(
+                "dirty worktree: the reviewer can see local edits outside the committed diff",
+            );
+        }
         let focus = args.focus.unwrap_or_default();
         let prompt = format!("Independent code review of {base}...HEAD. Review only defects introduced in this diff. Check correctness, conventions, compatibility and missing tests. Cite changed files and lines. State explicitly if there are no findings.\n{focus}\n\n--- Diff ---\n{diff}");
         let mut lenses = settings.shared.config.review.lenses.clone();
@@ -162,21 +172,28 @@ fn run(
         ctx.out.warn(warning);
     }
     if !args.dry_run {
-        ctx.out.step(format!(
-            "Saving {} to {}",
-            report.kind,
-            report.artifact_dir.display()
-        ));
-        report.execute(&workspace, &env, &input.prompt, interrupt_flag())?;
+        let dir = report.artifact_dir.as_deref().unwrap();
+        ctx.out
+            .step(format!("Saving {} to {}", report.kind, dir.display()));
+        let parent = dir.parent().unwrap().to_owned();
+        let interrupted = interrupt_flag();
+        report.execute(&workspace, &env, &input.prompt, interrupted.clone())?;
+        if let Err(e) = crate::agent::council::prune(&parent) {
+            ctx.out.warn(format!("council retention: {e}"));
+        }
+        if interrupted.load(std::sync::atomic::Ordering::SeqCst) {
+            ctx.out.data(&report, |_| human(&report));
+            return Err(CliError::Interrupted);
+        }
     }
     ctx.out.data(&report, |_| human(&report));
     if report.read_only_violation {
-        Err(CliError::expected("read-only violation — working tree changed or could not be verified, inspect it before trusting this run"))
+        Err(CliError::expected("the working tree changed during the run (by a member or anything else) or could not be verified"))
     } else if !report.ok {
         Err(CliError::expected(format!(
             "{} incomplete — see {}",
             report.kind,
-            report.artifact_dir.display()
+            report.artifact_dir.as_deref().unwrap().display()
         )))
     } else {
         Ok(())
@@ -233,16 +250,30 @@ fn plan(
             reasons.join(" · ")
         )));
     };
-    let artifact_dir = workspace
-        .artifact_dir(env, kind)
-        .map_err(|e| CliError::usage(e.to_string()))?;
+    let artifact_dir = if args.dry_run {
+        None
+    } else {
+        Some(
+            workspace
+                .artifact_dir(env, kind)
+                .map_err(|e| CliError::usage(e.to_string()))?,
+        )
+    };
     let plan = |score: &Score, lenses, synthesis| {
         let attempt = Attempt {
             agent: score.agent,
             model: score.model.clone(),
             effort: settings.agent(score.agent).effort,
         };
-        Member::plan(workspace, &artifact_dir, attempt, lenses, synthesis)
+        Member::plan(
+            workspace,
+            artifact_dir
+                .as_deref()
+                .unwrap_or_else(|| std::path::Path::new("<dry-run>")),
+            attempt,
+            lenses,
+            synthesis,
+        )
     };
     let count = if review {
         1
@@ -258,15 +289,7 @@ fn plan(
     for lenses in groups {
         let mut focus = request.clone();
         if !review {
-            let description = lenses
-                .iter()
-                .map(|name| skills::lens(name))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let classification = classify(&description, "");
-            if classification.task != crate::agent::classify::Task::General {
-                focus.classification = classification;
-            }
+            focus.classification.focus(&lenses);
         }
         let score = route::rank(&agents, &focus)
             .into_iter()
@@ -334,10 +357,15 @@ fn human(report: &Report) -> String {
         } else if member.status == "ok" {
             text.push_str(member.output.trim_end());
             text.push('\n');
+        } else if let Some(line) = member.stderr_tail.trim_end().lines().last() {
+            text.push_str(&format!("  {line}\n"));
         }
     }
     if !report.dry_run {
-        text.push_str(&format!("\nSaved to {}", report.artifact_dir.display()));
+        text.push_str(&format!(
+            "\nSaved to {}",
+            report.artifact_dir.as_deref().unwrap().display()
+        ));
     }
     text.trim_end().into()
 }

@@ -10,6 +10,7 @@ pub struct Skill {
     pub lenses: Vec<String>,
     pub instructions: String,
     pub source: String,
+    pub ignored_override: bool,
 }
 
 fn builtin(name: &str) -> Option<(&'static str, &'static str)> {
@@ -62,7 +63,7 @@ pub fn load(root: &Path, policy: &LoadedShared, name: &str) -> Result<Skill> {
     }
     let path = root.join(".midas/skills").join(name).join("SKILL.md");
     if let Some((lenses, instructions)) = builtin(name) {
-        let allowed = policy.base_ref.is_some()
+        let allowed = policy.trusted
             && policy
                 .config
                 .review
@@ -73,6 +74,7 @@ pub fn load(root: &Path, policy: &LoadedShared, name: &str) -> Result<Skill> {
             return Ok(Skill {
                 lenses: lenses.split(',').map(str::to_owned).collect(),
                 instructions: instructions.into(),
+                ignored_override: !allowed && path.try_exists()?,
                 source: format!("builtin/{name}"),
             });
         }
@@ -95,6 +97,34 @@ pub fn load(root: &Path, policy: &LoadedShared, name: &str) -> Result<Skill> {
     Ok(Skill {
         lenses: header.lenses,
         instructions: body.trim().into(),
+        ignored_override: false,
         source: path.display().to_string(),
     })
+}
+
+#[test]
+fn trusted_primary_policy_can_authorize_an_override_without_a_ref() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let dir = root.join(".midas/skills/research");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("SKILL.md"), "+++\nlenses=['arch']\n+++\ncustom").unwrap();
+    let mut policy = LoadedShared {
+        config: Default::default(),
+        source: "primary".into(),
+        trusted: true,
+        base_ref: None,
+        warnings: vec![],
+    };
+    policy
+        .config
+        .review
+        .allow_skill_overrides
+        .push("research".into());
+    assert_eq!(
+        load(&root, &policy, "research").unwrap().instructions,
+        "custom"
+    );
+    policy.trusted = false;
+    assert!(load(&root, &policy, "research").unwrap().ignored_override);
 }

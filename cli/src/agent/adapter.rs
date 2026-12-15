@@ -200,6 +200,21 @@ mod tests {
             .any(|w| w.iter().zip(seq).all(|(a, b)| a == b))
     }
 
+    #[test]
+    #[cfg(unix)]
+    fn private_prompts_use_stdin_with_exact_read_only_arguments() {
+        for (agent, expected) in [
+            (AgentId::Grok, "--cwd /work/repo --output-format plain --sandbox read-only --always-approve --prompt-file /dev/stdin"),
+            (AgentId::Claude, "-p --output-format text --permission-mode plan"),
+            (AgentId::Codex, "exec -s read-only -C /work/repo -o /tmp/scratch/last-message.txt -"),
+        ] {
+            let inv = build(&RunSpec {private_prompt: true, ..spec(agent, Permission::ReadOnly, "private")}).unwrap();
+            assert_eq!(inv.args, expected.split_whitespace().collect::<Vec<_>>());
+            assert_eq!(inv.stdin.as_deref(), Some("private"));
+            assert!(inv.files.is_empty());
+        }
+    }
+
     const BYPASS_FLAGS: &[&str] = &[
         "--dangerously-skip-permissions",
         "--dangerously-bypass-approvals-and-sandbox",

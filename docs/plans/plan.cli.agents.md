@@ -201,6 +201,24 @@ preference, weighted by strategy. Pacing already rewards unused quota that is ab
   an explicit name in the base ref's `[agents.review] allow_skill_overrides`.
   See the [CLI guide](../../cli/README.md#read-only-councils-and-reviews) for examples and schema.
 
+#### Decisions
+
+- Nested calls inherit `MIDAS_AGENT_PERMISSION`. Missing or unknown parent permissions cap
+  the child at read-only. Even a confirmed full parent cannot authorize a nested full launch.
+- Reap Unix leaders after group cleanup to prevent PID reuse. Linux also kills the direct child
+  on parent death. Detached descendants still need the Phase 4 resource boundary.
+- The fingerprint is a backstop. Concurrent edits invalidate results regardless of author.
+  Include metadata for ignored root `.env`, `.env.local` and `midas.local.toml` without reading
+  secrets. Limit non-Git snapshots to 4,096 entries to bound accidental home-directory scans.
+- Cap review input at 1 MiB to reject oversized diffs before calling a reviewer. Warn and
+  record `review.dirty` because the reviewer can see edits absent from the committed diff.
+- Trusted policy (including primary fallback) authorizes project overrides. Warn on shadowing.
+  Keep branch skills out of job gates. Use explicit task mappings so prose edits cannot reroute lenses.
+- Preserve member I/O errors and other reports in the manifest. Interrupts exit 130 for shell
+  callers. Dry runs use placeholder paths and a null artifact directory so they need no home.
+- Each saved council or review prunes completed runs older than 30 days to limit retention of
+  private prompts and diffs. Leave incomplete directories for diagnosis and jobs for acceptance.
+
 ### Phase 3: durable jobs
 
 - `midas job start <brief|SWA-123>`: reuse or create the worktree through `midas flow`, refuse a

@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 // ---------------------------------------------------------------------------------------------
 
 pub const DEPTH_VAR: &str = "MIDAS_AGENT_DEPTH";
+const PERMISSION_VAR: &str = "MIDAS_AGENT_PERMISSION";
 pub const PARENT_VAR: &str = "MIDAS_AGENT_PARENT";
 /// `air`'s variable: honored and propagated so the two tools refuse each other while both exist.
 const LEGACY_DEPTH_VAR: &str = "AI_ROUTER_DEPTH";
@@ -60,13 +61,27 @@ pub fn nested_guard(env: &Env, allow_nested: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Environment additions for a child agent: one level deeper, and who launched it.
-pub fn child_env(env: &Env, agent: AgentId) -> Vec<(String, String)> {
+/// Legacy parents do not advertise a sandbox. Allow only inspection in that case.
+pub fn nested_permission(env: &Env, permission: Permission) -> Result<(), String> {
+    let ceiling = match env.get(PERMISSION_VAR) {
+        Some("workspace-write" | "full") => Permission::WorkspaceWrite,
+        _ => Permission::ReadOnly,
+    };
+    if depth(env) > 0 && permission > ceiling {
+        return Err(format!(
+            "nested launch cannot exceed {ceiling} (requested {permission})"
+        ));
+    }
+    Ok(())
+}
+
+pub fn child_env(env: &Env, agent: AgentId, permission: Permission) -> Vec<(String, String)> {
     let next = (depth(env) + 1).to_string();
     vec![
         (DEPTH_VAR.into(), next.clone()),
         (LEGACY_DEPTH_VAR.into(), next),
         (PARENT_VAR.into(), agent.as_str().into()),
+        (PERMISSION_VAR.into(), permission.as_str().into()),
     ]
 }
 
@@ -116,9 +131,9 @@ pub(super) fn git_bytes(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
     out.status.success().then_some(out.stdout)
 }
 
-/// A fingerprint of everything an agent could have changed in the work tree: HEAD, the index and
+/// A backstop for concurrent changes in the work tree: HEAD, the index and
 /// status, tracked content, and each untracked file's size and mtime. `None` outside git.
-/// Ignored paths (build output) are deliberately not part of it.
+/// Also cover common ignored root config files without opening their contents or following links.
 pub fn tree_state(cwd: &Path) -> Option<String> {
     let top = git_bytes(cwd, &["rev-parse", "--show-toplevel"])?;
     let top = std::path::PathBuf::from(String::from_utf8_lossy(&top).trim());
@@ -129,6 +144,24 @@ pub fn tree_state(cwd: &Path) -> Option<String> {
     let mut h = Sha256::new();
     h.update(git_bytes(cwd, &["rev-parse", "HEAD"]).unwrap_or_default());
     h.update(&status);
+    for file in [".env", ".env.local", "midas.local.toml"] {
+        match top.join(file).symlink_metadata() {
+            Ok(meta) => {
+                h.update(file);
+                h.update(meta.len().to_le_bytes());
+                h.update(
+                    meta.modified()
+                        .ok()?
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()?
+                        .as_nanos()
+                        .to_le_bytes(),
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
     // Cover staged-only changes even if the working copy is already dirty or HEAD is unborn.
     h.update(git_bytes(cwd, &["ls-files", "--stage", "-z"])?);
     h.update(git_bytes(
@@ -212,6 +245,44 @@ pub struct ProcessRunner {
     pub echo: Option<crate::core::Output>,
 }
 
+// Keep the leader unreaped until the last group signal. Its PID cannot be recycled
+// between observing exit and cleaning up background descendants.
+#[cfg(unix)]
+fn exited(child: &std::process::Child) -> std::io::Result<bool> {
+    unsafe {
+        let mut info = std::mem::zeroed::<libc::siginfo_t>();
+        if libc::waitid(
+            libc::P_PID,
+            child.id() as _,
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+        ) == 0
+        {
+            return Ok(info.si_pid() != 0);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            Ok(false)
+        } else {
+            Err(err)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn poll(child: &mut std::process::Child) -> std::io::Result<Option<std::process::ExitStatus>> {
+    if !exited(child)? {
+        return Ok(None);
+    }
+    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    child.wait().map(Some)
+}
+
+#[cfg(windows)]
+fn poll(child: &mut std::process::Child) -> std::io::Result<Option<std::process::ExitStatus>> {
+    child.try_wait()
+}
+
 /// Kill the child's whole process tree and reap it. Unix: the child leads its own process group —
 /// TERM the group, give it a grace window, then KILL whatever is left (grandchildren included).
 /// Windows: `taskkill /T /F` fells the tree.
@@ -222,7 +293,7 @@ fn kill_tree(child: &mut std::process::Child) {
         unsafe { libc::kill(-pgid, libc::SIGTERM) };
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
-            if matches!(child.try_wait(), Ok(Some(_))) {
+            if exited(child).unwrap_or(true) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -293,6 +364,21 @@ impl Runner for ProcessRunner {
         {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
+            #[cfg(target_os = "linux")]
+            unsafe {
+                let parent = libc::getpid();
+                // Only async-signal-safe operations between fork and exec. Close the race
+                // where the parent died before the child could arm the signal.
+                cmd.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent {
+                        libc::_exit(1);
+                    }
+                    Ok(())
+                });
+            }
         }
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -323,7 +409,7 @@ impl Runner for ProcessRunner {
 
         let mut outcome = Outcome::default();
         let status = loop {
-            match child.try_wait() {
+            match poll(&mut child) {
                 Ok(Some(status)) => break Some(status),
                 Ok(None) => {}
                 Err(_) => break None,
@@ -546,7 +632,7 @@ pub fn run_with_fallback(
         let outcome = runner.run(
             &inv,
             plan.cwd,
-            &child_env(plan.env, attempt.agent),
+            &child_env(plan.env, attempt.agent, plan.permission),
             plan.timeout,
         );
         let after = tree();
@@ -639,7 +725,12 @@ mod tests {
 
     #[test]
     fn child_env_goes_one_level_deeper() {
-        let vars = child_env(&env(&[(DEPTH_VAR, "1")]), AgentId::Grok);
+        let vars = child_env(
+            &env(&[(DEPTH_VAR, "1")]),
+            AgentId::Grok,
+            Permission::WorkspaceWrite,
+        );
+        assert!(vars.contains(&(PERMISSION_VAR.into(), "workspace-write".into())));
         assert!(vars.contains(&(DEPTH_VAR.to_string(), "2".to_string())));
         assert!(vars.contains(&("AI_ROUTER_DEPTH".to_string(), "2".to_string())));
         assert!(vars.contains(&(PARENT_VAR.to_string(), "grok".to_string())));

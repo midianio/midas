@@ -10,11 +10,14 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub const MAX_DIFF_BYTES: usize = 1024 * 1024;
 pub const MAX_MEMBERS: usize = 3;
 
 #[derive(Clone, Serialize)]
@@ -22,6 +25,7 @@ pub struct Review {
     pub base: String,
     pub base_sha: String,
     pub head_sha: String,
+    pub dirty: bool,
 }
 
 impl Review {
@@ -35,18 +39,37 @@ impl Review {
         let base_sha = commit(base)?;
         let head_sha = commit("HEAD")?;
         let range = format!("{base_sha}...{head_sha}");
-        let diff = exec::git_bytes(
-            root,
-            &[
+        let dirty = !exec::git_bytes(root, &["status", "--porcelain", "-z"])
+            .context("could not check review worktree")?
+            .is_empty();
+        let mut child = Command::new("git")
+            .current_dir(root)
+            .args([
                 "diff",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-color",
                 &range,
                 "--",
-            ],
-        )
-        .with_context(|| format!("cannot diff {base}...HEAD (check the merge base)"))?;
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut diff = Vec::new();
+        let read = child
+            .stdout
+            .take()
+            .unwrap()
+            .take(MAX_DIFF_BYTES as u64 + 1)
+            .read_to_end(&mut diff);
+        let status = child.wait()?;
+        read?;
+        if diff.len() > MAX_DIFF_BYTES {
+            bail!("review diff exceeds {MAX_DIFF_BYTES} bytes");
+        }
+        if !status.success() {
+            bail!("cannot diff {base}...HEAD (check the merge base)");
+        }
         if diff.is_empty() {
             bail!("no changes in {base}...HEAD");
         }
@@ -55,6 +78,7 @@ impl Review {
                 base: base.into(),
                 base_sha,
                 head_sha,
+                dirty,
             },
             String::from_utf8_lossy(&diff).into_owned(),
         ))
@@ -71,7 +95,7 @@ pub struct Report {
     pub skill: Option<String>,
     pub review: Option<Review>,
     pub cwd: PathBuf,
-    pub artifact_dir: PathBuf,
+    pub artifact_dir: Option<PathBuf>,
     pub timeout_seconds: u64,
     pub excluded: BTreeMap<AgentId, String>,
     pub members: Vec<Member>,
@@ -141,11 +165,21 @@ impl Member {
         })
     }
 
-    fn run(&mut self, run: &Run, prompt: String) -> Result<()> {
+    fn run(&mut self, run: &Run, prompt: String) {
+        if let Err(e) = self.try_run(run, prompt) {
+            self.status = "error";
+            self.stderr_tail = format!("saving {} artifacts: {e:#}", self.directory);
+        }
+    }
+
+    fn try_run(&mut self, run: &Run, prompt: String) -> Result<()> {
         let dir = run.dir.join(&self.directory);
         fs::create_dir(&dir)?;
         fs::write(dir.join("prompt.md"), &prompt)?;
         let inv = &mut self.invocation;
+        for (path, _) in &inv.files {
+            fs::write(path, &prompt)?;
+        }
         if inv.stdin.is_some() {
             inv.stdin = Some(prompt);
         }
@@ -156,7 +190,7 @@ impl Member {
         .run(
             inv,
             &run.workspace.root,
-            &exec::child_env(run.env, self.agent),
+            &exec::child_env(run.env, self.agent, Permission::ReadOnly),
             run.timeout,
         );
         inv.stdin = None;
@@ -191,12 +225,19 @@ impl Member {
 /// Outside git, fingerprint ordinary project files without following symlinks.
 fn directory_state(root: &Path) -> Result<String> {
     let mut hash = Sha256::new();
+    const LIMIT: usize = 4096;
+    let mut paths = Vec::new();
     for item in ignore::WalkBuilder::new(root)
         .standard_filters(false)
-        .sort_by_file_path(Ord::cmp)
         .build()
     {
-        let path = item?.into_path();
+        if paths.len() == LIMIT {
+            bail!("outside git, council inspection is limited to {LIMIT} entries");
+        }
+        paths.push(item?.into_path());
+    }
+    paths.sort_unstable();
+    for path in paths {
         hash.update(path.as_os_str().as_encoded_bytes());
         let meta = path.symlink_metadata()?;
         if meta.is_file() {
@@ -297,7 +338,10 @@ impl Report {
         prompt: &str,
         interrupted: Arc<AtomicBool>,
     ) -> Result<()> {
-        let dir = &self.artifact_dir;
+        let dir = self
+            .artifact_dir
+            .as_deref()
+            .context("dry-run has no artifact directory")?;
         let run = Run {
             workspace,
             env,
@@ -306,7 +350,8 @@ impl Report {
             baseline: workspace.fingerprint()?,
             timeout: Duration::from_secs(self.timeout_seconds),
         };
-        fs::create_dir_all(dir.parent().context("missing state directory")?)?;
+        let parent = dir.parent().context("missing state directory")?;
+        fs::create_dir_all(parent)?;
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -333,7 +378,7 @@ impl Report {
             }
             for h in handles {
                 h.join()
-                    .map_err(|_| anyhow::anyhow!("council worker panicked"))??;
+                    .map_err(|_| anyhow::anyhow!("council worker panicked"))?;
             }
             Ok(())
         })?;
@@ -360,11 +405,12 @@ impl Report {
                         member.output
                     ));
                 }
-                synth.run(&run, input)?;
+                synth.run(&run, input);
                 self.read_only_violation |= synth.read_only_violation || run.changed();
             }
         }
-        self.ok = !self.read_only_violation
+        self.ok = !run.interrupted.load(Ordering::SeqCst)
+            && !self.read_only_violation
             && self
                 .members
                 .iter()
@@ -373,4 +419,31 @@ impl Report {
         fs::write(dir.join("manifest.json"), serde_json::to_vec_pretty(self)?)?;
         Ok(())
     }
+}
+
+/// Only completed runs in our own naming scheme. Never follow links or sweep jobs.
+pub fn prune(parent: &Path) -> Result<()> {
+    let cutoff = SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_millis()
+        .saturating_sub(30 * 86400 * 1000);
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let mut parts = name.split('-');
+        let Some(stamp) = parts.next().and_then(|s| s.parse::<u128>().ok()) else {
+            continue;
+        };
+        if stamp < cutoff
+            && parts.next().is_some_and(|s| s.parse::<u32>().is_ok())
+            && matches!(parts.next(), Some("review" | "council"))
+            && parts.next().is_none()
+            && entry.file_type()?.is_dir()
+            && entry.path().join("manifest.json").is_file()
+        {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
 }

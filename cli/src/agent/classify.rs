@@ -55,6 +55,23 @@ pub struct Classification {
     pub context_chars: usize,
 }
 
+/// Route a panel by the first known focus. Custom names retain the question's fit.
+impl Classification {
+    pub fn focus(&mut self, lenses: &[String]) {
+        for lens in lenses {
+            let task = match lens.as_str() {
+                "arch" | "security" | "simplicity" | "testing" | "perf" => Task::DeepCode,
+                "ux" | "product" => Task::UiDesign,
+                "docs" | "mechanics" | "alternatives" | "risks" => Task::Research,
+                _ => continue,
+            };
+            self.task = task;
+            self.affinities = affinity_map(task.affinities());
+            break;
+        }
+    }
+}
+
 struct Rule {
     re: Regex,
     task: Task,
@@ -334,4 +351,15 @@ mod tests {
         let c = classify("summarize", &"é".repeat(9000));
         assert_eq!(c.context_chars, 9000);
     }
+}
+
+#[test]
+fn lens_routing_uses_names_and_preserves_custom_intent() {
+    let mut c = classify("research", "");
+    c.focus(&["custom ux".into()]);
+    assert_eq!(c.task, Task::Research);
+    c.focus(&["testing".into(), "ux".into()]);
+    assert_eq!(c.task, Task::DeepCode);
+    c.focus(&["ux".into()]);
+    assert_eq!(c.task, Task::UiDesign);
 }

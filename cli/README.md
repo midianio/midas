@@ -50,8 +50,8 @@ agent-runnable contract is enforced once, centrally, not re-implemented per comm
 | `midas proxy` | `--port` (default 80, or `MIDAS_PROXY_PORT`) | logs only | 0 / 1 | **shipped** (routes `<name>.<project>.localhost` to each running instance; `midas dev` starts it when `[dev] proxy` is set) |
 | `midas migrate [apply\|status]` | `--force` on apply | `{newly_applied, states[]}` | 0 / 1 / 2 / 3 | **shipped** (forward-only runner over the local tunnel; apply requires isolation unless `--force`; OPS-0008/0009) |
 | `midas agent run -p <prompt>` | `--stdin`, `--agent`, `--model`, `--effort`, `--strategy`, `--exclude`, `--second-opinion`, `--permission read-only\|workspace-write\|full`, `--no-fallback`, `--timeout`, `--allow-nested` | `{agent, model, permission, exit_code, output, attempts[], tree_changed, read_only_violation}` | 0 / 1 / 2 / 3 | **shipped** (routes across claude·codex·grok·agy on task fit + quota; permission profile enforced by each CLI's own flags; fallback only on a real rate-limit/auth signal with an unchanged work tree; process-group kill on timeout) |
-| `midas agent council [question]` | `--lenses`, `--skill`, `--stdin`, `--synthesizer`, `--no-synthesis`, `--dry-run` | [council report](#read-only-councils-and-reviews) | 0 / 1 / 2 / 3 | **built** |
-| `midas agent review` | `--base`, `--focus`, `--dry-run` | same report with `review{base, base_sha, head_sha}` | 0 / 1 / 2 / 3 | **built** |
+| `midas agent council [question]` | `--lenses`, `--skill`, `--stdin`, `--synthesizer`, `--no-synthesis`, `--dry-run` | [council report](#read-only-councils-and-reviews) | 0 / 1 / 2 / 3 / 130 | **built** |
+| `midas agent review` | `--base`, `--focus`, `--dry-run` | same report with `review{base, base_sha, head_sha, dirty}` | 0 / 1 / 2 / 3 / 130 | **built** |
 | `midas agent explain -p <prompt>` | same routing flags | `{selected, model, fallback_order, classification, ranking[], command, policy_source}` | 0 / 2 / 3 | **shipped** (launches nothing) |
 | `midas agent status` | — | `{agents[]{installed, enabled, plan, windows[], stale…}}` | 0 / 3 | **shipped** |
 | `midas agent config check` | — | `{ok, errors[], warnings[], shared, local, detection, agents, effective}` | 0 / 2 | **shipped** (fail-closed validation of `midas.toml [agents]` and `midas.local.toml`) |
@@ -152,6 +152,7 @@ midas agent review --base main --focus "Backwards compatibility" --json
 excluding a detected caller. The default base is the resolved policy trunk, preferring
 `origin/<trunk>` over the local branch. Use `--base` to change the comparison or supply a
 missing ref. This never changes the policy source. An empty or unresolved comparison exits 2.
+Diffs over 1 MiB fail before launch. A dirty checkout produces a warning and `review.dirty = true`.
 For unstaged edits pipe `git diff` to a council with `--stdin`. Use `git diff --cached` for staged edits.
 
 **Council** defaults to `arch,security,ux`. Other presets are `simplicity`, `testing`, `perf`,
@@ -162,7 +163,7 @@ ranked actions. Select another with `--synthesizer` or skip that call with `--no
 
 Both commands accept `--strategy`, `--exclude`, `--second-opinion`, `--allow-nested` and
 `--timeout` (seconds per call, including synthesis). `--dry-run` previews exact argument arrays
-and planned paths without launching agents or creating artifacts. Every call uses read-only
+with placeholder paths and a null `artifact_dir`, without launching agents or creating artifacts. Every call uses read-only
 flags. agy is ineligible because headless plan/sandbox mode cannot reliably guarantee read-only
 access. Disabled agents, excluded callers and agents at their quota or reserve cutoff cannot
 participate, even as a named synthesizer. No member is retried or replaced.
@@ -180,14 +181,15 @@ Check the rollout order, the rollback path and how operators will detect a bad d
 ```
 
 A project can override a built-in only if its exact name appears in
-`[agents.review] allow_skill_overrides` on the resolved base branch. The report shows the source.
+`[agents.review] allow_skill_overrides` in the trusted policy. Ignored overrides produce a warning. The report shows the source.
 
 **Reports** live under `$XDG_STATE_HOME/midas/councils/<timestamp>-<pid>-<kind>/` (default
 `~/.local/state/midas/councils/`). The run directory is private (0700 on Unix). Keep it outside
 the checkout. It contains the original `prompt.md`, `manifest.json` and one directory per agent
 and executed synthesis. Each call saves `prompt.md`, `output.md` and `stderr.log` (last 64 KiB).
 Codex also saves its transcript and final message when available. These files can contain private
-source and logs. Remove the run directory when you no longer need them.
+source and logs. Each saved run prunes completed councils and reviews older than 30 days.
+Remove the run directory earlier if needed.
 
 `--json` emits the same object as the manifest. Dry runs have planned calls and no manifest.
 
@@ -200,15 +202,18 @@ source and logs. Remove the run directory when you no longer need them.
 
 Each call records `agent`, `model`, `lenses`, `command` (program then arguments), `directory`,
 `status`, `exit_code`, `duration_ms`, `read_only_violation`, `output` and `stderr_tail`.
-Status is `planned`, `ok`, `empty`, `failed`, `timeout`, `interrupted`, `violation` or `skipped`.
+Status is `planned`, `ok`, `empty`, `failed`, `timeout`, `interrupted`, `violation`, `error` (artifact I/O) or `skipped`.
 Exit code and duration are null before execution. Timeouts use 124 and interrupts use 130.
 
-Any failed call gives exit 2 while preserving the other results. Only successful reports go to
+An interrupted command exits 130. Other failed calls give exit 2 while preserving the other results. Only successful reports go to
 synthesis. Interrupts, a changed or unverifiable tree, or zero successful members skip synthesis.
 The fingerprint covers HEAD, index, tracked changes and untracked file metadata. Git-ignored files
 and edits reverted between snapshots can escape detection. Overlapping calls share the checkout,
 so a violation means the tree changed during the observation window. It cannot prove who wrote it.
-Outside Git the council compares directory entries and file metadata.
+This backstop also checks root `.env`, `.env.local` and `midas.local.toml` metadata. It cannot
+observe unrelated refs, network activity or outside writes. Outside Git the council compares
+directory entries and metadata up to 4,096 entries and refuses larger trees.
+Nested launches need `--allow-nested` and cannot exceed their parent’s permission or request full.
 
 ## `registry/conventions.json` — the embedded catalog
 

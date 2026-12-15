@@ -3899,6 +3899,10 @@ mod agent_cli {
             c.env_clear()
                 .env("PATH", format!("{}:{system_path}", self.bin.display()))
                 .env("HOME", &self.home)
+                .env("TMPDIR", &self.home)
+                .env("GIT_CEILING_DIRECTORIES", self._keep.path())
+                .arg("--root")
+                .arg(&self.project)
                 .current_dir(&self.project);
             c
         }
