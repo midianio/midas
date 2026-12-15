@@ -13,14 +13,14 @@ Everything it does moves into midas, and the bugs a four-model review verified g
 way in. This plan also takes in the midas-native job, task, and context design from the Astra
 review.
 
-Phase 1 is built (`midas agent`). Phases 2 to 7 are planned here.
+Phases 1 and 2 are built (`midas agent`). Phases 3 to 7 are planned here.
 
 ## What midas owns after this
 
 | Area | Commands | Phase |
 | --- | --- | --- |
 | Routing and one-shot runs | `midas agent run · explain · status · config check` | 1, built |
-| Read-only councils and reviews | `midas agent council`, `midas agent review` | 2 |
+| Read-only councils and reviews | `midas agent council`, `midas agent review` | 2, built |
 | Durable jobs | `midas job start · status · logs · report · resume · cancel · accept` | 3 |
 | Resources | jobs as systemd user units in `midas.slice`; heavy-step queue; idle previews | 4 |
 | Subscription budget | `midas budget`, `midas job queue` (backfill) | 5 |
@@ -52,9 +52,10 @@ timeout_seconds = 1800
 commands = ["cargo test"]
 heavy = true                  # heavy steps queue (Phase 4)
 
-[agents.review]               # consumed from Phase 3
-required = true
-lenses = ["arch", "security"]
+[agents.review]
+required = true               # job gate from Phase 3
+lenses = ["arch", "security"] # focus for the Phase 2 reviewer
+allow_skill_overrides = []    # names of built-in skills the project may replace
 
 [agents.resources]            # consumed from Phase 4
 memory_high = "6G"
@@ -142,7 +143,9 @@ tracked.
 ## State layout
 
 Phase 1 keeps no state: it reads the Omarchy usage files and writes a private scratch directory
-that it removes after the run. From Phase 3:
+that it removes after the run. Phase 2 saves each council and review in a private directory under
+`$XDG_STATE_HOME/midas/councils/` (default `~/.local/state/midas/councils/`). The directory holds
+the prompt, JSON manifest, per-call inputs, answers and stderr tails. From Phase 3:
 
 ```text
 ~/.local/state/midas/
@@ -177,17 +180,26 @@ local authority; the JSONL files are an export. No midas daemon runs when idle.
 Routing is air's engine: task classification, then task fit + quota headroom + burn-rate pacing +
 preference, weighted by strategy. Pacing already rewards unused quota that is about to reset.
 
-### Phase 2: councils and reviews (read-only)
+### Phase 2: councils and reviews (read-only, built)
 
-- `midas agent council --lenses arch,security,ux "<question>"`: lenses run in parallel on distinct
-  agents, always read-only, then one synthesis.
-- `midas agent review [--base <ref>]`: one cross-model reviewer over `base...HEAD`. A council is
-  for consequential changes.
-- Fixes to carry: cap parallelism, exit non-zero when any lens or the synthesis fails, never pass a
-  failed lens's stderr on as findings, pass the synthesis prompt by stdin, give each lens its own
-  process group and timeout.
-- Skills: built-in council skills ship inside the binary. A project skill cannot replace a built-in
-  name unless the base branch's `midas.toml` allow-lists it.
+- `midas agent council --lenses arch,security,ux "<question>"` runs up to three distinct
+  providers in parallel. Extra lenses share calls when fewer agents are eligible. `--stdin`
+  adds context. The synthesizer merges successful reports into agreements, disagreements and
+  ranked actions. Choose it with `--synthesizer` or use `--no-synthesis`.
+- `midas agent review [--base <ref>] [--focus <concern>]` sends `base...HEAD` to one independent
+  reviewer, excluding a detected caller. The diff base defaults to the policy trunk.
+- Both use strict admission for every call, including synthesis. No exhausted-agent recovery
+  or fallback. Each child has its own process group and timeout. Unix passes prompts on stdin,
+  using Grok's `--prompt-file /dev/stdin`. On other platforms Grok reads the private prompt file.
+- A failed call gives exit 2 even when another succeeds. Failed outputs and stderr never become
+  findings. Changes detected against the shared baseline invalidate the run and suppress further
+  synthesis. Overlapping calls may observe the same violation.
+- `--dry-run` previews assignments and commands without launching or saving. `--json` returns the
+  manifest, including timings, status, outputs, exclusion reasons and artifact path.
+- `--skill` selects a compiled-in council or a project `.midas/skills/<name>/SKILL.md`.
+  Project skills use a strict TOML header and Markdown body. Replacing a built-in requires
+  an explicit name in the base ref's `[agents.review] allow_skill_overrides`.
+  See the [CLI guide](../../cli/README.md#read-only-councils-and-reviews) for examples and schema.
 
 ### Phase 3: durable jobs
 
@@ -245,7 +257,7 @@ preference, weighted by strategy. Pacing already rewards unused quota that is ab
 | `auto_permissions` (bypass by default) | Replaced by permission profiles |
 | `~/.config/ai-router/config.toml` | Replaced by `midas.toml [agents]` + `midas.local.toml` |
 | UI/design routing | New `ui_design` category where codex leads |
-| Councils and SKILL.md skills | Phase 2 |
+| Councils and SKILL.md skills | Built-in and project council skills (Phase 2) |
 | History (`history.jsonl`) | Replaced by the job store (Phase 3) |
 | Interactive mode (exec into the CLI's TUI) | Dropped. Run the CLI directly |
 | LLM-assisted routing | Dropped. It spent a model call to pick a model, and ran on `--explain` |
@@ -273,13 +285,13 @@ preference, weighted by strategy. Pacing already rewards unused quota that is ab
 | Codex hangs on an open stdin | stdin is the prompt or closed | `stdin_is_closed_when_there_is_no_prompt_to_pipe` |
 | A test that depends on `CLAUDECODE` | Environment passed explicitly; tests clear it | `caller_detection_reads_only_the_given_env` |
 
-Council and skill bugs (exit codes, synthesis size, skill shadowing, uncapped parallelism) are fixed
-when those features are ported in Phase 2. Thin history is replaced in Phase 3.
+Phase 2 covers exit codes, synthesis size, skill shadowing and bounded parallelism in
+`cli/tests/agent_cli/council.rs`. Thin history is replaced in Phase 3.
 
 ## Retiring air
 
 1. **Now.** `midas agent run -p` covers `air -p`. Both guards honor each other's depth variable.
-2. **After Phase 2.** `midas agent council` and `review` cover `air /code-review` and `air
+2. **After the Phase 2 release.** `midas agent council` and `review` cover `air /code-review` and `air
    council`. Update the global agent instructions to call midas, and make `~/.local/bin/air` a
    shim that prints the midas equivalent.
 3. **After Phase 3.** Remove the shim and archive `~/Projects/ai-router`. Nothing reads

@@ -111,14 +111,18 @@ Legend: ✅ done · 🚧 in progress · ⬜ todo · ⏸ deferred
      reviewer (AGT-0006): consumes `midas check --json` + `standards/`, outputs findings keyed to IDs,
      precision-over-coverage, advisory-not-blocking.
 
-### Agents — `midas agent` (air folded in) 🚧 Phase 1 ✅
+### Agents — `midas agent` (air folded in) 🚧 Phases 1–2 ✅
 - ✅ `cli/src/agent/{config,quota,classify,route,adapter,exec}.rs` + `cmd/agent.rs`:
      `agent run · explain · status · config check` (all `--json`).
 - ✅ Config split: committed `midas.toml [agents]` (policy, read from the base branch) + git-ignored
      `midas.local.toml` (per-person CLIs/plans); both fail closed. `midas sync` git-ignores the local file.
 - ✅ Permission profiles (`read-only` / `workspace-write` / `full`) mapped to each CLI's real flags;
      fallback only on a real rate-limit/auth signal with an unchanged tree; process-group kill; recursion guard.
-- ⬜ Phases 2–7 (councils, jobs + SQLite store, systemd resources, budget, tasks/claims, context):
+- ✅ `agent council` and `agent review` run read-only with independent process groups, bounded
+     fan-out, built-in and project skills, optional synthesis and private reports outside the checkout.
+     Fake CLI tests in `cli/tests/agent_cli/council.rs` cover dry runs, admission, parallel execution,
+     tree changes, timeout cleanup, partial failure, review scope and skill precedence.
+- ⬜ Phases 3–7 (jobs + SQLite store, systemd resources, budget, tasks/claims, context):
      planned in `docs/plans/plan.cli.agents.md`.
 
 ### Shipped & verified

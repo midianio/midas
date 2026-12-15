@@ -56,12 +56,16 @@ midas touch project my-app --profile app  # scaffold a conformant project (midas
 midas agent run -p "fix the flaky parser test"  # route a prompt to the best agent CLI (claude·codex·grok·agy):
                                 #   quota-aware, sandboxed by profile, safe fallback        — shipped
 midas agent explain -p "…"      # which agent would get it and why (launches nothing)      — shipped
+midas agent review --base main  # one independent read-only review of main...HEAD
+git diff | midas agent council --skill code-review --stdin  # parallel review of unstaged edits
 midas agent status              # installed agent CLIs, plans, quota windows               — shipped
 midas agent config check        # validate midas.toml [agents] + midas.local.toml          — shipped
 midas upgrade                   # carry the project to a newer standard version via codemods — deferred
 ```
 
-Claude uses `--permission-mode auto` for `workspace-write`. See the [agent permission profiles](cli/README.md#agent-permission-profiles) for all adapters.
+Claude uses `--permission-mode auto` for `workspace-write`. Claude and Codex default to premium
+with a 15% reserve. See the [agent profiles](cli/README.md#agent-permission-profiles) and
+[read-only council and review guide](cli/README.md#read-only-councils-and-reviews).
 
 Each project carries a `midas.toml` lockfile pinning its `midas` version (which governs the CLI, the
 embedded rules, **and** the shared-package versions — one git tag), declaring per-layer stack state,
