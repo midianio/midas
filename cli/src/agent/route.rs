@@ -13,7 +13,7 @@
 use super::classify::Classification;
 use super::config::AgentSettings;
 use super::quota::{human_duration, Usage, Window};
-use super::{AgentId, Strategy};
+use super::{AgentId, Permission, Strategy};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -25,6 +25,7 @@ pub struct Candidate {
 
 #[derive(Debug, Clone)]
 pub struct Request {
+    pub permission: Permission,
     pub classification: Classification,
     pub strategy: Strategy,
     pub soft_limit: f64,
@@ -43,6 +44,7 @@ pub struct Request {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Blocked {
+    UnsupportedPermission,
     Excluded,
     Disabled,
     NotInstalled,
@@ -145,6 +147,13 @@ fn blocked_score(agent: AgentId, blocked: Blocked, why: String) -> Score {
 }
 
 fn score_agent(agent: AgentId, c: &Candidate, req: &Request, max_today_tokens: u64) -> Score {
+    if agent == AgentId::Agy && req.permission == Permission::ReadOnly {
+        return blocked_score(
+            agent,
+            Blocked::UnsupportedPermission,
+            super::adapter::AGY_READ_ONLY.into(),
+        );
+    }
     if let Some(why) = req.excluded.get(&agent) {
         return blocked_score(agent, Blocked::Excluded, why.clone());
     }
@@ -387,6 +396,9 @@ pub fn route(candidates: &BTreeMap<AgentId, Candidate>, req: &Request) -> Result
             .find(|s| s.agent == forced)
             .ok_or_else(|| format!("agent {forced} is not available"))?;
         return match score.blocked {
+            Some(Blocked::UnsupportedPermission) => {
+                Err(format!("--agent {forced}: {}", score.warnings.join("; ")))
+            }
             Some(Blocked::NotInstalled) => {
                 Err(format!("--agent {forced}: `{forced}` is not on PATH"))
             }
@@ -498,6 +510,7 @@ mod tests {
 
     fn request(prompt: &str) -> Request {
         Request {
+            permission: Permission::WorkspaceWrite,
             classification: classify(prompt, ""),
             strategy: Strategy::Hybrid,
             soft_limit: 0.85,

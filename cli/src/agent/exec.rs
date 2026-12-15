@@ -501,7 +501,7 @@ pub fn run_with_fallback(
             cwd: plan.cwd,
             scratch: &scratch,
             in_git: plan.in_git,
-        });
+        })?;
         for (path, body) in &inv.files {
             std::fs::write(path, body)?;
         }
@@ -975,7 +975,7 @@ mod tests {
     #[test]
     fn a_read_only_run_that_changes_the_tree_is_flagged() {
         let (report, _, _) = run_plan(
-            &[AgentId::Agy],
+            &[AgentId::Claude],
             Permission::ReadOnly,
             vec![ok("reviewed")],
             vec![Some("t0"), Some("t1")],

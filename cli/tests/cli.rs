@@ -3957,6 +3957,64 @@ mod agent_cli {
     }
 
     #[test]
+    fn agy_cannot_run_read_only_even_when_forced_or_the_only_choice() {
+        let s = Sandbox::new();
+        s.fake("agy", "echo forbidden");
+        s.fake("claude", "cat");
+        s.local(&["agy", "claude"], &[]);
+        write(
+            &s.project,
+            "midas.toml",
+            "[agents.permissions]\ndefault = \"read-only\"\n",
+        );
+        let reason = "not eligible for read-only runs";
+        for args in [vec!["config", "check"], vec!["explain", "-p", "android"]] {
+            s.midas()
+                .arg("agent")
+                .args(args)
+                .assert()
+                .success()
+                .stdout(predicate::str::contains(reason));
+        }
+        for cmd in ["run", "explain"] {
+            s.midas()
+                .args([
+                    "agent",
+                    cmd,
+                    "-p",
+                    "android",
+                    "-a",
+                    "agy",
+                    "--permission",
+                    "read-only",
+                ])
+                .assert()
+                .code(2)
+                .stderr(predicate::str::contains(reason));
+        }
+        s.midas()
+            .args(["agent", "run", "-p", "android", "--exclude", "claude"])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains(reason));
+        assert!(s.log().is_empty());
+        s.midas()
+            .args([
+                "agent",
+                "run",
+                "-p",
+                "android",
+                "-a",
+                "agy",
+                "--permission",
+                "workspace-write",
+            ])
+            .assert()
+            .success();
+        assert!(s.log().contains("--mode accept-edits --sandbox"));
+    }
+
+    #[test]
     fn a_missing_local_file_warns_and_still_passes() {
         let s = Sandbox::new();
         s.fake("codex", "exit 0");

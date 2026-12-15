@@ -5,8 +5,8 @@
 //!
 //! | profile           | claude                           | codex                                        | grok                               | agy                              |
 //! | ----------------- | -------------------------------- | -------------------------------------------- | ---------------------------------- | -------------------------------- |
-//! | `read-only`       | `--permission-mode plan`         | `-s read-only`                               | `--sandbox read-only --always-approve` | `--mode plan --sandbox`      |
-//! | `workspace-write` | `--permission-mode auto`  | `-s workspace-write`                         | `--sandbox workspace --always-approve` | `--mode accept-edits --sandbox` |
+//! | `read-only`       | `--permission-mode plan`         | `-s read-only`                               | `--sandbox read-only --always-approve` | ineligible      |
+//! | `workspace-write` | `--permission-mode auto`         | `-s workspace-write`                         | `--sandbox workspace --always-approve` | `--mode accept-edits --sandbox` |
 //! | `full`            | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | `--sandbox off --always-approve`   | `--dangerously-skip-permissions` |
 //!
 //! There is deliberately no "extra args" passthrough: every flag an agent receives is chosen
@@ -55,7 +55,9 @@ fn argv_safe(prompt: &str) -> String {
     }
 }
 
-pub fn build(spec: &RunSpec) -> Invocation {
+pub const AGY_READ_ONLY: &str = "not eligible for read-only runs — agy's plan/sandbox mode is not a reliable read-only guarantee when headless";
+
+pub fn build(spec: &RunSpec) -> std::io::Result<Invocation> {
     let mut args: Vec<String> = Vec::new();
     let mut push = |parts: &[&str]| args.extend(parts.iter().map(|s| s.to_string()));
     let large = spec.prompt.len() > MAX_ARGV_PROMPT_BYTES;
@@ -130,7 +132,12 @@ pub fn build(spec: &RunSpec) -> Invocation {
         AgentId::Agy => {
             push(&["--output-format", "text"]);
             match spec.permission {
-                Permission::ReadOnly => push(&["--mode", "plan", "--sandbox"]),
+                Permission::ReadOnly => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        AGY_READ_ONLY,
+                    ))
+                }
                 Permission::WorkspaceWrite => push(&["--mode", "accept-edits", "--sandbox"]),
                 Permission::Full => push(&["--dangerously-skip-permissions"]),
             }
@@ -150,13 +157,13 @@ pub fn build(spec: &RunSpec) -> Invocation {
         }
     }
 
-    Invocation {
+    Ok(Invocation {
         program: spec.agent.as_str().to_string(),
         args,
         stdin,
         files,
         result_file,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -177,7 +184,9 @@ mod tests {
     }
 
     fn args(agent: AgentId, permission: Permission) -> Vec<String> {
-        build(&spec(agent, permission, "do the thing")).args
+        build(&spec(agent, permission, "do the thing"))
+            .unwrap()
+            .args
     }
 
     fn has_seq(args: &[String], seq: &[&str]) -> bool {
@@ -207,7 +216,7 @@ mod tests {
         assert!(args(AgentId::Claude, Permission::Full)
             .contains(&"--dangerously-skip-permissions".to_string()));
         // The prompt travels on stdin, never in argv.
-        let inv = build(&spec(AgentId::Claude, Permission::ReadOnly, "--help me"));
+        let inv = build(&spec(AgentId::Claude, Permission::ReadOnly, "--help me")).unwrap();
         assert_eq!(inv.stdin.as_deref(), Some("--help me"));
         assert!(!inv.args.iter().any(|a| a.contains("help me")));
     }
@@ -217,7 +226,7 @@ mod tests {
         let mut s = spec(AgentId::Codex, Permission::WorkspaceWrite, "do the thing");
         s.model = Some("gpt-6.3-astra");
         s.effort = Some("high");
-        let inv = build(&s);
+        let inv = build(&s).unwrap();
         assert_eq!(inv.program, "codex");
         assert_eq!(
             inv.args,
@@ -250,6 +259,7 @@ mod tests {
         // Outside git, codex needs to be told that is fine.
         s.in_git = false;
         assert!(build(&s)
+            .unwrap()
             .args
             .contains(&"--skip-git-repo-check".to_string()));
     }
@@ -275,19 +285,24 @@ mod tests {
 
     #[test]
     fn agy_maps_each_profile() {
-        assert!(has_seq(
-            &args(AgentId::Agy, Permission::ReadOnly),
-            &["--mode", "plan", "--sandbox"]
-        ));
+        assert_eq!(
+            build(&spec(AgentId::Agy, Permission::ReadOnly, "hi"))
+                .unwrap_err()
+                .to_string(),
+            AGY_READ_ONLY
+        );
         assert!(has_seq(
             &args(AgentId::Agy, Permission::WorkspaceWrite),
             &["--mode", "accept-edits", "--sandbox"]
         ));
         assert!(args(AgentId::Agy, Permission::Full)
             .contains(&"--dangerously-skip-permissions".to_string()));
-        let mut s = spec(AgentId::Agy, Permission::ReadOnly, "hi");
+        let mut s = spec(AgentId::Agy, Permission::WorkspaceWrite, "hi");
         s.model = Some("gemini-4-neon-high");
-        assert!(has_seq(&build(&s).args, &["--model", "gemini-4-neon-high"]));
+        assert!(has_seq(
+            &build(&s).unwrap().args,
+            &["--model", "gemini-4-neon-high"]
+        ));
     }
 
     /// Regression from air: air's only read-only control for reviews was prompt text. Here no
@@ -296,6 +311,9 @@ mod tests {
     fn restricted_profiles_never_carry_a_bypass_flag() {
         for agent in AgentId::ALL {
             for permission in [Permission::ReadOnly, Permission::WorkspaceWrite] {
+                if agent == AgentId::Agy && permission == Permission::ReadOnly {
+                    continue;
+                }
                 let a = args(agent, permission);
                 for flag in BYPASS_FLAGS {
                     assert!(
@@ -312,7 +330,7 @@ mod tests {
     fn a_large_prompt_never_rides_in_argv() {
         let big = "x".repeat(MAX_ARGV_PROMPT_BYTES + 1);
         for agent in AgentId::ALL {
-            let inv = build(&spec(agent, Permission::ReadOnly, &big));
+            let inv = build(&spec(agent, Permission::WorkspaceWrite, &big)).unwrap();
             assert!(
                 inv.args.iter().all(|a| a.len() < 1000),
                 "{agent} put the prompt in argv"
@@ -321,7 +339,7 @@ mod tests {
             let in_file = inv.files.iter().any(|(_, body)| body == &big);
             assert!(on_stdin || in_file, "{agent} lost the prompt");
         }
-        let grok = build(&spec(AgentId::Grok, Permission::ReadOnly, &big));
+        let grok = build(&spec(AgentId::Grok, Permission::ReadOnly, &big)).unwrap();
         assert!(has_seq(
             &grok.args,
             &["--prompt-file", "/tmp/scratch/prompt.md"]
@@ -331,7 +349,12 @@ mod tests {
     #[test]
     fn a_dash_leading_prompt_cannot_be_read_as_a_flag() {
         for agent in [AgentId::Grok, AgentId::Agy] {
-            let inv = build(&spec(agent, Permission::ReadOnly, "--sandbox off please"));
+            let inv = build(&spec(
+                agent,
+                Permission::WorkspaceWrite,
+                "--sandbox off please",
+            ))
+            .unwrap();
             let prompt_arg = inv.args.last().unwrap();
             assert!(
                 prompt_arg.starts_with("Prompt:\n"),
@@ -343,7 +366,12 @@ mod tests {
     #[test]
     fn small_prompts_leave_stdin_closed_for_argv_agents() {
         for agent in [AgentId::Grok, AgentId::Agy] {
-            assert_eq!(build(&spec(agent, Permission::ReadOnly, "hi")).stdin, None);
+            assert_eq!(
+                build(&spec(agent, Permission::WorkspaceWrite, "hi"))
+                    .unwrap()
+                    .stdin,
+                None
+            );
         }
     }
 }

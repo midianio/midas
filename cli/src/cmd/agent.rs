@@ -207,6 +207,7 @@ fn route_prompt(ctx: &Ctx, args: &RouteArgs, allow_nested: bool) -> Result<Route
     let decision = route::route(
         &candidates,
         &Request {
+            permission,
             classification: classify(prompt, &context),
             strategy: args.strategy.unwrap_or_else(|| settings.strategy()),
             soft_limit: policy.routing.soft_limit,
@@ -283,7 +284,7 @@ fn explain(ctx: &Ctx, args: RouteArgs) -> CliResult {
         cwd: &r.cwd,
         scratch: Path::new("<scratch>"),
         in_git: exec::tree_state(&r.cwd).is_some(),
-    });
+    })?;
     let prompt_via = if inv.stdin.is_some() { "stdin" } else { "argv" };
 
     let value = json!({
@@ -605,7 +606,7 @@ fn config_check(ctx: &Ctx) -> CliResult {
     let root = crate::manifest::resolve_root(&ctx.global)?;
     let env = Env::from_process();
     let mut errors: Vec<String> = Vec::new();
-    let mut warnings: Vec<String> = Vec::new();
+    let mut warnings = vec![format!("agy: {}", adapter::AGY_READ_ONLY)];
 
     let shared = config::load_shared(&root)
         .map_err(|e| errors.push(format!("midas.toml: {e:#}")))

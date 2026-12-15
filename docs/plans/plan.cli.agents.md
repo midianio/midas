@@ -121,7 +121,7 @@ tracked.
 
    | Profile | claude | codex | grok | agy |
    | --- | --- | --- | --- | --- |
-   | `read-only` | `--permission-mode plan` | `-s read-only` | `--sandbox read-only --always-approve` | `--mode plan --sandbox` |
+   | `read-only` | `--permission-mode plan` | `-s read-only` | `--sandbox read-only --always-approve` | ineligible |
    | `workspace-write` | `--permission-mode auto` | `-s workspace-write` | `--sandbox workspace --always-approve` | `--mode accept-edits --sandbox` |
    | `full` | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | `--sandbox off --always-approve` | `--dangerously-skip-permissions` |
 
@@ -285,8 +285,7 @@ when those features are ported in Phase 2. Thin history is replaced in Phase 3.
 
 ## Known limits of Phase 1
 
-- agy `read-only` is `--mode plan --sandbox`. In the air review, agy's plan mode refused shell
-  commands when headless, so agy may be a weak read-only reviewer until that is tested.
+- agy is excluded from read-only runs. Its headless plan and sandbox modes do not reliably enforce read-only access.
 - A rate-limit phrase printed by a test at the very end of an agent's error output could still
   trigger fallback, but only if the working tree is also unchanged.
 - In a repo with no `origin/HEAD` and no separate primary checkout, the trunk name comes from the

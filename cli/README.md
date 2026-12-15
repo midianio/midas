@@ -125,7 +125,7 @@ PUBLIC_URL  = "{url}"
 
 | Profile | claude | codex | grok | agy |
 | --- | --- | --- | --- | --- |
-| `read-only` | `--permission-mode plan` | `-s read-only` | `--sandbox read-only --always-approve` | `--mode plan --sandbox` |
+| `read-only` | `--permission-mode plan` | `-s read-only` | `--sandbox read-only --always-approve` | ineligible |
 | `workspace-write` | `--permission-mode auto` | `-s workspace-write` | `--sandbox workspace --always-approve` | `--mode accept-edits --sandbox` |
 | `full` | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | `--sandbox off --always-approve` | `--dangerously-skip-permissions` |
 
