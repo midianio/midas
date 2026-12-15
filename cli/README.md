@@ -121,6 +121,10 @@ PUBLIC_URL  = "{url}"
 # a deviation entry against a `hard`-escape rule is itself a check failure
 ```
 
+Claude and Codex default to premium with a 15% reserve. Grok and agy default to non-premium
+with zero reserve. Set `premium` or an explicit `reserve` per agent in
+[`midas.local.toml`](../midas.local.toml.example). An explicit reserve always wins.
+
 ## Agent permission profiles
 
 | Profile | claude | codex | grok | agy |

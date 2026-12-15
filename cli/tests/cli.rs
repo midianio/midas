@@ -4031,7 +4031,10 @@ mod agent_cli {
             .unwrap()
             .iter()
             .any(|w| w.as_str().unwrap().contains("midas.local.toml")));
-        assert_eq!(v["agents"]["codex"]["premium"], false);
+        assert_eq!(v["agents"]["codex"]["premium"], true);
+        assert_eq!(v["agents"]["claude"]["reserve"], 0.15);
+        assert_eq!(v["agents"]["grok"]["premium"], false);
+        assert_eq!(v["agents"]["agy"]["reserve"], 0.0);
     }
 
     /// Config fails closed: a typo is exit 2 from `config check` and a refusal from `run`.

@@ -246,8 +246,8 @@ pub struct LocalAgent {
     /// Plan name, for display (`"Team 5x"`).
     pub plan: Option<String>,
     /// A scarce plan: keep a reserve for interactive work, and (later) keep background work off it.
-    #[serde(default)]
-    pub premium: bool,
+    /// Defaults to true for Claude and Codex.
+    pub premium: Option<bool>,
     /// Fraction of every window midas leaves unused (0.0–0.9).
     pub reserve: Option<f64>,
     /// Model to pass to the CLI. Unset: the CLI's own default.
@@ -714,7 +714,7 @@ impl Settings {
         let mut warnings = shared.warnings.clone();
         if local.path.is_none() {
             warnings.push(format!(
-                "no {LOCAL_NAME} — using auto-detected CLIs with safe defaults (no premium plans, CLI default models)"
+                "no {LOCAL_NAME} — using auto-detected CLIs with safe defaults (Claude and Codex premium with 15% reserve, CLI default models)"
             ));
         }
         for (id, a) in &local.config.agents {
@@ -750,12 +750,15 @@ impl Settings {
             .get(&id)
             .cloned()
             .unwrap_or_default();
+        let premium = a
+            .premium
+            .unwrap_or(matches!(id, AgentId::Claude | AgentId::Codex));
         AgentSettings {
             installed,
             enabled: a.enabled.unwrap_or(installed),
             plan: a.plan,
-            premium: a.premium,
-            reserve: a.reserve.unwrap_or(if a.premium {
+            premium,
+            reserve: a.reserve.unwrap_or(if premium {
                 DEFAULT_PREMIUM_RESERVE
             } else {
                 0.0
@@ -894,7 +897,7 @@ memory_max = "6G"
 "#,
         )
         .unwrap();
-        assert!(cfg.agents[&AgentId::Claude].premium);
+        assert_eq!(cfg.agents[&AgentId::Claude].premium, Some(true));
         assert_eq!(cfg.agents[&AgentId::Grok].enabled, Some(false));
         assert_eq!(cfg.routing.strategy, Some(Strategy::Spread));
 
@@ -961,7 +964,13 @@ memory_max = "6G"
         );
         assert!(s.warnings.iter().any(|w| w.contains(LOCAL_NAME)));
         let codex = s.agent(AgentId::Codex);
-        assert!(codex.enabled && codex.installed && !codex.premium);
+        assert!(codex.enabled && codex.installed);
+        for id in AgentId::ALL {
+            let a = s.agent(id);
+            let premium = matches!(id, AgentId::Codex | AgentId::Claude);
+            assert_eq!(a.premium, premium);
+            assert_eq!(a.reserve, if premium { 0.15 } else { 0.0 });
+        }
         assert_eq!(codex.model, None);
         assert!(
             !s.agent(AgentId::Claude).enabled,
@@ -974,7 +983,7 @@ memory_max = "6G"
     #[test]
     fn local_settings_resolve_over_detection() {
         let local = parse_local(
-            "[agents.claude]\npremium = true\n[agents.codex]\nenabled = false\n[resources]\nmemory_max = \"6G\"\n",
+            "[agents.claude]\npremium = false\n[agents.codex]\nenabled = false\nreserve = 0.25\n[agents.grok]\npremium = true\n[resources]\nmemory_max = \"6G\"\n",
         )
         .unwrap();
         let d = detect(|n| Some(PathBuf::from("/bin").join(n)), None, None);
@@ -988,7 +997,11 @@ memory_max = "6G"
             },
             d,
         );
-        assert_eq!(s.agent(AgentId::Claude).reserve, DEFAULT_PREMIUM_RESERVE);
+        assert_eq!(s.agent(AgentId::Claude).reserve, 0.0);
+        assert!(!s.agent(AgentId::Claude).premium);
+        assert!(s.agent(AgentId::Codex).premium);
+        assert_eq!(s.agent(AgentId::Codex).reserve, 0.25);
+        assert_eq!(s.agent(AgentId::Grok).reserve, DEFAULT_PREMIUM_RESERVE);
         assert!(!s.agent(AgentId::Codex).enabled);
         assert!(s.agent(AgentId::Grok).enabled);
         assert_eq!(

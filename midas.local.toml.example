@@ -1,0 +1,16 @@
+# Copy to midas.local.toml for personal overrides. All settings are optional.
+# Installed CLIs are enabled by default. Unset models use each CLI's default.
+[agents.claude]
+premium = true              # default, reserves 15% for interactive work
+# reserve = 0.20            # override the reserve independently
+
+[agents.codex]
+premium = true              # default, set false to drop the automatic 15% reserve
+# model = "gpt-6.3-astra"
+# effort = "high"
+
+[agents.grok]
+premium = false             # default, no reserve
+
+[agents.agy]
+premium = false             # default, no reserve

@@ -68,7 +68,7 @@ which plans are premium and how much to hold in reserve, and local memory limits
 ```toml
 [agents.claude]
 plan = "Team 5x"
-premium = true                # keep a reserve for interactive work
+premium = true                # default for claude and codex
 reserve = 0.20                # default 0.15 for a premium plan, 0 otherwise
 model = "fable"
 fallback_models = ["opus"]    # used when the model's own quota window is exhausted
@@ -98,8 +98,10 @@ you into a linked worktree), then `~/.config/midas/midas.local.toml`. The first 
 whole; files are not merged.
 
 **Auto-detection.** midas detects the CLIs on `PATH`, the usage files, and RAM. With no local file
-it warns and uses safe defaults: every installed CLI enabled, no premium plans, each CLI's own
-default model, and a per-job memory ceiling of a quarter of RAM.
+it warns and uses safe defaults: every installed CLI enabled, each CLI's own default
+model, and a per-job memory ceiling of a quarter of RAM. Claude and Codex default to premium
+with a 15% reserve. Grok and agy default to non-premium with no reserve. Each setting can be
+overridden independently, even in a partial agent table.
 
 **Git-ignore.** `midas sync` appends `midas.local.toml` to the root `.gitignore` of any git repo it
 runs in, so `midas adopt` and `midas doctor --fix` do too. `midas sync --check` reports a missing
