@@ -233,4 +233,4 @@ jobs:\n\
     )
 }
 
-const GITIGNORE: &str = "# Rust\n/target\n**/target\n\n# JS\nnode_modules\ndist\n.turbo\n.svelte-kit\nbuild\n\n# local env / os\n.env\n.env.local\n.DS_Store\n";
+const GITIGNORE: &str = "# Rust\n/target\n**/target\n\n# JS\nnode_modules\ndist\n.turbo\n.svelte-kit\nbuild\n\n# local env / os\n.env\n.env.local\n.DS_Store\n\n# midas: per-person agent setup (never committed)\nmidas.local.toml\n";
