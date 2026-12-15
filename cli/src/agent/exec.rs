@@ -518,7 +518,7 @@ fn limit_re() -> &'static Regex {
             r"|quota\s+(?:exceeded|exhausted)",
             r"|insufficient_quota|resource_exhausted|overloaded_error",
             r"|out\s+of\s+credits",
-            r"|(?P<auth>not\s+logged\s+in|please\s+(?:log|sign)\s+in",
+            r"|(?P<auth>not\s+(?:logged|signed)\s+in|please\s+(?:log|sign)\s+in",
             r"|run\s+`?(?:(?:codex|grok|claude|agy)\s+(?:auth\s+)?login|/login)`?",
             r"|authentication_error|invalid\s+api\s+key",
             r"|(?:oauth\s+)?(?:token|session)\s+(?:has\s+)?expired",

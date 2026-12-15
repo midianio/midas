@@ -178,6 +178,8 @@ impl Usage {
             "sign in",
             "signed out",
             "not signed in",
+            "not logged in",
+            "login required",
             "log in",
             "logged out",
         ]

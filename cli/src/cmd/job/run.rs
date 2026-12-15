@@ -2,6 +2,7 @@ use super::{expected, store, workspace, Brief, Check, Job, Status, Store};
 use crate::agent::adapter::{self, Invocation, RunSpec};
 use crate::agent::classify::classify;
 use crate::agent::config::{Env, Settings, SharedAgents};
+use crate::agent::council::Workspace;
 use crate::agent::exec::{self, ProcessRunner};
 use crate::agent::{quota, route, AgentId, Permission};
 use crate::cmd::agent;
@@ -458,10 +459,13 @@ impl Run<'_> {
         if let Some(reason) = failure {
             return Ok(reason);
         }
-        ensure!(
-            read_only || !job.changed_paths.is_empty(),
-            "writing job produced no changes"
-        );
+        if !read_only {
+            let original = workspace::git(&job.worktree, &["rev-parse", "HEAD^{tree}"])?;
+            ensure!(
+                job.result_tree.as_ref() != Some(&original),
+                "writing job produced no changes"
+            );
+        }
         let checkpoint = exec::tree_state(&job.worktree).context("cannot verify checkpoint")?;
         if let Some(profile) = &job.brief.verification {
             for cmd in &self.settings.shared.config.verify[profile].commands {
@@ -482,6 +486,13 @@ impl Run<'_> {
                     duration_ms: out.duration_ms,
                 });
                 self.store.save(job, "check")?;
+                if out.code() != 0 && !out.timed_out {
+                    if let Some(line) = exec::limit_signal(&out.stdout, &out.stderr)
+                        .filter(|s| exec::auth_signal(s))
+                    {
+                        return Ok((Status::Auth, format!("verification: {line}")));
+                    }
+                }
                 ensure!(
                     out.code() == 0,
                     "verification failed ({}) — {cmd}",
@@ -500,35 +511,67 @@ impl Run<'_> {
             job.scope_drift.join(", ")
         );
         if self.settings.shared.config.review.required {
-            job.reason = "review".into();
-            self.store.save(job, "reviewing")?;
-            let review = agent::job_review(
-                self.ctx,
-                self.settings,
-                self.env,
-                job,
-                &self.attempt,
-                self.interrupted.clone(),
-            )?;
-            let member = &review.members[0];
-            job.review = Some(format!(
-                "{} · {}\n{}",
-                member.agent, member.status, member.output
-            ));
-            if !review.ok {
-                if let Some(signal) = exec::limit_signal(&member.output, &member.stderr_tail) {
-                    if exec::auth_signal(&signal) {
-                        return Ok((Status::Auth, signal));
-                    }
-                }
-                bail!("read-only review incomplete: {}", member.status);
-            }
-            ensure!(
-                member.output.trim_end().lines().last() == Some("MIDAS_REVIEW: PASS"),
-                "review did not explicitly pass"
-            );
-            workspace::unchanged(job, &self.attempt)?;
+            return self.review(job);
         }
+        Ok((Status::ReadyForReview, "ready for review".into()))
+    }
+
+    fn review(&mut self, job: &mut Job) -> Result<(Status, String)> {
+        job.reason = "review".into();
+        self.store.save(job, "reviewing")?;
+        let workspace = Workspace::new(job.worktree.clone())?;
+        let (mut review, prompt) = agent::plan_job_review(
+            self.ctx,
+            self.settings,
+            self.env,
+            agent::JobReview {
+                workspace: &workspace,
+                dir: &self.attempt,
+                base: &job.base_sha,
+                contributors: &job.contributors,
+                brief: serde_json::to_string(&job.brief)?,
+                answer: &job.answer,
+            },
+        )?;
+        let reviewer = review.members[0].agent;
+        let usage = quota::read_usage(
+            self.settings.detection.usage_dir.as_deref(),
+            reviewer,
+            quota::now_epoch(),
+            self.settings.stale_after_secs(),
+        );
+        if usage.auth_issue() {
+            return Ok((
+                Status::Auth,
+                format!("reviewer {reviewer}: {}", usage.status_text),
+            ));
+        }
+        review.execute(&workspace, self.env, &prompt, self.interrupted.clone())?;
+        let member = &review.members[0];
+        job.review = Some(format!(
+            "{} · {}\n{}",
+            member.agent, member.status, member.output
+        ));
+        if !review.ok {
+            if member.status == "failed" {
+                if let Some(signal) = exec::limit_signal(&member.output, &member.stderr_tail) {
+                    return Ok((
+                        if exec::auth_signal(&signal) {
+                            Status::Auth
+                        } else {
+                            Status::Limited
+                        },
+                        format!("reviewer {reviewer}: {signal}"),
+                    ));
+                }
+            }
+            bail!("read-only review incomplete: {}", member.status);
+        }
+        ensure!(
+            member.output.trim_end().lines().last() == Some("MIDAS_REVIEW: PASS"),
+            "review did not explicitly pass"
+        );
+        workspace::unchanged(job, &self.attempt)?;
         Ok((Status::ReadyForReview, "ready for review".into()))
     }
 }

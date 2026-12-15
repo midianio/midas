@@ -46,7 +46,7 @@ pub enum JobCmd {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Brief {
+struct Brief {
     goal: String,
     #[serde(default)]
     allowed_paths: Vec<String>,
@@ -89,18 +89,18 @@ struct Check {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct Job {
+struct Job {
     id: String,
-    pub(super) brief: Brief,
-    pub(super) worktree: PathBuf,
+    brief: Brief,
+    worktree: PathBuf,
     repository: PathBuf,
-    pub(super) contributors: Vec<AgentId>,
+    contributors: Vec<AgentId>,
     branch: String,
-    pub(super) base_sha: String,
+    base_sha: String,
     policy_sha: String,
-    pub(super) agent: AgentId,
+    agent: AgentId,
     #[serde(default)]
-    pub(super) answer: String,
+    answer: String,
     model: Option<String>,
     permission: Permission,
     attempt: u32,

@@ -562,3 +562,81 @@ fn timeout_keeps_partial_changes_and_never_calls_a_second_provider() {
     assert_eq!(s.log().lines().count(), 1);
     assert!(dir(&s, &v).join("changes.patch").is_file());
 }
+
+#[test]
+fn reviewer_and_verification_auth_evidence_blocks_readiness() {
+    let s = fixture(&format!("{VERIFY}\n[agents.review]\nrequired=true"));
+    write(
+        &s.usage,
+        "codex.json",
+        r#"{"ready":false,"usageStatusText":"not logged in"}"#,
+    );
+    let v = start(&s, 2);
+    assert_eq!(v["status"], "blocked: auth");
+    assert!(v["reason"].as_str().unwrap().contains("reviewer codex"));
+    assert_eq!(s.log().lines().count(), 1);
+    let s = fixture("[agents.verify.default]\ncommands=['echo login required >&2; exit 1']");
+    let v = start(&s, 2);
+    assert_eq!(v["status"], "blocked: auth");
+    assert_eq!(v["checks"][0]["exit_code"], 1);
+}
+
+#[test]
+fn known_local_worker_checkout_wins_without_creating_a_duplicate() {
+    let s = fixture(VERIFY);
+    fs::create_dir_all(s.home.join("Projects")).unwrap();
+    std::os::unix::fs::symlink(&s.project, s.home.join("Projects/midian")).unwrap();
+    let worker = s
+        .home
+        .join(".linear/local-coding-worker/repositories/midianio/midian");
+    fs::create_dir_all(worker.parent().unwrap()).unwrap();
+    git(
+        &s.project,
+        &["clone", "-q", "--local", ".", worker.to_str().unwrap()],
+        None,
+    );
+    fs::copy(
+        s.project.join("midas.local.toml"),
+        worker.join("midas.local.toml"),
+    )
+    .unwrap();
+    let wt = s.home.join("worker-checkout");
+    git(
+        &worker,
+        &["worktree", "add", "-qb", "feat/work", wt.to_str().unwrap()],
+        None,
+    );
+    let v = start(&s, 0);
+    assert_eq!(checkout(&v), wt.canonicalize().unwrap());
+    assert!(!s.project.join(".git/midas-instances.json").exists());
+}
+
+#[test]
+fn required_review_excludes_all_contributors_and_stays_inside_job_state() {
+    let s = fixture(&format!("{VERIFY}\n[agents.review]\nrequired=true"));
+    s.fake(
+        "claude",
+        "mkdir src; echo limited >src/result; echo 'quota exceeded' >&2; exit 9",
+    );
+    let v = start(&s, 2);
+    s.fake("codex", "echo finished >>src/result; echo done");
+    let v = result(
+        &s,
+        &["resume", v["id"].as_str().unwrap(), "--agent", "codex"],
+        2,
+    );
+    assert!(v["reason"]
+        .as_str()
+        .unwrap()
+        .contains("no eligible read-only agents"));
+    assert_eq!(s.log().lines().count(), 2);
+    assert!(!s.home.join("state/midas/councils").exists());
+}
+
+#[test]
+fn a_staged_edit_with_no_net_working_change_is_not_a_reviewable_patch() {
+    let s = fixture(VERIFY);
+    s.fake("claude", "echo staging > old; git add old; echo old > old");
+    let v = start(&s, 2);
+    assert!(v["reason"].as_str().unwrap().contains("no changes"));
+}

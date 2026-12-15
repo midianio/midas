@@ -272,6 +272,11 @@ preference, weighted by strategy. Pacing already rewards unused quota that is ab
   verified tree and the original HEAD as its sole parent. Read-only acceptance uses original HEAD.
   Rejection with a reason may also record the uncommitted patch against its base. Use the primary
   repo's refs so recording the outcome still works after removing the linked worktree.
+- Treat missing verification or reviewer authentication as a job blocker too. Check the
+  reviewer’s local usage evidence before launching and preserve failure evidence from commands.
+  A staged edit with no net patch cannot pass a writing job because there is no tree to accept.
+- Test fixtures pin their project roots or profiles so a temporary directory inside another
+  checkout cannot inherit that checkout’s policy or redirect sync writes.
 
 ### Phase 4: resources only for active work
 

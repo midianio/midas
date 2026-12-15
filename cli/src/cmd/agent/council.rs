@@ -379,43 +379,48 @@ fn review_input(settings: &Settings, review: Review, prompt: String) -> Input {
 
 /// A job has an uncommitted snapshot. Reuse the independent review planner,
 /// permissions and execution with that exact patch and a job-owned artifact path.
-pub(in crate::cmd) fn job_review(
+pub(in crate::cmd) struct JobReview<'a> {
+    pub workspace: &'a Workspace,
+    pub dir: &'a std::path::Path,
+    pub base: &'a str,
+    pub contributors: &'a [AgentId],
+    pub brief: String,
+    pub answer: &'a str,
+}
+
+pub(in crate::cmd) fn plan_job_review(
     ctx: &Ctx,
     settings: &Settings,
     env: &Env,
-    job: &crate::cmd::job::Job,
-    dir: &std::path::Path,
-    interrupted: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> anyhow::Result<Report> {
-    let workspace = Workspace::new(job.worktree.clone())?;
-    let patch = dir.join("changes.patch");
+    job: JobReview<'_>,
+) -> anyhow::Result<(Report, String)> {
+    let patch = job.dir.join("changes.patch");
     anyhow::ensure!(
         patch.metadata()?.len() <= crate::agent::council::MAX_DIFF_BYTES as u64,
         "review diff exceeds 1 MiB"
     );
     let diff = std::fs::read_to_string(patch)?;
     let prompt = format!("Independent code review of this job result against its brief. Check correctness, conventions, scope, tests and compatibility. Cite defects with evidence. End with the exact line MIDAS_REVIEW: PASS only if no blocking issues remain, otherwise MIDAS_REVIEW: FAIL.\n--- Brief ---\n{}\n--- Result ---\n{}\n--- Diff ---\n{diff}",
-        serde_json::to_string(&job.brief)?,job.answer);
+        job.brief,job.answer);
     let review = Review {
-        base: job.base_sha.clone(),
-        base_sha: job.base_sha.clone(),
-        head_sha: job.base_sha.clone(),
+        base: job.base.to_owned(),
+        base_sha: job.base.to_owned(),
+        head_sha: job.base.to_owned(),
         dirty: !diff.is_empty(),
     };
     let input = review_input(settings, review, prompt);
     let args = Common {
-        exclude: job.contributors.clone(),
+        exclude: job.contributors.to_vec(),
         ..Default::default()
     };
-    let mut report = plan(
+    let report = plan(
         ctx,
         &args,
         env,
-        &workspace,
+        job.workspace,
         settings,
         &input,
-        Some(dir.join("review")),
+        Some(job.dir.join("review")),
     )?;
-    report.execute(&workspace, env, &input.prompt, interrupted)?;
-    Ok(report)
+    Ok((report, input.prompt))
 }

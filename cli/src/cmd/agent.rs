@@ -2,7 +2,7 @@
 //! Planning, status and config inspection never launch an agent.
 
 mod council;
-pub(super) use council::job_review;
+pub(super) use council::{plan_job_review, JobReview};
 
 use crate::agent::adapter::{self, RunSpec};
 use crate::agent::classify::classify;
