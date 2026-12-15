@@ -49,7 +49,7 @@ pub struct ReviewArgs {
     common: Common,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 struct Common {
     /// Override the configured ranking strategy.
     #[arg(long, value_enum)]
@@ -141,19 +141,7 @@ pub fn review(ctx: &Ctx, args: ReviewArgs) -> CliResult {
         }
         let focus = args.focus.unwrap_or_default();
         let prompt = format!("Independent code review of {base}...HEAD. Review only defects introduced in this diff. Check correctness, conventions, compatibility and missing tests. Cite changed files and lines. State explicitly if there are no findings.\n{focus}\n\n--- Diff ---\n{diff}");
-        let mut lenses = settings.shared.config.review.lenses.clone();
-        if lenses.is_empty() {
-            lenses.push("arch".into());
-        }
-        Ok(Input {
-            prompt,
-            classification: classify("code review", ""),
-            lenses,
-            skill: None,
-            review: Some(review),
-            synthesize: false,
-            synthesizer: None,
-        })
+        Ok(review_input(settings, review, prompt))
     })
 }
 
@@ -167,7 +155,7 @@ fn run(
     let workspace = Workspace::new(crate::manifest::resolve_root(&ctx.global)?.canonicalize()?)?;
     let settings = Settings::load(&workspace.root, &env).map_err(config_error)?;
     let input = input(&workspace, &settings)?;
-    let mut report = plan(ctx, &args, &env, &workspace, &settings, &input)?;
+    let mut report = plan(ctx, &args, &env, &workspace, &settings, &input, None)?;
     for warning in settings.warnings {
         ctx.out.warn(warning);
     }
@@ -207,6 +195,7 @@ fn plan(
     workspace: &Workspace,
     settings: &Settings,
     input: &Input,
+    job_dir: Option<std::path::PathBuf>,
 ) -> Result<Report, CliError> {
     for lens in &input.lenses {
         if lens.trim().is_empty() || lens.chars().any(char::is_control) {
@@ -250,7 +239,9 @@ fn plan(
             reasons.join(" · ")
         )));
     };
-    let artifact_dir = if args.dry_run {
+    let artifact_dir = if job_dir.is_some() {
+        job_dir
+    } else if args.dry_run {
         None
     } else {
         Some(
@@ -368,4 +359,63 @@ fn human(report: &Report) -> String {
         ));
     }
     text.trim_end().into()
+}
+
+fn review_input(settings: &Settings, review: Review, prompt: String) -> Input {
+    let mut lenses = settings.shared.config.review.lenses.clone();
+    if lenses.is_empty() {
+        lenses.push("arch".into());
+    }
+    Input {
+        prompt,
+        classification: classify("code review", ""),
+        lenses,
+        skill: None,
+        review: Some(review),
+        synthesize: false,
+        synthesizer: None,
+    }
+}
+
+/// A job has an uncommitted snapshot. Reuse the independent review planner,
+/// permissions and execution with that exact patch and a job-owned artifact path.
+pub(in crate::cmd) fn job_review(
+    ctx: &Ctx,
+    settings: &Settings,
+    env: &Env,
+    job: &crate::cmd::job::Job,
+    dir: &std::path::Path,
+    interrupted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> anyhow::Result<Report> {
+    let workspace = Workspace::new(job.worktree.clone())?;
+    let patch = dir.join("changes.patch");
+    anyhow::ensure!(
+        patch.metadata()?.len() <= crate::agent::council::MAX_DIFF_BYTES as u64,
+        "review diff exceeds 1 MiB"
+    );
+    let diff = std::fs::read_to_string(patch)?;
+    let prompt = format!("Independent code review of this job result against its brief. Check correctness, conventions, scope, tests and compatibility. Cite defects with evidence. End with the exact line MIDAS_REVIEW: PASS only if no blocking issues remain, otherwise MIDAS_REVIEW: FAIL.\n--- Brief ---\n{}\n--- Result ---\n{}\n--- Diff ---\n{diff}",
+        serde_json::to_string(&job.brief)?,job.answer);
+    let review = Review {
+        base: job.base_sha.clone(),
+        base_sha: job.base_sha.clone(),
+        head_sha: job.base_sha.clone(),
+        dirty: !diff.is_empty(),
+    };
+    let input = review_input(settings, review, prompt);
+    let args = Common {
+        exclude: vec![job.agent],
+        ..Default::default()
+    };
+    let mut report = plan(
+        ctx,
+        &args,
+        env,
+        &workspace,
+        settings,
+        &input,
+        Some(dir.join("review")),
+    )?;
+    report.execute(&workspace, env, &input.prompt, interrupted)?;
+    Ok(report)
 }

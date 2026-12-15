@@ -1,0 +1,499 @@
+use super::{expected, store, workspace, Brief, Check, Job, Status, Store};
+use crate::agent::adapter::{self, Invocation, RunSpec};
+use crate::agent::classify::classify;
+use crate::agent::config::{Env, Settings, SharedAgents};
+use crate::agent::exec::{self, ProcessRunner};
+use crate::agent::{quota, route, AgentId, Permission};
+use crate::cmd::agent;
+use crate::core::{exit::CliResult, CliError, Ctx};
+use crate::flow::instance::Repo;
+use anyhow::{bail, ensure, Context, Result};
+use clap::Args;
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Args)]
+pub struct Start {
+    /// Path to a JSON brief or SWA-123 (a label only, never fetched).
+    source: String,
+    /// Supply a JSON brief for an SWA label.
+    #[arg(long, conflicts_with = "goal")]
+    brief: Option<PathBuf>,
+    /// Goal for an offline SWA job without a brief file.
+    #[arg(long)]
+    goal: Option<String>,
+    /// Allowed repo-relative glob or directory ending in / (repeatable).
+    #[arg(long, requires = "goal")]
+    allow: Vec<String>,
+    /// Existing or new branch (default is brief branch, then current branch).
+    #[arg(long)]
+    branch: Option<String>,
+    /// Named base policy verification profile (default is brief verification or default).
+    #[arg(long)]
+    verify: Option<String>,
+    /// Select an installed, enabled provider.
+    #[arg(long, short = 'a', value_enum)]
+    agent: Option<AgentId>,
+    /// Requested permission, subject to base policy and full-access confirmation.
+    #[arg(long, value_enum)]
+    permission: Option<Permission>,
+}
+
+fn swa(s: &str) -> bool {
+    s.strip_prefix("SWA-")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+}
+
+impl Start {
+    fn load(&self) -> Result<Brief> {
+        let label = swa(&self.source);
+        let mut brief: Brief = if let Some(goal) = &self.goal {
+            ensure!(label, "--goal requires an SWA label");
+            Brief {
+                goal: goal.clone(),
+                allowed_paths: self.allow.clone(),
+                non_goals: vec![],
+                acceptance: vec![],
+                verification: None,
+                branch: None,
+                swa: None,
+            }
+        } else {
+            ensure!(
+                label || self.brief.is_none(),
+                "--brief requires an SWA label"
+            );
+            let path = if label {
+                self.brief
+                    .as_deref()
+                    .context("SWA labels require --brief FILE or --goal TEXT (offline)")?
+            } else {
+                Path::new(&self.source)
+            };
+            serde_json::from_slice(
+                &fs::read(path).with_context(|| format!("read brief {}", path.display()))?,
+            )?
+        };
+        if label {
+            ensure!(
+                brief.swa.as_ref().is_none_or(|id| id == &self.source),
+                "conflicting SWA labels"
+            );
+            brief.swa = Some(self.source.clone());
+        }
+        ensure!(
+            brief.swa.as_deref().is_none_or(swa),
+            "expected SWA-123 label"
+        );
+        ensure!(!brief.goal.trim().is_empty(), "brief goal is empty");
+        workspace::allowed(&brief)?;
+        if self.branch.is_some() {
+            brief.branch = self.branch.clone();
+        }
+        if self.verify.is_some() {
+            brief.verification = self.verify.clone();
+        }
+        Ok(brief)
+    }
+}
+
+fn authorize(
+    ctx: &Ctx,
+    brief: &mut Brief,
+    policy: &SharedAgents,
+    permission: Permission,
+) -> CliResult {
+    if permission > policy.permissions.max {
+        return Err(CliError::usage(format!(
+            "permission exceeds the base ceiling {}",
+            policy.permissions.max
+        )));
+    }
+    if permission != Permission::ReadOnly && brief.allowed_paths.is_empty() {
+        return Err(CliError::usage(
+            "writing jobs need allowed_paths or --allow",
+        ));
+    }
+    if brief.verification.is_none()
+        && (policy.verify.contains_key("default") || permission != Permission::ReadOnly)
+    {
+        brief.verification = Some("default".into());
+    }
+    if let Some(name) = &brief.verification {
+        if !policy.verify.contains_key(name) {
+            return Err(CliError::usage(format!(
+                "no base verification profile {name:?}"
+            )));
+        }
+    }
+    if permission == Permission::Full
+        && !ctx.confirm("Run this job with FULL permissions (no sandbox)?", false)?
+    {
+        return Err(CliError::expected("aborted"));
+    }
+    Ok(())
+}
+
+pub(super) fn start(ctx: &Ctx, env: &Env, root: PathBuf, args: Start) -> CliResult {
+    exec::nested_guard(env, false).map_err(CliError::expected)?;
+    let mut brief = args.load().map_err(|e| CliError::usage(format!("{e:#}")))?;
+    let repo = Repo::at(&crate::manifest::resolve_root(&ctx.global)?).map_err(expected)?;
+    let name = match &brief.branch {
+        Some(name) => name.clone(),
+        None => workspace::branch(&repo.toplevel).map_err(expected)?,
+    };
+    brief.branch = Some(name.clone());
+    let (repo, existing) = workspace::locate(repo, &name, env).map_err(expected)?;
+    let (policy_sha, shared) = workspace::policy(&repo).map_err(expected)?;
+    let permission = args.permission.unwrap_or(shared.config.permissions.default);
+    if permission != Permission::ReadOnly && existing.as_ref() == Some(&repo.main_worktree) {
+        return Err(CliError::expected(
+            "refusing a writing job in the primary checkout; select --branch",
+        ));
+    }
+    authorize(ctx, &mut brief, &shared.config, permission)?;
+    if root.starts_with(&repo.main_worktree)
+        || root.starts_with(&repo.toplevel)
+        || existing.as_ref().is_some_and(|p| root.starts_with(p))
+    {
+        return Err(CliError::usage("job state must be outside the worktree"));
+    }
+    let mut store = Store::open(root)?;
+    let worktree = match existing {
+        Some(path) => path,
+        None => {
+            let _registration = lock(&store.root, &repo.common_dir)?;
+            workspace::create(&repo, &name, &policy_sha, &store.root).map_err(expected)?
+        }
+    };
+    let _checkout = lock(&store.root, &worktree)?;
+    let settings = workspace::settings(&worktree, env, shared).map_err(expected)?;
+    if !workspace::git(
+        &worktree,
+        &["status", "--porcelain", "-z", "--untracked-files=all"],
+    )?
+    .is_empty()
+    {
+        return Err(CliError::expected(
+            "job checkout is dirty; start from a clean worktree or resume an existing job",
+        ));
+    }
+    let base_sha = workspace::git(&worktree, &["rev-parse", "HEAD"])?;
+    let id = format!(
+        "J{:x}{:x}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(CliError::tool)?
+            .as_nanos(),
+        std::process::id()
+    );
+    let (agent, model, preflight) = route_job(ctx, env, &brief, permission, &settings, args.agent)?;
+    let mut job = Job {
+        id,
+        brief,
+        worktree,
+        branch: name,
+        base_sha,
+        policy_sha,
+        agent,
+        model,
+        permission,
+        attempt: 1,
+        status: Status::Running,
+        reason: String::new(),
+        duration_ms: 0,
+        answer: String::new(),
+        result_tree: None,
+        patch_sha256: None,
+        changed_paths: vec![],
+        scope_drift: vec![],
+        checks: vec![],
+        review: None,
+        outcome: None,
+    };
+    workspace::validate(&job).map_err(expected)?;
+    let dir = store.dir(&job);
+    store::private_dir(&dir)?;
+    let _owner = store::owner(&dir)?.ok_or_else(|| CliError::expected("job already running"))?;
+    launch(ctx, env, &mut store, &mut job, &settings, preflight)
+}
+
+fn lock(state: &Path, path: &Path) -> Result<File, CliError> {
+    let hash = Sha256::digest(path.as_os_str().as_encoded_bytes());
+    let dir = state.join("locks").join(format!("{hash:x}"));
+    store::private_dir(&dir)?;
+    store::owner(&dir)?.ok_or_else(|| CliError::expected("another job owns this checkout"))
+}
+
+type Selection = (AgentId, Option<String>, Option<(Status, String)>);
+
+fn route_job(
+    ctx: &Ctx,
+    env: &Env,
+    brief: &Brief,
+    permission: Permission,
+    settings: &Settings,
+    forced: Option<AgentId>,
+) -> Result<Selection, CliError> {
+    for w in &settings.warnings {
+        ctx.out.warn(w);
+    }
+    let now = quota::now_epoch();
+    let candidates = agent::candidates(settings, now);
+    let routing = &settings.shared.config.routing;
+    let decision = route::route(
+        &candidates,
+        &route::Request {
+            permission,
+            classification: classify(&brief.goal, ""),
+            strategy: settings.strategy(),
+            soft_limit: routing.soft_limit,
+            hard_limit: routing.hard_limit,
+            forced,
+            model_override: None,
+            excluded: agent::exclusions(ctx, env, &[], false, forced, false),
+            now,
+        },
+    )
+    .map_err(CliError::expected)?;
+    let agent = decision.selected;
+    let usage = &candidates[&agent].usage;
+    let score = decision.score(agent).expect("selected agent is ranked");
+    let preflight = if usage.auth_issue() {
+        Some((Status::Auth, format!("{agent}: {}", usage.status_text)))
+    } else if score.blocked == Some(route::Blocked::Exhausted) {
+        Some((Status::Limited, score.warnings.join(", ")))
+    } else {
+        None
+    };
+    Ok((agent, decision.model, preflight))
+}
+
+fn launch(
+    ctx: &Ctx,
+    env: &Env,
+    store: &mut Store,
+    job: &mut Job,
+    settings: &Settings,
+    preflight: Option<(Status, String)>,
+) -> CliResult {
+    let dir = store.dir(job);
+    let attempt = dir.join(format!("attempt-{}", job.attempt));
+    store::private_dir(&attempt)?;
+    let mut log = File::options()
+        .create(true)
+        .append(true)
+        .open(dir.join("output.log"))?;
+    writeln!(
+        log,
+        "\n--- {} attempt {} · {} ---",
+        job.id, job.attempt, job.agent
+    )?;
+    job.reason = "agent".into();
+    store.save(job, "started")?;
+    ctx.out.step(format!(
+        "{} · {} · {}",
+        job.id,
+        job.worktree.display(),
+        dir.display()
+    ));
+    let interrupted = agent::interrupt_flag();
+    let started = Instant::now();
+    let mut run = Run {
+        ctx,
+        env,
+        store,
+        settings,
+        attempt,
+        interrupted: interrupted.clone(),
+        log,
+    };
+    let result = run.execute(job, preflight);
+    let (status, reason) = result.unwrap_or_else(|e| (Status::Failed, format!("{e:#}")));
+    job.duration_ms = started.elapsed().as_millis() as u64;
+    job.status = status;
+    job.reason = reason;
+    if interrupted.load(Ordering::SeqCst) {
+        job.status = Status::Interrupted;
+        job.reason = "interrupted".into();
+    }
+    if job.status != Status::ReadyForReview {
+        let handoff = format!("{}\n\nResume explicitly with `midas job resume {}`. Inspect the saved patch and previous edits before continuing.\n\n{}",job.report(),job.id,serde_json::to_string_pretty(&job.brief).map_err(CliError::tool)?);
+        fs::write(run.attempt.join("handoff.md"), &handoff)?;
+        fs::write(dir.join("handoff.md"), handoff)?;
+    }
+    writeln!(run.log, "{}", job.line())?;
+    store.save(job, "finished")?;
+    ctx.out.data(job, |_| job.line());
+    match job.status {
+        Status::ReadyForReview => Ok(()),
+        Status::Interrupted => Err(CliError::Interrupted),
+        _ => Err(CliError::expected(job.line())),
+    }
+}
+
+struct Run<'a> {
+    ctx: &'a Ctx,
+    env: &'a Env,
+    store: &'a mut Store,
+    settings: &'a Settings,
+    attempt: PathBuf,
+    interrupted: Arc<AtomicBool>,
+    log: File,
+}
+
+impl Run<'_> {
+    fn process(&mut self, job: &Job, inv: &Invocation) -> Result<exec::Outcome> {
+        let mut runner = ProcessRunner {
+            interrupted: self.interrupted.clone(),
+            echo: Some(self.ctx.out),
+        };
+        Ok(runner.run_logged(
+            inv,
+            &job.worktree,
+            &exec::child_env(self.env, job.agent, job.permission),
+            Duration::from_secs(self.settings.shared.config.routing.timeout_seconds),
+            &self.log,
+        )?)
+    }
+
+    fn execute(
+        &mut self,
+        job: &mut Job,
+        preflight: Option<(Status, String)>,
+    ) -> Result<(Status, String)> {
+        let baseline = exec::tree_state(&job.worktree).context("could not fingerprint checkout")?;
+        let mut failure = preflight;
+        if failure.is_none() {
+            let prompt = format!("Complete this job in this worktree. Leave work uncommitted. Never commit, push, open a PR, merge, change branches or start another agent. Respect allowed_paths, non_goals and acceptance. Return a handoff summary.\n{}",serde_json::to_string_pretty(&job.brief)?);
+            let inv = adapter::build(&RunSpec {
+                agent: job.agent,
+                permission: job.permission,
+                model: job.model.as_deref(),
+                effort: self.settings.agent(job.agent).effort.as_deref(),
+                prompt: &prompt,
+                private_prompt: true,
+                cwd: &job.worktree,
+                scratch: &self.attempt,
+                in_git: true,
+            })?;
+            for (path, data) in &inv.files {
+                fs::write(path, data)?;
+            }
+            let out = self.process(job, &inv)?;
+            job.answer = out.answer(&inv).chars().take(16384).collect();
+            if inv.result_file.is_some() && !job.answer.is_empty() {
+                writeln!(self.log, "{}", job.answer)?;
+            }
+            if out.code() != 0 {
+                failure = Some(if out.timed_out {
+                    (Status::Failed, "agent timed out".into())
+                } else if let Some(signal) = exec::limit_signal(&out.stdout, &out.stderr) {
+                    (
+                        if exec::auth_signal(&signal) {
+                            Status::Auth
+                        } else {
+                            Status::Limited
+                        },
+                        signal,
+                    )
+                } else {
+                    (
+                        Status::Failed,
+                        out.spawn_error.unwrap_or_else(|| {
+                            format!("agent exited {}", out.exit_code.unwrap_or(1))
+                        }),
+                    )
+                });
+            }
+        }
+        workspace::checkpoint(job, &self.attempt)?;
+        self.store.save(job, "checkpoint")?;
+        workspace::validate(job)?;
+        let read_only = job.permission == Permission::ReadOnly;
+        ensure!(
+            !read_only || exec::tree_state(&job.worktree).as_ref() == Some(&baseline),
+            "worktree changed during read-only job"
+        );
+        if let Some(reason) = failure {
+            return Ok(reason);
+        }
+        ensure!(
+            read_only || !job.changed_paths.is_empty(),
+            "writing job produced no changes"
+        );
+        let checkpoint = exec::tree_state(&job.worktree).context("cannot verify checkpoint")?;
+        if let Some(profile) = &job.brief.verification {
+            for cmd in &self.settings.shared.config.verify[profile].commands {
+                job.reason = format!("verifying {cmd}");
+                self.store.save(job, "verifying")?;
+                writeln!(self.log, "\n$ {cmd}")?;
+                let inv = Invocation {
+                    program: if cfg!(windows) { "cmd" } else { "sh" }.into(),
+                    args: vec![if cfg!(windows) { "/C" } else { "-c" }.into(), cmd.clone()],
+                    stdin: None,
+                    files: vec![],
+                    result_file: None,
+                };
+                let out = self.process(job, &inv)?;
+                job.checks.push(Check {
+                    command: cmd.clone(),
+                    exit_code: out.code(),
+                    duration_ms: out.duration_ms,
+                });
+                self.store.save(job, "check")?;
+                ensure!(
+                    out.code() == 0,
+                    "verification failed ({}) — {cmd}",
+                    out.code()
+                );
+            }
+        }
+        workspace::unchanged(job, &self.attempt)?;
+        ensure!(
+            exec::tree_state(&job.worktree).as_ref() == Some(&checkpoint),
+            "verification changed worktree or index"
+        );
+        ensure!(
+            job.scope_drift.is_empty(),
+            "scope drift: {}",
+            job.scope_drift.join(", ")
+        );
+        if self.settings.shared.config.review.required {
+            job.reason = "review".into();
+            self.store.save(job, "reviewing")?;
+            let review = agent::job_review(
+                self.ctx,
+                self.settings,
+                self.env,
+                job,
+                &self.attempt,
+                self.interrupted.clone(),
+            )?;
+            let member = &review.members[0];
+            job.review = Some(format!(
+                "{} · {}\n{}",
+                member.agent, member.status, member.output
+            ));
+            if !review.ok {
+                if let Some(signal) = exec::limit_signal(&member.output, &member.stderr_tail) {
+                    if exec::auth_signal(&signal) {
+                        return Ok((Status::Auth, signal));
+                    }
+                }
+                bail!("read-only review incomplete: {}", member.status);
+            }
+            ensure!(
+                member.output.trim_end().lines().last() == Some("MIDAS_REVIEW: PASS"),
+                "review did not explicitly pass"
+            );
+            workspace::unchanged(job, &self.attempt)?;
+        }
+        Ok((Status::ReadyForReview, "ready for review".into()))
+    }
+}

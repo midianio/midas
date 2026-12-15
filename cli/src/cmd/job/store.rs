@@ -52,6 +52,7 @@ pub(super) fn state_root(env: &Env) -> Result<PathBuf> {
 }
 
 pub(super) fn owner(dir: &Path) -> Result<Option<File>> {
+    ensure!(dir.symlink_metadata()?.is_dir(), "invalid job directory");
     let file = File::options()
         .create(true)
         .append(true)

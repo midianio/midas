@@ -311,10 +311,15 @@ fn kill_tree(child: &mut std::process::Child) {
     }
 }
 
+/// A shared append-only sink for a job's two pipes. Keep the first write error
+/// while continuing to drain both pipes so a full disk cannot deadlock the child.
+type Log = Arc<Mutex<std::io::Result<std::fs::File>>>;
+
 fn pump(
     mut from: impl Read + Send + 'static,
     keep: usize,
     echo: Option<crate::core::Output>,
+    log: Option<Log>,
 ) -> (Arc<Mutex<Vec<u8>>>, std::thread::JoinHandle<()>) {
     let buf = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&buf);
@@ -324,6 +329,14 @@ fn pump(
             match from.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    if let Some(log) = &log {
+                        let mut sink = log.lock().unwrap_or_else(|p| p.into_inner());
+                        if let Ok(file) = &mut *sink {
+                            if let Err(e) = file.write_all(&chunk[..n]) {
+                                *sink = Err(e);
+                            }
+                        }
+                    }
                     if let Some(out) = &echo {
                         out.raw_err(&chunk[..n]);
                     }
@@ -348,6 +361,43 @@ impl Runner for ProcessRunner {
         env: &[(String, String)],
         timeout: Duration,
     ) -> Outcome {
+        self.supervise(inv, cwd, env, timeout, None)
+    }
+}
+
+impl ProcessRunner {
+    /// Jobs stream the full transcript and keep only bounded diagnostic tails in memory.
+    pub fn run_logged(
+        &mut self,
+        inv: &Invocation,
+        cwd: &Path,
+        env: &[(String, String)],
+        timeout: Duration,
+        file: &std::fs::File,
+    ) -> std::io::Result<Outcome> {
+        let log = Arc::new(Mutex::new(Ok(file.try_clone()?)));
+        let result = self.supervise(inv, cwd, env, timeout, Some(log.clone()));
+        let sink = log.lock().unwrap_or_else(|p| p.into_inner());
+        if let Err(e) = &*sink {
+            return Err(std::io::Error::new(e.kind(), e.to_string()));
+        }
+        Ok(result)
+    }
+
+    fn supervise(
+        &mut self,
+        inv: &Invocation,
+        cwd: &Path,
+        env: &[(String, String)],
+        timeout: Duration,
+        log: Option<Log>,
+    ) -> Outcome {
+        if self.interrupted.load(Ordering::SeqCst) {
+            return Outcome {
+                interrupted: true,
+                ..Default::default()
+            };
+        }
         let started = Instant::now();
         let mut cmd = Command::new(&inv.program);
         cmd.args(&inv.args)
@@ -398,13 +448,19 @@ impl Runner for ProcessRunner {
         }
         let (out_buf, out_thread) = pump(
             child.stdout.take().expect("stdout is piped"),
-            usize::MAX,
-            None,
+            if log.is_some() {
+                STDERR_KEEP
+            } else {
+                usize::MAX
+            },
+            log.as_ref().and(self.echo),
+            log.clone(),
         );
         let (err_buf, err_thread) = pump(
             child.stderr.take().expect("stderr is piped"),
             STDERR_KEEP,
             self.echo,
+            log,
         );
 
         let mut outcome = Outcome::default();
@@ -462,14 +518,21 @@ fn limit_re() -> &'static Regex {
             r"|quota\s+(?:exceeded|exhausted)",
             r"|insufficient_quota|resource_exhausted|overloaded_error",
             r"|out\s+of\s+credits",
-            r"|not\s+logged\s+in|please\s+(?:log|sign)\s+in",
+            r"|(?P<auth>not\s+logged\s+in|please\s+(?:log|sign)\s+in",
             r"|run\s+`?(?:(?:codex|grok|claude|agy)\s+(?:auth\s+)?login|/login)`?",
             r"|authentication_error|invalid\s+api\s+key",
             r"|(?:oauth\s+)?(?:token|session)\s+(?:has\s+)?expired",
+            r"|authentication (?:required|failed)|not authenticated|login required|missing (?:credentials|api key))",
             r")"
         ))
         .expect("limit regex compiles")
     })
+}
+
+pub fn auth_signal(line: &str) -> bool {
+    limit_re()
+        .captures(line)
+        .is_some_and(|m| m.name("auth").is_some())
 }
 
 /// The rate-limit/auth line the agent ended on, if any. Looks only at the last lines of stderr,

@@ -240,6 +240,28 @@ preference, weighted by strategy. Pacing already rewards unused quota that is ab
   interrupted, so recovery works after a crash without probing or signalling saved PIDs.
 - `status [ID]`, `logs ID` and `report ID` use machine-local history independent of the repo
   so a removed worktree never prevents inspection.
+- Start with strict JSON or `SWA-123 --brief FILE` / `SWA-123 --goal TEXT --allow GLOB`. The SWA
+  ID is metadata only. A writing brief requires explicit allowed paths and a named base verify
+  profile (default `default`) so omissions cannot silently skip gates. Read-only jobs can run
+  without a profile when no default exists. Globs are repo-relative, `*` stays in a component,
+  `**` crosses directories and a trailing slash includes the subtree.
+- Default to the current branch unless the brief or `--branch` selects another. Check Git and flow
+  instances first, including both known Midian clones with the Linear checkout preferred.
+  Reuse a clean checkout or use flow's local worktree and slot primitives without fetching,
+  creating data branches or pulling env. A worktree lock excludes competing jobs.
+- Run in the foreground with Phase 1 admission and sandbox flags, rechecking full confirmation.
+  Jobs never nest, retry or cross quota reserves automatically. Stream both pipes into the log,
+  retaining bounded tails for diagnostics. Auth evidence and limits stop the attempt with a handoff.
+- Pin policy commands and review requirements by trunk SHA from the primary repo before launch.
+  Run the named commands in order with the policy timeout. The shell runs trusted commands in
+  the job tree, so build scripts there still need human trust. Stop on failure or mutation.
+- Leave work uncommitted for human inspection. A private Git index produces a binary patch and
+  tree ID relative to the clean starting HEAD without disturbing staging. Include nonignored new
+  files, deletions and both sides of renames in scope. Count staged-only paths too.
+- Required review reuses Phase 2 admission, read-only execution, integrity checks and the 1 MiB
+  limit. Exclude the writer and caller. Send the saved patch and brief without project skills.
+  Require a final `MIDAS_REVIEW: PASS` line because process success alone says nothing about
+  findings. Keep the review under its attempt so council pruning cannot erase job evidence.
 
 ### Phase 4: resources only for active work
 

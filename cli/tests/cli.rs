@@ -3819,6 +3819,7 @@ fn dev_tears_down_children_on_sighup() {
 #[cfg(unix)]
 mod agent_cli {
     mod council;
+    mod job;
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 

@@ -152,7 +152,7 @@ pub fn build(spec: &RunSpec) -> std::io::Result<Invocation> {
             if let Some(e) = spec.effort {
                 push(&["--effort", e]);
             }
-            if large {
+            if large || spec.private_prompt {
                 // agy has no prompt-file flag: a short pointer in argv, the body on stdin.
                 push(&["-p", "Follow the instructions provided on stdin."]);
                 stdin = Some(spec.prompt.to_string());

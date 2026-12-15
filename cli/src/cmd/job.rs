@@ -1,5 +1,7 @@
 //! Durable local jobs. Reading results never requires the original checkout.
+mod run;
 mod store;
+mod workspace;
 
 use crate::agent::{config::Env, AgentId, Permission};
 use crate::core::{exit::CliResult, CliError, Ctx};
@@ -10,6 +12,8 @@ use store::Store;
 
 #[derive(Subcommand)]
 pub enum JobCmd {
+    /// Run a local JSON brief or an offline SWA label with --goal in the foreground.
+    Start(run::Start),
     /// List local jobs, or inspect one job by ID.
     Status { id: Option<String> },
     /// Read a job's combined output log (including earlier attempts).
@@ -20,7 +24,7 @@ pub enum JobCmd {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Brief {
+pub(super) struct Brief {
     goal: String,
     #[serde(default)]
     allowed_paths: Vec<String>,
@@ -63,14 +67,16 @@ struct Check {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Job {
+pub(super) struct Job {
     id: String,
-    brief: Brief,
-    worktree: PathBuf,
+    pub(super) brief: Brief,
+    pub(super) worktree: PathBuf,
     branch: String,
-    base_sha: String,
+    pub(super) base_sha: String,
     policy_sha: String,
-    agent: AgentId,
+    pub(super) agent: AgentId,
+    #[serde(default)]
+    pub(super) answer: String,
     model: Option<String>,
     permission: Permission,
     attempt: u32,
@@ -103,6 +109,9 @@ impl Job {
         use std::fmt::Write;
         let mut text = format!("# {}\n\n{}\n\nWorktree `{}`\n\nBase `{}` · policy `{}` · attempt {}\n\nChanged files: {}\n\nScope drift: {}\n",
             self.line(),self.brief.goal,self.worktree.display(),self.base_sha,self.policy_sha,self.attempt,self.changed_paths.join(", "),self.scope_drift.join(", "));
+        if !self.answer.is_empty() {
+            let _ = writeln!(text, "\n## Agent\n\n{}\n", self.answer);
+        }
         for check in &self.checks {
             let _ = writeln!(
                 text,
@@ -131,8 +140,12 @@ fn expected(e: anyhow::Error) -> CliError {
 pub fn run(ctx: &Ctx, cmd: JobCmd) -> CliResult {
     let env = Env::from_process();
     let root = store::state_root(&env)?;
+    if let JobCmd::Start(args) = cmd {
+        return run::start(ctx, &env, root, args);
+    }
     let mut store = Store::open(root)?;
     match cmd {
+        JobCmd::Start(_) => unreachable!(),
         JobCmd::Status { id: None } => {
             let jobs = store
                 .ids()?

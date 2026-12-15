@@ -1,0 +1,291 @@
+//! Local Git only. Use flow's worktree primitives without its fetch, env or data setup.
+use super::{Brief, Job, Permission};
+use crate::agent::config::{self, Env, Settings};
+use crate::flow::{config as flow, git, instance::Repo};
+use anyhow::{bail, ensure, Context, Result};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+fn git_cmd(root: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(root)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .arg("--no-optional-locks");
+    cmd
+}
+
+pub(super) fn git(root: &Path, args: &[&str]) -> Result<String> {
+    let out = git_cmd(root).args(args).output()?;
+    ensure!(
+        out.status.success(),
+        "git {} failed: {}",
+        args[0],
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(String::from_utf8(out.stdout)?
+        .trim_end_matches('\n')
+        .to_owned())
+}
+
+pub(super) fn branch(path: &Path) -> Result<String> {
+    git(path, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .context("job requires a checked-out branch")
+}
+
+/// Resolve a real branch, then read its policy by immutable commit ID. Never use
+/// the job checkout's trunk declaration, even when that checkout already exists.
+pub(super) fn policy(repo: &Repo) -> Result<(String, config::LoadedShared)> {
+    let primary = &repo.main_worktree;
+    let mut shared = config::load_shared(primary)?;
+    let base = shared
+        .base_ref
+        .as_deref()
+        .context("jobs need a local policy trunk ref")?;
+    let reference = if base.starts_with("origin/") {
+        format!("refs/remotes/{base}")
+    } else {
+        format!("refs/heads/{base}")
+    };
+    let sha = git(
+        primary,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{reference}^{{commit}}"),
+        ],
+    )?;
+    let text = git(primary, &["show", &format!("{sha}:midas.toml")])
+        .context("base branch must contain midas.toml")?;
+    shared.config = config::parse_shared(&text)?;
+    shared.source = format!("{reference}@{sha}:midas.toml");
+    Ok((sha, shared))
+}
+
+pub(super) fn settings(path: &Path, env: &Env, shared: config::LoadedShared) -> Result<Settings> {
+    // Validate the branch policy for syntax only. Its commands are never used.
+    if path.join("midas.toml").try_exists()? {
+        config::parse_shared(&fs::read_to_string(path.join("midas.toml"))?)?;
+    }
+    ensure!(
+        git(path, &["ls-files", "--", "midas.local.toml"])?.is_empty(),
+        "tracked midas.local.toml is not personal config"
+    );
+    let local = config::load_local(&config::local_candidates(path, env))?;
+    let detection = config::detect_machine(&local.config, env);
+    Ok(Settings::resolve(shared, local, detection))
+}
+
+pub(super) fn locate(mut repo: Repo, name: &str, env: &Env) -> Result<(Repo, Option<PathBuf>)> {
+    ensure!(!name.starts_with('-') && !name.is_empty(), "invalid branch");
+    git(
+        &repo.toplevel,
+        &["check-ref-format", &format!("refs/heads/{name}")],
+    )?;
+    // The Linear worker has a separate common dir. Only consult the known pair
+    // when invoked from one of those Midian clones.
+    let mut roots = vec![repo.main_worktree.clone()];
+    if let Some(home) = env.get("HOME").map(Path::new) {
+        let pair = [
+            home.join(".linear/local-coding-worker/repositories/midianio/midian"),
+            home.join("Projects/midian"),
+        ];
+        if pair
+            .iter()
+            .any(|p| p.canonicalize().ok().as_ref() == Some(&repo.main_worktree))
+        {
+            roots = pair.into_iter().filter(|p| p.exists()).collect();
+        }
+    }
+    for root in roots {
+        let other = Repo::at(&root)?;
+        if let Some(path) = git::worktree_of_branch(&other.main_worktree, name) {
+            let path = path
+                .canonicalize()
+                .context("registered worktree is missing")?;
+            ensure!(branch(&path)? == name, "worktree branch changed");
+            return Ok((other, Some(path)));
+        }
+        ensure!(
+            !other.load()?.instances.iter().any(|i| i.branch == name),
+            "flow instance for {name} disagrees with Git; inspect midas flow instances"
+        );
+        if other.common_dir == repo.common_dir {
+            repo = other;
+        }
+    }
+    Ok((repo, None))
+}
+
+pub(super) fn create(repo: &Repo, name: &str, base: &str, state: &Path) -> Result<PathBuf> {
+    let slug = flow::slugify(name).replace('_', "-");
+    flow::validate_slug(&slug)?;
+    let root = &repo.main_worktree;
+    let path = root
+        .parent()
+        .context("missing worktree parent")?
+        .join(format!("{}-{slug}", repo.project()));
+    ensure!(
+        !path.try_exists()? && !state.starts_with(&path),
+        "worktree path is occupied or contains state: {}",
+        path.display()
+    );
+    let mut reg = repo.load()?;
+    reg.add(&slug, &path, name)?;
+    let exists =
+        |reference: &str| git(root, &["show-ref", "--verify", "--quiet", reference]).is_ok();
+    let remote = format!("origin/{name}");
+    if exists(&format!("refs/heads/{name}")) {
+        git::worktree_add_existing(root, &path, name, None)?;
+    } else if exists(&format!("refs/remotes/{remote}")) {
+        git::worktree_add_existing(root, &path, name, Some(&remote))?;
+    } else {
+        git::worktree_add(root, &path, name, base)?;
+    }
+    repo.save(&reg)?;
+    Ok(path.canonicalize()?)
+}
+
+pub(super) fn validate(job: &Job) -> Result<()> {
+    let path = &job.worktree;
+    let repo = Repo::at(path)?;
+    ensure!(
+        repo.toplevel == *path && branch(path)? == job.branch,
+        "job worktree or branch changed"
+    );
+    ensure!(
+        job.permission == Permission::ReadOnly || !repo.is_main(),
+        "refusing a writing job in the primary checkout"
+    );
+    ensure!(
+        git(path, &["rev-parse", "HEAD"])? == job.base_sha,
+        "job HEAD changed; jobs must leave changes uncommitted"
+    );
+    Ok(())
+}
+
+pub(super) fn allowed(brief: &Brief) -> Result<GlobSet> {
+    let mut set = GlobSetBuilder::new();
+    for pat in &brief.allowed_paths {
+        ensure!(
+            !pat.is_empty()
+                && !Path::new(pat).is_absolute()
+                && !pat.split('/').any(|p| p == ".." || p == ".")
+                && !pat.contains('\\'),
+            "invalid allowed path {pat:?}"
+        );
+        let pat = if pat.ends_with('/') {
+            format!("{pat}**")
+        } else {
+            pat.clone()
+        };
+        set.add(GlobBuilder::new(&pat).literal_separator(true).build()?);
+    }
+    Ok(set.build()?)
+}
+
+/// Construct the prospective commit tree from tracked and nonignored untracked
+/// files. Use a private index so the user's staging area is never disturbed.
+pub(super) fn tree(job: &Job, dir: &Path) -> Result<String> {
+    let root = &job.worktree;
+    ensure!(
+        git(root, &["ls-files", "-u", "-z"])?.is_empty(),
+        "unmerged files in job checkout"
+    );
+    let index = dir.join("snapshot.index");
+    let run = |args: &[&str]| -> Result<String> {
+        let out = git_cmd(root)
+            .env("GIT_INDEX_FILE", &index)
+            .args(args)
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "snapshot {} failed: {}",
+            args[0],
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        Ok(String::from_utf8(out.stdout)?.trim().into())
+    };
+    run(&["read-tree", &job.base_sha])?;
+    run(&["add", "-A", "--", "."])?;
+    let result = run(&["write-tree"])?;
+    fs::remove_file(index)?;
+    Ok(result)
+}
+
+pub(super) fn checkpoint(job: &mut Job, dir: &Path) -> Result<()> {
+    let result = tree(job, dir)?;
+    let root = &job.worktree;
+    let names = git(
+        root,
+        &[
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            &job.base_sha,
+            &result,
+            "--",
+        ],
+    )?;
+    let patch = dir.join("changes.patch");
+    let status = git_cmd(root)
+        .args([
+            "diff",
+            "--binary",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-renames",
+            &job.base_sha,
+            &result,
+            "--",
+        ])
+        .stdout(Stdio::from(File::create(&patch)?))
+        .status()?;
+    ensure!(status.success(), "could not write job patch");
+    fs::copy(&patch, dir.parent().unwrap().join("changes.patch"))?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut File::open(&patch)?, &mut hash)?;
+    job.patch_sha256 = Some(format!("{:x}", hash.finalize()));
+    job.result_tree = Some(result);
+    // Also count staged-only edits hidden by a different working copy.
+    let staged = git(
+        root,
+        &[
+            "diff",
+            "--cached",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            &job.base_sha,
+            "--",
+        ],
+    )?;
+    job.changed_paths = names
+        .split_terminator('\0')
+        .chain(staged.split_terminator('\0'))
+        .map(str::to_owned)
+        .collect();
+    job.changed_paths.sort();
+    job.changed_paths.dedup();
+    let allowed = allowed(&job.brief)?;
+    job.scope_drift = job
+        .changed_paths
+        .iter()
+        .filter(|name| !allowed.is_match(name))
+        .cloned()
+        .collect();
+    Ok(())
+}
+
+pub(super) fn unchanged(job: &Job, dir: &Path) -> Result<()> {
+    validate(job)?;
+    if Some(tree(job, dir)?) != job.result_tree {
+        bail!("worktree changed since the checkpoint");
+    }
+    Ok(())
+}

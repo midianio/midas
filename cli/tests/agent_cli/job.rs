@@ -1,0 +1,381 @@
+//! Every checkout, provider executable, quota file and state database is disposable.
+use super::*;
+use serde_json::Value;
+
+const VERIFY: &str = r#"
+[agents.verify.default]
+commands=["echo verified; test -f src/result"]
+[agents.verify.custom]
+commands=["echo custom"]
+"#;
+
+fn fixture(policy: &str) -> Sandbox {
+    let s = Sandbox::new();
+    for id in ["codex", "grok", "claude", "agy"] {
+        s.fake(id, "exit 88");
+    }
+    s.fake("claude",r#"cat > "$HOME/brief"; mkdir -p src; echo result >src/result; echo done; echo progress >&2"#);
+    s.fake(
+        "codex",
+        r#"cat > "$HOME/review"; echo 'MIDAS_REVIEW: PASS'"#,
+    );
+    s.local(&["claude", "codex"], &[]);
+    git(&s.project, &["init", "-q", "-b", "main"], None);
+    git(&s.project, &["config", "user.name", "test"], None);
+    git(
+        &s.project,
+        &["config", "user.email", "test@example.org"],
+        None,
+    );
+    write(
+        &s.project,
+        "midas.toml",
+        &format!("[flow]\ntrunk='main'\n{policy}"),
+    );
+    write(&s.project, ".gitignore", "midas.local.toml\n");
+    write(&s.project, "old", "old\n");
+    git(
+        &s.project,
+        &["add", "midas.toml", ".gitignore", "old"],
+        None,
+    );
+    git(&s.project, &["commit", "-qm", "base"], None);
+    s
+}
+
+fn cmd(s: &Sandbox) -> Command {
+    let mut c = s.midas();
+    c.env("XDG_STATE_HOME", s.home.join("state"))
+        .env("XDG_CONFIG_HOME", s.home.join("config"))
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .args(["job", "--json"]);
+    c
+}
+
+fn result(s: &Sandbox, args: &[&str], code: i32) -> Value {
+    let out = cmd(s).args(args).output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(code),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    json(&out)
+}
+
+fn start(s: &Sandbox, code: i32) -> Value {
+    result(
+        s,
+        &[
+            "start",
+            "SWA-123",
+            "--goal",
+            "implement the fix",
+            "--allow",
+            "src/",
+            "--branch",
+            "feat/work",
+            "--agent",
+            "claude",
+        ],
+        code,
+    )
+}
+
+fn dir(s: &Sandbox, v: &Value) -> PathBuf {
+    s.home
+        .join("state/midas/jobs")
+        .join(v["id"].as_str().unwrap())
+}
+fn checkout(v: &Value) -> PathBuf {
+    PathBuf::from(v["worktree"].as_str().unwrap())
+}
+
+#[test]
+fn offline_start_registers_checkout_streams_and_reviews_the_uncommitted_patch() {
+    let s = fixture(&format!(
+        "{VERIFY}\n[agents.review]\nrequired=true\nlenses=['testing']"
+    ));
+    let v = start(&s, 0);
+    assert_eq!(v["status"], "ready-for-review");
+    assert_eq!(v["brief"]["swa"], "SWA-123");
+    assert_eq!(v["base_sha"], git_sha(&s.project));
+    assert_eq!(v["checks"][0]["exit_code"], 0);
+    assert_eq!(v["changed_paths"], serde_json::json!(["src/result"]));
+    assert_eq!(v["scope_drift"], serde_json::json!([]));
+    assert_eq!(git_sha(&checkout(&v)), git_sha(&s.project));
+    assert!(!s.project.join("src").exists());
+    let reg = fs::read_to_string(s.project.join(".git/midas-instances.json")).unwrap();
+    assert!(reg.contains("feat/work"));
+    assert!(s.log().contains("--permission-mode auto"));
+    assert!(s.log().contains("codex exec -s read-only"));
+    assert!(!s.log().contains("implement the fix"));
+    let input = fs::read_to_string(s.home.join("review")).unwrap();
+    assert!(input.contains("+result") && input.contains("testing") && input.contains("SWA-123"));
+    let d = dir(&s, &v);
+    assert_eq!(d.metadata().unwrap().permissions().mode() & 0o077, 0);
+    for file in [
+        "manifest.json",
+        "brief.json",
+        "checks.json",
+        "changes.patch",
+        "events.jsonl",
+        "output.log",
+        "report.md",
+        "attempt-1/review/manifest.json",
+    ] {
+        assert!(d.join(file).is_file(), "{file}");
+    }
+    assert!(!d.join("outcome.json").exists());
+    let id = v["id"].as_str().unwrap();
+    let logs = result(&s, &["logs", id], 0);
+    for part in ["done", "progress", "verified"] {
+        assert!(logs["log"].as_str().unwrap().contains(part));
+    }
+    assert_eq!(result(&s, &["status", id], 0), v);
+    assert_eq!(result(&s, &["status"], 0)[0], v);
+    assert_eq!(result(&s, &["report", id], 0), v);
+    let index = std::process::Command::new("git")
+        .current_dir(checkout(&v))
+        .args(["diff", "--cached", "--name-only"])
+        .output()
+        .unwrap();
+    assert!(index.status.success() && index.stdout.is_empty());
+}
+
+#[test]
+fn existing_checkout_is_reused_and_branch_policy_cannot_replace_base_checks() {
+    let s = fixture(&format!("{VERIFY}\n[agents.review]\nrequired=true"));
+    let wt = s.home.join("existing");
+    git(
+        &s.project,
+        &["worktree", "add", "-qb", "feat/work", wt.to_str().unwrap()],
+        None,
+    );
+    write(&wt,"midas.toml","[flow]\ntrunk='feat/work'\n[agents.verify.default]\ncommands=['touch unwanted']\n[agents.review]\nrequired=false");
+    git(&wt, &["commit", "-qam", "branch policy"], None);
+    let v = start(&s, 0);
+    assert_eq!(checkout(&v), wt.canonicalize().unwrap());
+    assert_eq!(v["policy_sha"], git_sha(&s.project));
+    assert_ne!(v["base_sha"], v["policy_sha"]);
+    assert_eq!(
+        v["checks"][0]["command"],
+        "echo verified; test -f src/result"
+    );
+    assert!(v["review"].is_string());
+    assert!(!wt.join("unwanted").exists());
+    assert!(!s.project.join(".git/midas-instances.json").exists());
+    cmd(&s)
+        .args([
+            "start",
+            "SWA-1",
+            "--goal",
+            "again",
+            "--allow",
+            "**",
+            "--branch",
+            "feat/work",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("dirty"));
+    assert_eq!(s.log().lines().count(), 2);
+}
+
+#[test]
+fn private_index_includes_staged_deletions_binary_and_untracked_scope_drift() {
+    let s = fixture(VERIFY);
+    s.fake(
+        "claude",
+        r#"git rm -q old; mkdir src; printf '\0\1' > src/result; echo extra > "stray file""#,
+    );
+    let v = start(&s, 2);
+    assert_eq!(v["scope_drift"], serde_json::json!(["old", "stray file"]));
+    let patch = fs::read_to_string(dir(&s, &v).join("changes.patch")).unwrap();
+    assert!(patch.contains("GIT binary patch") && patch.contains("deleted file"));
+    assert_eq!(v["checks"][0]["exit_code"], 0);
+    assert_eq!(v["status"], "failed");
+}
+
+#[test]
+fn permission_primary_nested_state_and_offline_brief_validation_precede_execution() {
+    let s = fixture(VERIFY);
+    cmd(&s)
+        .args(["start", "SWA-8"])
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("offline"));
+    let args = ["start", "SWA-1", "--goal", "write", "--allow", "**"];
+    cmd(&s)
+        .args(args)
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("primary"));
+    cmd(&s)
+        .args(args)
+        .args(["--branch", "feat/write", "--permission", "full", "--yes"])
+        .assert()
+        .code(3);
+    cmd(&s)
+        .args(args)
+        .env("MIDAS_AGENT_DEPTH", "1")
+        .assert()
+        .code(2);
+    cmd(&s)
+        .args(args)
+        .args(["--branch", "feat/write", "--verify", "absent"])
+        .assert()
+        .code(3);
+    cmd(&s)
+        .args(args)
+        .args(["--branch", "feat/write"])
+        .env("XDG_STATE_HOME", &s.project)
+        .assert()
+        .code(3);
+    cmd(&s)
+        .args(args)
+        .args(["--branch", "-wrong"])
+        .assert()
+        .failure();
+    write(&s.home, "bad.json", r#"{"goal":"fix","commands":["bad"]}"#);
+    cmd(&s)
+        .arg("start")
+        .arg(s.home.join("bad.json"))
+        .assert()
+        .code(3);
+    assert!(s.log().is_empty());
+    assert!(!s.project.join("midas").exists());
+    assert!(!s.home.join("state").exists());
+}
+
+#[test]
+fn failed_verification_and_missing_review_approval_block_readiness() {
+    let s=fixture("[agents.verify.default]\ncommands=['exit 7','touch later']\n[agents.review]\nrequired=true");
+    let v = start(&s, 2);
+    assert_eq!(v["checks"][0]["exit_code"], 7);
+    assert!(!checkout(&v).join("later").exists());
+    assert_eq!(s.log().lines().count(), 1);
+    for reviewer in [
+        "echo findings",
+        "echo 'MIDAS_REVIEW: FAIL'",
+        "touch violation; echo 'MIDAS_REVIEW: PASS'",
+        "exit 9",
+    ] {
+        let s = fixture(&format!("{VERIFY}\n[agents.review]\nrequired=true"));
+        s.fake("codex", reviewer);
+        let v = start(&s, 2);
+        assert_eq!(v["status"], "failed");
+        assert!(v["reason"].as_str().unwrap().contains("review"));
+    }
+}
+
+#[test]
+fn file_brief_and_named_verification_use_read_only_flags_in_primary() {
+    let s = fixture(VERIFY);
+    write(
+        &s.home,
+        "job.json",
+        r#"{"goal":"inspect","acceptance":["explain it"],"non_goals":["edits"],"verification":"custom"}"#,
+    );
+    s.fake("claude", "cat");
+    let v = result(
+        &s,
+        &[
+            "start",
+            s.home.join("job.json").to_str().unwrap(),
+            "--permission",
+            "read-only",
+            "-a",
+            "claude",
+        ],
+        0,
+    );
+    assert_eq!(checkout(&v), s.project.canonicalize().unwrap());
+    assert_eq!(v["checks"][0]["command"], "echo custom");
+    assert!(s.log().contains("--permission-mode plan"));
+    assert!(v["answer"].as_str().unwrap().contains("explain it"));
+}
+
+#[test]
+fn auth_and_rate_limits_checkpoint_without_automatic_fallback() {
+    for (error, status) in [
+        ("please log in", "blocked: auth"),
+        ("rate limit exceeded", "limited"),
+    ] {
+        let s = fixture(VERIFY);
+        s.fake(
+            "claude",
+            &format!("mkdir src; echo partial >src/result; echo '{error}' >&2; exit 1"),
+        );
+        let v = start(&s, 2);
+        assert_eq!(v["status"], status);
+        assert!(v["reason"].as_str().unwrap().contains(error));
+        assert_eq!(s.log().lines().count(), 1);
+        assert!(fs::read_to_string(dir(&s, &v).join("handoff.md"))
+            .unwrap()
+            .contains(error));
+        assert!(fs::read_to_string(dir(&s, &v).join("changes.patch"))
+            .unwrap()
+            .contains("+partial"));
+        assert_eq!(v["checks"], serde_json::json!([]));
+    }
+}
+
+#[test]
+fn collector_auth_and_reserve_are_preflight_blocks_even_when_forced() {
+    let s = fixture(VERIFY);
+    write(
+        &s.usage,
+        "claude.json",
+        r#"{"ready":false,"usageStatusText":"waiting for auth"}"#,
+    );
+    let v = start(&s, 2);
+    assert_eq!(v["status"], "blocked: auth");
+    assert!(v["reason"].as_str().unwrap().contains("waiting for auth"));
+    s.usage_file("claude", 0.95);
+    assert_eq!(start(&s, 2)["status"], "limited");
+    assert!(s.log().is_empty());
+}
+
+#[test]
+fn explicit_full_requires_confirmation_and_base_permission_on_local_branch() {
+    let s = fixture(&format!("{VERIFY}\n[agents.permissions]\nmax='full'"));
+    git(&s.project, &["branch", "feat/local"], None);
+    let args = [
+        "start",
+        "SWA-2",
+        "--goal",
+        "edit",
+        "--allow",
+        "src/**",
+        "--permission",
+        "full",
+        "--branch",
+        "feat/local",
+        "-a",
+        "claude",
+    ];
+    cmd(&s)
+        .args(args)
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("--yes"));
+    assert!(s.log().is_empty());
+    cmd(&s).args(args).arg("--yes").assert().success();
+    assert!(s.log().contains("--dangerously-skip-permissions"));
+}
+
+#[test]
+fn verification_cannot_change_the_reviewed_tree_or_hide_index_drift() {
+    let s = fixture("[agents.verify.default]\ncommands=['echo changed >>src/result']");
+    let v = start(&s, 2);
+    assert!(v["reason"].as_str().unwrap().contains("changed"));
+    let s = fixture(VERIFY);
+    s.fake(
+        "claude",
+        "mkdir src; touch src/result; echo staged >old; git add old; echo old >old",
+    );
+    let v = start(&s, 2);
+    assert_eq!(v["scope_drift"], serde_json::json!(["old"]));
+}

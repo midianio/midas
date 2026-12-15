@@ -2,6 +2,7 @@
 //! Planning, status and config inspection never launch an agent.
 
 mod council;
+pub(super) use council::job_review;
 
 use crate::agent::adapter::{self, RunSpec};
 use crate::agent::classify::classify;
@@ -124,7 +125,7 @@ fn load_usage(settings: &Settings, now: i64) -> BTreeMap<AgentId, Usage> {
         .collect()
 }
 
-fn exclusions(
+pub(super) fn exclusions(
     ctx: &Ctx,
     env: &Env,
     exclude: &[AgentId],
@@ -158,7 +159,7 @@ fn exclusions(
     excluded
 }
 
-fn candidates(settings: &Settings, now: i64) -> BTreeMap<AgentId, Candidate> {
+pub(super) fn candidates(settings: &Settings, now: i64) -> BTreeMap<AgentId, Candidate> {
     load_usage(settings, now)
         .into_iter()
         .map(|(id, usage)| {
@@ -369,7 +370,7 @@ fn explain(ctx: &Ctx, args: RouteArgs) -> CliResult {
     Ok(())
 }
 
-fn interrupt_flag() -> Arc<AtomicBool> {
+pub(super) fn interrupt_flag() -> Arc<AtomicBool> {
     let interrupted = Arc::new(AtomicBool::new(false));
     {
         let flag = Arc::clone(&interrupted);
