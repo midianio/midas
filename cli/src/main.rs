@@ -74,6 +74,11 @@ enum Commands {
         #[command(subcommand)]
         cmd: AgentCmd,
     },
+    /// Run and inspect durable local agent jobs.
+    Job {
+        #[command(subcommand)]
+        cmd: cmd::job::JobCmd,
+    },
     /// Lint the repo against the pinned standard — the mechanical conformance gate.
     Check {
         /// Scan only files changed vs origin/<trunk> (+ untracked) — the fast pre-commit pass.
@@ -189,6 +194,7 @@ fn main() {
             cmd::migrate::run(&ctx, cmd.unwrap_or(MigrateCmd::Apply { force: false }))
         }
         Commands::Agent { cmd } => cmd::agent::run(&ctx, cmd),
+        Commands::Job { cmd } => cmd::job::run(&ctx, cmd),
         Commands::Check { changed, base } => cmd::check::run(&ctx, changed, base),
         Commands::Drift {
             spec,

@@ -35,7 +35,7 @@ windows-sys = { version = "0.59", features = [
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt", "net", "time", "io-util"] }
 sqlx = { version = "0.8", default-features = false, features = [
-    "mysql", "runtime-tokio", "tls-rustls",
+    "mysql", "sqlite", "runtime-tokio", "tls-rustls",
 ] }
 
 # dev / test

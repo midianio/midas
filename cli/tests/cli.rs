@@ -4419,3 +4419,42 @@ mod agent_cli {
             .stdout(predicate::str::contains("tracked by git"));
     }
 }
+
+#[test]
+fn job_inspection_uses_private_xdg_state_and_needs_no_checkout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cmd = || {
+        let mut c = midas();
+        c.current_dir(tmp.path())
+            .env_clear()
+            .env("HOME", tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+            .env("XDG_STATE_HOME", tmp.path().join("state"))
+            .arg("job");
+        c
+    };
+    cmd()
+        .args(["status", "--json"])
+        .assert()
+        .success()
+        .stdout("[]\n");
+    cmd()
+        .arg("status")
+        .assert()
+        .success()
+        .stdout("No local jobs.\n");
+    for sub in ["status", "logs", "report"] {
+        cmd()
+            .args([sub, "../../missing"])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("unknown job"));
+    }
+    let path = tmp.path().join("state/midas/state.sqlite3");
+    assert!(fs::read(&path).unwrap().starts_with(b"SQLite format 3"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+    }
+}

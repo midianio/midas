@@ -1,0 +1,276 @@
+//! SQLite owns transitions. A per-job file lock serializes writers and is released on
+//! process death, so recovery never has to guess whether a recorded PID still belongs to us.
+use super::{Job, Status};
+use crate::agent::{config::Env, quota};
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::json;
+use sqlx::{sqlite::SqliteConnectOptions, Connection, SqliteConnection};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use tokio::runtime::Runtime;
+
+pub(super) struct Store {
+    pub root: PathBuf,
+    db: SqliteConnection,
+    rt: Runtime,
+}
+
+pub(super) fn private_dir(path: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(path)?;
+    ensure!(
+        path.symlink_metadata()?.is_dir(),
+        "expected private directory {}",
+        path.display()
+    );
+    Ok(())
+}
+
+pub(super) fn state_root(env: &Env) -> Result<PathBuf> {
+    let root = env
+        .state_home()
+        .context("set XDG_STATE_HOME or HOME for job storage")?
+        .join("midas");
+    ensure!(
+        root.is_absolute()
+            && !root
+                .components()
+                .any(|c| c == std::path::Component::ParentDir),
+        "state directory must be absolute without '..'"
+    );
+    let existing = root
+        .ancestors()
+        .find(|p| p.exists())
+        .context("cannot resolve job storage")?;
+    Ok(existing.canonicalize()?.join(root.strip_prefix(existing)?))
+}
+
+pub(super) fn owner(dir: &Path) -> Result<Option<File>> {
+    let file = File::options()
+        .create(true)
+        .append(true)
+        .open(dir.join("owner.lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+impl Store {
+    pub fn open(root: PathBuf) -> Result<Self> {
+        private_dir(&root.join("jobs"))?;
+        let file = root.join("state.sqlite3");
+        ensure!(!file.is_symlink(), "state.sqlite3 must not be a symlink");
+        let mut create = File::options();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            create.mode(0o600);
+        }
+        create.create(true).append(true).open(&file)?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let db = rt.block_on(async {
+            let mut db =
+                SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(file)).await?;
+            let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+            let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+                .fetch_one(&mut *tx)
+                .await?;
+            match version {
+                0 => {
+                    sqlx::raw_sql(include_str!("schema.sql"))
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                1 => {}
+                _ => bail!("unsupported job database version {version}"),
+            }
+            tx.commit().await?;
+            Ok::<_, anyhow::Error>(db)
+        })?;
+        Ok(Self { root, db, rt })
+    }
+
+    pub fn dir(&self, job: &Job) -> PathBuf {
+        self.root.join("jobs").join(&job.id)
+    }
+
+    pub fn ids(&mut self) -> Result<Vec<String>> {
+        Ok(self.rt.block_on(
+            sqlx::query_scalar("SELECT id FROM jobs ORDER BY updated DESC, rowid DESC")
+                .fetch_all(&mut self.db),
+        )?)
+    }
+
+    pub fn load(&mut self, id: &str) -> Result<Job> {
+        let doc: String = self
+            .rt
+            .block_on(
+                sqlx::query_scalar("SELECT document FROM jobs WHERE id=?")
+                    .bind(id)
+                    .fetch_optional(&mut self.db),
+            )?
+            .with_context(|| format!("unknown job {id}"))?;
+        let job: Job = serde_json::from_str(&doc)?;
+        ensure!(
+            job.id == id && id.starts_with('J') && id.bytes().all(|b| b.is_ascii_alphanumeric()),
+            "invalid stored job id"
+        );
+        Ok(job)
+    }
+
+    pub fn inspect(&mut self, id: &str) -> Result<Job> {
+        let job = self.load(id)?;
+        let dir = self.dir(&job);
+        if let Some(_owner) = owner(&dir)? {
+            // The old owner may have finished while we acquired the lock.
+            let mut job = self.load(id)?;
+            if job.status == Status::Running {
+                job.status = Status::Interrupted;
+                job.reason =
+                    "supervisor exited before completion; inspect the checkout before resuming"
+                        .into();
+                self.save(&job, "interrupted")?;
+            } else {
+                self.export(&job)?;
+            }
+            return Ok(job);
+        }
+        Ok(job)
+    }
+
+    /// Caller owns owner.lock through the SQL commit and the subsequent export.
+    pub fn save(&mut self, job: &Job, kind: &str) -> Result<()> {
+        let now = quota::now_epoch();
+        let doc = serde_json::to_string(job)?;
+        let body = json!({"v":1, "job":job.id, "type":kind, "at":now, "attempt":job.attempt,
+            "agent":job.agent,"status":job.status,"reason":job.reason,"patch_sha256":job.patch_sha256});
+        self.rt.block_on(async {
+            let mut tx = self.db.begin().await?;
+            sqlx::query("INSERT INTO jobs VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET updated=excluded.updated, document=excluded.document")
+                .bind(&job.id).bind(now).bind(&doc).execute(&mut *tx).await?;
+            if let Some(outcome) = &job.outcome {
+                sqlx::query("INSERT INTO outcomes VALUES(?,?,?,?)").bind(&job.id).bind(&outcome.revision)
+                    .bind(outcome.accepted).bind(&outcome.reason).execute(&mut *tx).await?;
+            } else {
+                sqlx::query("INSERT OR REPLACE INTO attempts VALUES(?,?,?)").bind(&job.id).bind(job.attempt).bind(&doc).execute(&mut *tx).await?;
+            }
+            if let Some(hash) = &job.patch_sha256 {
+                sqlx::query("INSERT OR REPLACE INTO artifacts VALUES(?,?,?,?)").bind(&job.id).bind(job.attempt)
+                    .bind(format!("attempt-{}/changes.patch",job.attempt)).bind(hash).execute(&mut *tx).await?;
+            }
+            sqlx::query("INSERT INTO events(job,body) VALUES(?,?)").bind(&job.id).bind(body.to_string()).execute(&mut *tx).await?;
+            tx.commit().await
+        })?;
+        self.export(job)
+    }
+
+    fn export(&mut self, job: &Job) -> Result<()> {
+        let dir = self.dir(job);
+        let rows: Vec<(i64, String)> = self.rt.block_on(
+            sqlx::query_as("SELECT seq,body FROM events WHERE job=? ORDER BY seq")
+                .bind(&job.id)
+                .fetch_all(&mut self.db),
+        )?;
+        let mut lines = Vec::new();
+        for (seq, body) in rows {
+            let mut event: serde_json::Value = serde_json::from_str(&body)?;
+            event["id"] = seq.into();
+            serde_json::to_writer(&mut lines, &event)?;
+            lines.push(b'\n');
+        }
+        // Append the missing suffix on a normal run. Repair a torn or corrupt export
+        // from committed events, without ever importing data from a sidecar.
+        let events = dir.join("events.jsonl");
+        let mut file = File::options().create(true).append(true).open(&events)?;
+        let existing = fs::read(events)?;
+        if !lines.starts_with(&existing) {
+            file.set_len(0)?;
+            file.write_all(&lines)?;
+        } else {
+            file.write_all(&lines[existing.len()..])?;
+        }
+        fs::write(dir.join("manifest.json"), serde_json::to_vec_pretty(job)?)?;
+        fs::write(
+            dir.join("brief.json"),
+            serde_json::to_vec_pretty(&job.brief)?,
+        )?;
+        fs::write(
+            dir.join("checks.json"),
+            serde_json::to_vec_pretty(&job.checks)?,
+        )?;
+        fs::write(dir.join("report.md"), job.report())?;
+        if let Some(outcome) = &job.outcome {
+            fs::write(
+                dir.join("outcome.json"),
+                serde_json::to_vec_pretty(outcome)?,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrations_reopen_and_refuse_future_versions() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_owned();
+        let mut store = Store::open(root.clone()).unwrap();
+        assert!(store.ids().unwrap().is_empty());
+        drop(store);
+        let mut store = Store::open(root.clone()).unwrap();
+        store
+            .rt
+            .block_on(sqlx::query("PRAGMA user_version=2").execute(&mut store.db))
+            .unwrap();
+        drop(store);
+        assert!(Store::open(root)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("version 2"));
+    }
+
+    #[test]
+    fn live_owner_prevents_recovery_and_sql_repairs_a_torn_export() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(temp.path().to_owned()).unwrap();
+        let job: Job = serde_json::from_value(json!({
+            "id":"J1","brief":{"goal":"goal"},"worktree":"/missing","branch":"job",
+            "base_sha":"a","policy_sha":"b","permission":"workspace-write","agent":"codex",
+            "attempt":1,"status":"running","reason":"","duration_ms":0,
+            "changed_paths":[],"scope_drift":[],"checks":[]
+        }))
+        .unwrap();
+        let dir = store.dir(&job);
+        private_dir(&dir).unwrap();
+        let lock = owner(&dir).unwrap().unwrap();
+        store.save(&job, "started").unwrap();
+        assert_eq!(store.inspect("J1").unwrap().status, Status::Running);
+        let path = dir.join("events.jsonl");
+        let first = fs::read_to_string(&path).unwrap();
+        fs::write(&path, "bad data").unwrap();
+        fs::remove_file(dir.join("manifest.json")).unwrap();
+        drop(lock);
+        assert_eq!(store.inspect("J1").unwrap().status, Status::Interrupted);
+        assert!(dir.join("manifest.json").is_file());
+        let lines = fs::read_to_string(&path).unwrap();
+        assert!(lines.starts_with(&first));
+        assert_eq!(lines.lines().count(), 2);
+        fs::write(&path, &lines[..lines.len() - 3]).unwrap();
+        store.inspect("J1").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), lines);
+    }
+}

@@ -230,6 +230,17 @@ preference, weighted by strategy. Pacing already rewards unused quota that is ab
   resume`, not silently re-run elsewhere.
 - `midas job accept` records the outcome against an exact commit.
 
+#### Decisions
+
+- Enable the workspace SQLx SQLite feature. It bundles SQLite for a self-contained CLI and
+  reuses the existing Tokio runtime dependency. Schema v1 uses `PRAGMA user_version` and
+  transactions for jobs, attempts, patch hashes, events and outcomes. Defer task tables to Phase 6.
+- SQLite is authoritative. A per-job OS lock protects each writer through export. Inspection
+  repairs missing or torn JSONL from ordered SQL events. A running row without an owner becomes
+  interrupted, so recovery works after a crash without probing or signalling saved PIDs.
+- `status [ID]`, `logs ID` and `report ID` use machine-local history independent of the repo
+  so a removed worktree never prevents inspection.
+
 ### Phase 4: resources only for active work
 
 - Each job is a transient systemd user unit in `midas.slice` with `MemoryHigh` and `MemoryMax`,

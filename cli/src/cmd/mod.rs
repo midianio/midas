@@ -8,6 +8,7 @@ pub mod doctor;
 pub mod drift;
 pub mod explain;
 pub mod flow;
+pub mod job;
 pub mod migrate;
 pub mod new;
 pub mod proxy;
