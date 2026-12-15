@@ -1,0 +1,296 @@
+---
+kind: plan
+scope: cli
+status: in-flight
+owner: matt
+---
+
+# Plan: fold air (ai-router) into midas
+
+`air` is Matt's personal Python router (~4,100 lines) that sends coding prompts to the agent CLIs he
+subscribes to: claude, codex, grok, and agy (Gemini). Decision: air does not stay a separate tool.
+Everything it does moves into midas, and the bugs a four-model review verified get fixed on the
+way in. This plan also takes in the midas-native job, task, and context design from the Astra
+review.
+
+Phase 1 is built (`midas agent`). Phases 2 to 7 are planned here.
+
+## What midas owns after this
+
+| Area | Commands | Phase |
+| --- | --- | --- |
+| Routing and one-shot runs | `midas agent run · explain · status · config check` | 1, built |
+| Read-only councils and reviews | `midas agent council`, `midas agent review` | 2 |
+| Durable jobs | `midas job start · status · logs · report · resume · cancel · accept` | 3 |
+| Resources | jobs as systemd user units in `midas.slice`; heavy-step queue; idle previews | 4 |
+| Subscription budget | `midas budget`, `midas job queue` (backfill) | 5 |
+| Tasks and claims | `midas task add · ready · claim · show · close` | 6 |
+| Context and learning | `midas context`, `midas stats` | 7 |
+
+midas never pushes, opens a pull request, or merges for an agent. A run ends with changes left in
+the working tree (Phase 1) or a job that stops at "ready for review" (Phase 3).
+
+## Config: two files, two owners
+
+**`midas.toml`, committed: the shared engineering policy.** Repo facts, verification profiles, the
+review gate, resource defaults, and the permission policy. It has no per-person sections: a
+per-agent table there is a parse error.
+
+```toml
+[agents.permissions]
+default = "workspace-write"   # read-only | workspace-write | full
+max = "workspace-write"       # the ceiling; "full" must be opted into here
+
+[agents.routing]
+strategy = "hybrid"           # hybrid | quota | quality | spread
+soft_limit = 0.85             # used fraction where the quota penalty starts
+hard_limit = 0.98             # used fraction where an agent stops being eligible
+fallback = true
+timeout_seconds = 1800
+
+[agents.verify.default]       # consumed from Phase 3
+commands = ["cargo test"]
+heavy = true                  # heavy steps queue (Phase 4)
+
+[agents.review]               # consumed from Phase 3
+required = true
+lenses = ["arch", "security"]
+
+[agents.resources]            # consumed from Phase 4
+memory_high = "6G"
+memory_max = "8G"
+max_parallel_jobs = 3
+```
+
+**`midas.local.toml`, git-ignored: one person's setup.** Which CLIs and plans they have, models,
+which plans are premium and how much to hold in reserve, and local memory limits.
+
+```toml
+[agents.claude]
+plan = "Team 5x"
+premium = true                # keep a reserve for interactive work
+reserve = 0.20                # default 0.15 for a premium plan, 0 otherwise
+model = "fable"
+fallback_models = ["opus"]    # used when the model's own quota window is exhausted
+preference = 0.65             # 0.0–1.0, default 0.5
+
+[agents.codex]
+model = "gpt-6.3-astra"
+effort = "high"
+
+[agents.grok]
+enabled = false               # default: enabled when the CLI is on PATH
+
+[routing]
+strategy = "spread"           # personal preference; loosens nothing
+
+[quota]
+usage_dir = "/home/me/.local/state/omarchy/agents/usage"
+stale_after_seconds = 900
+
+[resources]
+memory_max = "6G"             # the tighter of this and the shared limit applies
+max_parallel_jobs = 2
+```
+
+The file is looked up at the project root, then the primary checkout (ignored files do not follow
+you into a linked worktree), then `~/.config/midas/midas.local.toml`. The first one found is used
+whole; files are not merged.
+
+**Auto-detection.** midas detects the CLIs on `PATH`, the usage files, and RAM. With no local file
+it warns and uses safe defaults: every installed CLI enabled, no premium plans, each CLI's own
+default model, and a per-job memory ceiling of a quarter of RAM.
+
+**Git-ignore.** `midas sync` appends `midas.local.toml` to the root `.gitignore` of any git repo it
+runs in, so `midas adopt` and `midas doctor --fix` do too. `midas sync --check` reports a missing
+entry as drift. `midas touch project` scaffolds it. `midas agent config check` fails if the file is
+tracked.
+
+## Safety model
+
+1. **The policy comes from the base branch.** `[agents]` is read from `origin/<trunk>`, then the
+   local `<trunk>`, then the primary checkout's file. The working tree's copy is validated but does
+   not take effect until it lands, so a branch cannot loosen its own rules. The trunk name itself
+   comes from `origin/HEAD` or the primary checkout when either exists, so a branch cannot appoint
+   itself the base. Outside git the working file is used and reported as untrusted.
+2. **Config fails closed.** Unknown keys, wrong types, out-of-range values, and parse errors are
+   errors in both files. Nothing falls back to a looser default.
+3. **Permission profiles are enforced by each CLI's own flags**, not by prompt text. A request
+   above the repo's ceiling is refused. `full` also needs a confirmation (`--yes` when there is no
+   terminal). Reviews and councils always run read-only. There is no extra-args passthrough.
+
+   | Profile | claude | codex | grok | agy |
+   | --- | --- | --- | --- | --- |
+   | `read-only` | `--permission-mode plan` | `-s read-only` | `--sandbox read-only --always-approve` | `--mode plan --sandbox` |
+   | `workspace-write` | `--permission-mode acceptEdits` | `-s workspace-write` | `--sandbox workspace --always-approve` | `--mode accept-edits --sandbox` |
+   | `full` | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | `--sandbox off --always-approve` | `--dangerously-skip-permissions` |
+
+   A read-only run that still changes the working tree is reported and exits non-zero.
+4. **Fallback is narrow.** Another agent takes over only when the first one exits non-zero with a
+   rate-limit or auth phrase in the tail of its own error output, and the working tree is
+   unchanged. Never after a timeout or an interrupt. Never when the tree state is unknown and the
+   agent could write. A `--model` is never carried to another provider.
+5. **Timeouts and interrupts kill the whole process group**: TERM, a grace period, then KILL.
+6. **Recursion guard.** A child agent gets `MIDAS_AGENT_DEPTH`. A launch at depth 1 or more is
+   refused unless `--allow-nested`, and depth 3 is refused always. air's `AI_ROUTER_DEPTH` is
+   honored and set too, so the two tools refuse each other while both exist.
+7. **Prompts never ride in an oversized argv.** claude and codex read the prompt from stdin. grok
+   and agy switch to a prompt file or stdin for large prompts.
+
+## State layout
+
+Phase 1 keeps no state: it reads the Omarchy usage files and writes a private scratch directory
+that it removes after the run. From Phase 3:
+
+```text
+~/.local/state/midas/
+  state.sqlite3            tasks, edges, claims, jobs, attempts, artifacts, outcomes
+  jobs/<job-id>/
+    manifest.json          agent, model, permission, base sha, worktree
+    brief.json             goal, allowed paths, non-goals, acceptance, verification
+    events.jsonl           append-only, exported from SQLite
+    output.log             streamed, not buffered
+    changes.patch
+    checks.json
+    report.md
+    outcome.json           accepted or rejected, and why
+```
+
+Job results live outside the worktree, so removing a worktree cannot lose them. SQLite is the
+local authority; the JSONL files are an export. No midas daemon runs when idle.
+
+## Phases
+
+### Phase 1: routing and one-shot runs (built)
+
+- `midas agent run -p <prompt>`: route, run headlessly, print the agent's answer. Flags:
+  `--stdin`, `--agent`, `--model` (needs `--agent`), `--effort`, `--strategy`, `--exclude`,
+  `--second-opinion`, `--permission`, `--no-fallback`, `--timeout`, `--allow-nested`.
+- `midas agent explain -p <prompt>`: the decision, every agent's score breakdown, and the exact
+  command `run` would use. It launches nothing.
+- `midas agent status`: installed CLIs, plans, quota windows, and staleness.
+- `midas agent config check`: validates both files and shows what is in effect. Exit 2 on error.
+- All four support `--json`.
+
+Routing is air's engine: task classification, then task fit + quota headroom + burn-rate pacing +
+preference, weighted by strategy. Pacing already rewards unused quota that is about to reset.
+
+### Phase 2: councils and reviews (read-only)
+
+- `midas agent council --lenses arch,security,ux "<question>"`: lenses run in parallel on distinct
+  agents, always read-only, then one synthesis.
+- `midas agent review [--base <ref>]`: one cross-model reviewer over `base...HEAD`. A council is
+  for consequential changes.
+- Fixes to carry: cap parallelism, exit non-zero when any lens or the synthesis fails, never pass a
+  failed lens's stderr on as findings, pass the synthesis prompt by stdin, give each lens its own
+  process group and timeout.
+- Skills: built-in council skills ship inside the binary. A project skill cannot replace a built-in
+  name unless the base branch's `midas.toml` allow-lists it.
+
+### Phase 3: durable jobs
+
+- `midas job start <brief|SWA-123>`: reuse or create the worktree through `midas flow`, refuse a
+  writing job in the primary checkout, record the manifest and brief, stream the log.
+- On finish: snapshot the patch, run the verification profile, compare changed files to the
+  brief's allowed paths (scope drift), run the review gate, and stop at "ready for review".
+- A missing auth prerequisite ends as `blocked: auth` with evidence, not a stall.
+- A limited writing job checkpoints and writes a handoff brief. It is resumed with `midas job
+  resume`, not silently re-run elsewhere.
+- `midas job accept` records the outcome against an exact commit.
+
+### Phase 4: resources only for active work
+
+- Each job is a transient systemd user unit in `midas.slice` with `MemoryHigh` and `MemoryMax`,
+  plus a slice-wide cap. Limits are memory budgets, not job counts, so parallel jobs are fine.
+- Heavy steps (`heavy = true` profiles) go through a queue.
+- `midas dev` previews that sit idle stop unless pinned. Cleanup runs on handoff.
+- Without systemd, jobs run as plain process groups with a warning.
+
+### Phase 5: subscription budget
+
+- `midas budget`: per plan, each window's use, reset time, unused allowance, and reserve.
+- Admission: warn before an active job would cross a premium plan's reserve; count in-flight jobs
+  so parallel work does not double-spend the same headroom.
+- Backfill: `midas job queue` holds low-priority work (reviews, test writing, second opinions).
+  When a window will reset with a lot unused and the machine is idle, queued work runs on that
+  plan. Background work never eats a reserve.
+- Record per-job usage from each CLI's own JSON output where it exists; mark the rest unknown.
+- Optional `midas agent status --refresh` to run the Omarchy collectors.
+
+### Phase 6: tasks and claims
+
+- `midas task ready --json`: open tasks with no unresolved blocker and no live claim.
+- Claims are one SQLite transaction with a lease, a heartbeat, and a generation number, so a
+  crashed worker's task comes back and a late result from a replaced worker is rejected.
+- Linear Swarm stays the human-facing tracker; tasks link to it by `SWA-123`. No second backlog.
+
+### Phase 7: context and outcome learning
+
+- `midas context <task> --budget <tokens>`: a bounded brief with the goal, allowed paths,
+  applicable conventions, relevant files, previous attempts, and last verification results. Facts
+  are cached against git blob hashes.
+- `midas stats --by agent,category`: accepted jobs, time and tokens per accepted result, test
+  failures, scope drift. Task affinities become data-driven instead of hardcoded.
+
+## Ported, changed, dropped
+
+| air feature | In midas |
+| --- | --- |
+| Strategies, classification, pacing, `--explain --json`, `--second-opinion`, `--exclude` | Ported (Phase 1) |
+| Usage files from Omarchy | Ported, read-only. midas does not run collectors yet |
+| Headless `-p` with fallback | Ported with the narrow fallback rules above |
+| Recursion guard | Ported as `MIDAS_AGENT_DEPTH`; also honors `AI_ROUTER_DEPTH` |
+| `auto_permissions` (bypass by default) | Replaced by permission profiles |
+| `~/.config/ai-router/config.toml` | Replaced by `midas.toml [agents]` + `midas.local.toml` |
+| UI/design routing | New `ui_design` category where codex leads |
+| Councils and SKILL.md skills | Phase 2 |
+| History (`history.jsonl`) | Replaced by the job store (Phase 3) |
+| Interactive mode (exec into the CLI's TUI) | Dropped. Run the CLI directly |
+| LLM-assisted routing | Dropped. It spent a model call to pick a model, and ran on `--explain` |
+| `extra_args` | Dropped. It carried bypass flags onto restricted runs |
+| "Short prompt means quick task" heuristic | Dropped. It misrouted short engineering prompts |
+| Omarchy default-agent tie-break, account switching | Dropped for now; revisit in Phase 5 |
+
+## air bugs fixed in Phase 1
+
+| Bug | Fix | Test |
+| --- | --- | --- |
+| Bypass permissions by default | Profiles mapped to real flags; ceiling from the base branch | `restricted_profiles_never_carry_a_bypass_flag`, `run_enforces_the_permission_ceiling_and_the_recursion_guard` |
+| Config fails open | Strict parsing of both files | `shared_config_fails_closed`, `local_parses_and_fails_closed`, `bad_config_is_an_error_everywhere` |
+| Fallback on any "quota"/"401" text | Phrase-level signal from the error tail only | `test_output_is_not_a_limit_signal`, `run_does_not_fall_back_on_ordinary_failures` |
+| Fallback after a timeout or onto a dirty tree | Never after a timeout; never once the tree changed | `never_fallback_after_a_timeout_or_an_interrupt`, `run_does_not_fall_back_once_the_tree_changed` |
+| Timeout leaves grandchildren | Process-group kill | `a_timeout_kills_the_whole_process_group`, `run_kills_a_hung_agent_and_never_retries_it` |
+| Disabled agent chosen in recovery | Recovery only among usable agents | `recovery_never_selects_a_disabled_agent` |
+| E2BIG on large prompts | stdin or prompt file | `a_large_prompt_never_rides_in_argv` |
+| "Monthly (30-day)" read as one day | Explicit counts parsed first | `window_durations_parse_explicit_counts_before_keywords` |
+| Stale limits treated as fresh | Freshness from the limits' fetch time; stale data penalized | `freshness_uses_the_limits_fetch_time_not_updated_at`, `stale_limits_do_not_mask_an_auth_problem`, `stale_usage_is_penalized_and_earns_no_pacing_bonus` |
+| "fix the current … bug" routed as web work | Real web phrases only; bug-fix rule; prompt-only intent | `a_bug_fix_mentioning_current_is_engineering_work`, `piped_context_does_not_supply_intent_keywords` |
+| "Fable Weekly" blocks all of claude | Model-scoped windows; move to a fallback model | `a_model_window_blocks_the_model_not_the_cli` |
+| `--model` carried to other providers | `--model` needs `--agent`; each agent uses its own model | `a_forced_agent_must_be_installed_and_enabled` |
+| `--explain` could launch a model call | No LLM routing | `explain_routes_on_quota_and_launches_nothing` |
+| Codex hangs on an open stdin | stdin is the prompt or closed | `stdin_is_closed_when_there_is_no_prompt_to_pipe` |
+| A test that depends on `CLAUDECODE` | Environment passed explicitly; tests clear it | `caller_detection_reads_only_the_given_env` |
+
+Council and skill bugs (exit codes, synthesis size, skill shadowing, uncapped parallelism) are fixed
+when those features are ported in Phase 2. Thin history is replaced in Phase 3.
+
+## Retiring air
+
+1. **Now.** `midas agent run -p` covers `air -p`. Both guards honor each other's depth variable.
+2. **After Phase 2.** `midas agent council` and `review` cover `air /code-review` and `air
+   council`. Update the global agent instructions to call midas, and make `~/.local/bin/air` a
+   shim that prints the midas equivalent.
+3. **After Phase 3.** Remove the shim and archive `~/Projects/ai-router`. Nothing reads
+   `~/.config/ai-router/` or `~/.local/state/ai-router/` after that.
+
+## Known limits of Phase 1
+
+- claude `workspace-write` is `acceptEdits`: edits are allowed, shell commands still follow the
+  user's own Claude allow rules. That is strict, and may be too strict for jobs that must run tests.
+- agy `read-only` is `--mode plan --sandbox`. In the air review, agy's plan mode refused shell
+  commands when headless, so agy may be a weak read-only reviewer until that is tested.
+- A rate-limit phrase printed by a test at the very end of an agent's error output could still
+  trigger fallback, but only if the working tree is also unchanged.
+- In a repo with no `origin/HEAD` and no separate primary checkout, the trunk name comes from the
+  working tree.
+- The process-group kill is Unix. On Windows the tree is killed with `taskkill /T /F`.

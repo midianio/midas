@@ -48,6 +48,10 @@ agent-runnable contract is enforced once, centrally, not re-implemented per comm
 | `midas dev [names…]` | (globals only) | streamed prefixed process output | 0 / 1 / 3 | **shipped** (concurrent runner + pscale tunnel; auto-migrate when isolated; `[dev]` in midas.toml; in a linked worktree runs as that instance on shifted ports with `[dev.env]` rendered; teardown on Ctrl-C/SIGTERM/SIGHUP) |
 | `midas proxy` | `--port` (default 80, or `MIDAS_PROXY_PORT`) | logs only | 0 / 1 | **shipped** (routes `<name>.<project>.localhost` to each running instance; `midas dev` starts it when `[dev] proxy` is set) |
 | `midas migrate [apply\|status]` | `--force` on apply | `{newly_applied, states[]}` | 0 / 1 / 2 / 3 | **shipped** (forward-only runner over the local tunnel; apply requires isolation unless `--force`; OPS-0008/0009) |
+| `midas agent run -p <prompt>` | `--stdin`, `--agent`, `--model`, `--effort`, `--strategy`, `--exclude`, `--second-opinion`, `--permission read-only\|workspace-write\|full`, `--no-fallback`, `--timeout`, `--allow-nested` | `{agent, model, permission, exit_code, output, attempts[], tree_changed, read_only_violation}` | 0 / 1 / 2 / 3 | **shipped** (routes across claude·codex·grok·agy on task fit + quota; permission profile enforced by each CLI's own flags; fallback only on a real rate-limit/auth signal with an unchanged work tree; process-group kill on timeout) |
+| `midas agent explain -p <prompt>` | same routing flags | `{selected, model, fallback_order, classification, ranking[], command, policy_source}` | 0 / 2 / 3 | **shipped** (launches nothing) |
+| `midas agent status` | — | `{agents[]{installed, enabled, plan, windows[], stale…}}` | 0 / 3 | **shipped** |
+| `midas agent config check` | — | `{ok, errors[], warnings[], shared, local, detection, agents, effective}` | 0 / 2 | **shipped** (fail-closed validation of `midas.toml [agents]` and `midas.local.toml`) |
 | `midas setup` / `teardown` | `--no-db` / `--yes` | bootstrapped / torn down | 0 / 1 | later |
 | `midas gen types` | `--out` | written path | 0 / 1 | deferred |
 | `midas upgrade` | `--to <ver>`, `--dry-run` | applied codemods + residuals | 0 / 1 | deferred |
@@ -90,6 +94,15 @@ pscale_parent = "dev"
 pscale_region = "us-east"
 tunnel_port   = 3309
 # api_env_local / env_marker — overridable per repo (env_marker defaults to "midas")
+
+[agents.permissions]       # `midas agent` — shared policy, read from the BASE branch (origin/<trunk>)
+default = "workspace-write" # read-only | workspace-write | full
+max     = "workspace-write" # the ceiling; a branch cannot raise its own
+[agents.routing]           # strategy · soft_limit · hard_limit · fallback · timeout_seconds
+strategy = "hybrid"
+# [agents.verify.<name>] · [agents.review] · [agents.resources] — parsed now, consumed by later phases.
+# Who has which CLI/plan/model is NOT here: it lives in each person's git-ignored midas.local.toml
+# (`[agents.<cli>]`, `[routing]`, `[quota]`, `[resources]`). Unknown keys in either file are errors.
 
 [dev]                      # `midas dev` — concurrent process runner (+ optional pscale tunnel)
 tunnel  = true             # raise the pscale tunnel first (migrate = false to skip auto-migrations)

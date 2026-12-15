@@ -111,6 +111,16 @@ Legend: ✅ done · 🚧 in progress · ⬜ todo · ⏸ deferred
      reviewer (AGT-0006): consumes `midas check --json` + `standards/`, outputs findings keyed to IDs,
      precision-over-coverage, advisory-not-blocking.
 
+### Agents — `midas agent` (air folded in) 🚧 Phase 1 ✅
+- ✅ `cli/src/agent/{config,quota,classify,route,adapter,exec}.rs` + `cmd/agent.rs`:
+     `agent run · explain · status · config check` (all `--json`).
+- ✅ Config split: committed `midas.toml [agents]` (policy, read from the base branch) + git-ignored
+     `midas.local.toml` (per-person CLIs/plans); both fail closed. `midas sync` git-ignores the local file.
+- ✅ Permission profiles (`read-only` / `workspace-write` / `full`) mapped to each CLI's real flags;
+     fallback only on a real rate-limit/auth signal with an unchanged tree; process-group kill; recursion guard.
+- ⬜ Phases 2–7 (councils, jobs + SQLite store, systemd resources, budget, tasks/claims, context):
+     planned in `docs/plans/plan.cli.agents.md`.
+
 ### Shipped & verified
 - ✅ installed on PATH: `~/.cargo/bin/midas` (v0.1.0) — `midas <cmd>` works globally
 - ✅ dogfood: repo has its own `midas.toml` (profile=cli, trunk=main); `midas check .` clean
@@ -119,7 +129,7 @@ Legend: ✅ done · 🚧 in progress · ⬜ todo · ⏸ deferred
 - ✅ docs reconciled: SPEC/README/cli-README match built reality (inverted reviewer, mechanical-only
      gate exit 0/1/2/3, vendor-with-provenance default, upgrade/codemods deferred)
 
-### Surface: dev · flow · migrate · check (--changed) · drift · sync · explain · conventions · deviate · touch (project + pieces, templates) · adopt · doctor (--fix) · completions. Both code templates built + verified.
+### Surface: dev · flow · migrate · agent · check (--changed) · drift · sync · explain · conventions · deviate · touch (project + pieces, templates) · adopt · doctor (--fix) · completions. Both code templates built + verified.
 Remaining work needs a decision or touches another repo:
 - **Template depth** — the `rust-service` + `svelte-app` starters are deliberately minimal. Growing
   them (sqlx + offline cache BE-0018, utoipa OpenAPI BE-0014, Clerk auth/billing STK-0005) needs

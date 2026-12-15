@@ -15,3 +15,26 @@ scopes = ["repo", "cli"]
 [flow]
 # This repo's trunk is `main` (standalone; no dev/pscale split).
 trunk = "main"
+
+# Agent policy (`midas agent`). Shared engineering rules only — who has which CLI or plan lives in
+# each person's git-ignored midas.local.toml. Read from the base branch (origin/main), so a branch
+# cannot loosen the rules it runs under.
+[agents.permissions]
+default = "workspace-write"
+# The loosest profile anyone may request here. "full" (no sandbox) is not allowed in this repo.
+max = "workspace-write"
+
+[agents.routing]
+strategy = "hybrid"
+fallback = true
+timeout_seconds = 1800
+
+# Verification profile for agent jobs (consumed by `midas job`, a later phase).
+[agents.verify.default]
+commands = [
+  "cargo fmt --check",
+  "cargo clippy --all-targets -- -D warnings",
+  "cargo test",
+  "cargo run --bin midas -- check",
+]
+heavy = true

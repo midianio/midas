@@ -28,7 +28,7 @@ code** (the midian Rust backend + Svelte frontend, and the `midflow` release CLI
 | `standards/process.md` | L4 — setup, CI, the midflow release flow, testing, migrations *(Phase 0)*. |
 | `standards/agents.md` | L5 — the AI/agent playbook (delivery + the semantic-review contract). |
 | `standards/playbooks/go-to-rust.md` | The reusable Go→Rust migration method *(prayer re-runs it; Phase 0)*. |
-| `cli/` | The one-stop `midas` binary — built: `flow`/`check`/`drift`/`sync`/`doctor`/`touch`/`dev`/`migrate` on its internal `core` contract kernel (`cli/src/core/`) *(blueprint in `cli/README.md`, live status in `BUILD.md`)*. |
+| `cli/` | The one-stop `midas` binary — built: `flow`/`check`/`drift`/`sync`/`doctor`/`touch`/`dev`/`migrate`/`agent` on its internal `core` contract kernel (`cli/src/core/`) *(blueprint in `cli/README.md`, live status in `BUILD.md`)*. |
 | `templates/` | Runnable project skeletons embedded into the binary *(`rust-service` + `svelte-app` built & verified)*. |
 | `packages/` | Home for **graduated** shared seams — empty for now; behavioral seams start vendored-with-provenance in each consumer *(→ Phase 3 to graduate)*. |
 | `registry/` | Machine-readable convention catalog (`conventions.json`), embedded in the binary *(built; codemods later)*. |
@@ -53,6 +53,11 @@ midas deviate FE-0004 --reason "web-only"  # ledger a deviation without hand-edi
 midas adopt                     # bring an EXISTING repo under the standard: manifest+docs+check — shipped
 midas touch module billing        # scaffold a conventional piece — state/migration/component/module — shipped
 midas touch project my-app --profile app  # scaffold a conformant project (midas.toml, agent docs, CI)   — shipped
+midas agent run -p "fix the flaky parser test"  # route a prompt to the best agent CLI (claude·codex·grok·agy):
+                                #   quota-aware, sandboxed by profile, safe fallback        — shipped
+midas agent explain -p "…"      # which agent would get it and why (launches nothing)      — shipped
+midas agent status              # installed agent CLIs, plans, quota windows               — shipped
+midas agent config check        # validate midas.toml [agents] + midas.local.toml          — shipped
 midas upgrade                   # carry the project to a newer standard version via codemods — deferred
 ```
 
