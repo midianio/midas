@@ -153,6 +153,12 @@ fn check_deviation_against_hard_rule_is_an_error() {
 #[test]
 fn check_violations_exit_2_and_report_ids() {
     let dir = tempfile::tempdir().unwrap();
+    // A TMPDIR inside another project must not inherit its CLI-only profile.
+    write(
+        dir.path(),
+        "midas.toml",
+        "[stack]\nfrontend = { current = \"svelte\" }\n",
+    );
     // No state dir (FE-0001 fails); a raw crypto.randomUUID (FE-0010 fails).
     write(
         dir.path(),
@@ -563,6 +569,8 @@ fn sync_missing_then_present() {
 
     // --check before sync: block missing → exit 2.
     midas()
+        .arg("--root")
+        .arg(dir.path())
         .args(["sync", "--check"])
         .current_dir(dir.path())
         .assert()
@@ -571,6 +579,8 @@ fn sync_missing_then_present() {
 
     // sync writes the block.
     midas()
+        .arg("--root")
+        .arg(dir.path())
         .arg("sync")
         .current_dir(dir.path())
         .assert()
@@ -581,6 +591,8 @@ fn sync_missing_then_present() {
 
     // --check now clean → exit 0.
     midas()
+        .arg("--root")
+        .arg(dir.path())
         .args(["sync", "--check"])
         .current_dir(dir.path())
         .assert()
@@ -594,6 +606,8 @@ fn sync_does_not_create_or_refresh_claude_md() {
     fs::write(dir.path().join("CLAUDE.md"), leftover).unwrap();
 
     midas()
+        .arg("--root")
+        .arg(dir.path())
         .arg("sync")
         .current_dir(dir.path())
         .assert()
@@ -607,6 +621,8 @@ fn sync_does_not_create_or_refresh_claude_md() {
 
     fs::remove_file(dir.path().join("CLAUDE.md")).unwrap();
     midas()
+        .arg("--root")
+        .arg(dir.path())
         .args(["sync"])
         .current_dir(dir.path())
         .assert()
