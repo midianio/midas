@@ -1,5 +1,6 @@
 pub mod add;
 pub mod adopt;
+pub mod agent;
 pub mod check;
 pub mod dev;
 pub mod deviate;

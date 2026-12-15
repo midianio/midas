@@ -3812,3 +3812,544 @@ fn dev_tears_down_children_on_sighup() {
     let alive = unsafe { libc::kill(child, 0) } == 0;
     assert!(!alive, "child {child} outlived midas dev after SIGHUP");
 }
+
+/// `midas agent` surface tests. Every agent CLI here is a fake shell script on a private `PATH`:
+/// no real agent is ever started and no tokens are spent. The environment is cleared so the
+/// tests behave the same inside an agent session (`CLAUDECODE=1`) as outside one.
+#[cfg(unix)]
+mod agent_cli {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Sandbox {
+        _keep: tempfile::TempDir,
+        /// The project root `midas` runs in.
+        project: PathBuf,
+        bin: PathBuf,
+        home: PathBuf,
+        usage: PathBuf,
+        log: PathBuf,
+    }
+
+    impl Sandbox {
+        fn new() -> Sandbox {
+            let keep = tempfile::tempdir().unwrap();
+            let base = keep.path().to_path_buf();
+            for d in ["project", "bin", "home", "usage"] {
+                fs::create_dir_all(base.join(d)).unwrap();
+            }
+            Sandbox {
+                project: base.join("project"),
+                bin: base.join("bin"),
+                home: base.join("home"),
+                usage: base.join("usage"),
+                log: base.join("calls.log"),
+                _keep: keep,
+            }
+        }
+
+        /// Install a fake agent CLI: it logs its argv and stdin, then runs `body`.
+        fn fake(&self, name: &str, body: &str) {
+            let path = self.bin.join(name);
+            let script = format!(
+                "#!/bin/sh\nprintf '%s ' {name} \"$@\" >> '{log}'\nprintf '\\n' >> '{log}'\n{body}\n",
+                log = self.log.display()
+            );
+            fs::write(&path, script).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        /// A local setup that points quota at the fixture dir and disables every agent not named.
+        /// `extra` adds keys to individual agents' tables: `&[("codex", "model = \"x\"")]`.
+        fn local(&self, enabled: &[&str], extra: &[(&str, &str)]) {
+            let mut text = format!("[quota]\nusage_dir = \"{}\"\n", self.usage.display());
+            for id in ["claude", "codex", "grok", "agy"] {
+                text.push_str(&format!(
+                    "[agents.{id}]\nenabled = {}\n",
+                    enabled.contains(&id)
+                ));
+                for (_, keys) in extra.iter().filter(|(agent, _)| *agent == id) {
+                    text.push_str(&format!("{keys}\n"));
+                }
+            }
+            write(&self.project, "midas.local.toml", &text);
+        }
+
+        fn usage_file(&self, agent: &str, used: f64) {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis();
+            write(
+                &self.usage,
+                &format!("{agent}.json"),
+                &format!(
+                    "{{\"ready\": true, \"limitsFetchedAt\": {now_ms}, \"limits\": \
+                     [{{\"label\": \"Weekly (7-day)\", \"percent\": {used}, \
+                     \"resetsAt\": \"2099-01-01T00:00:00+00:00\"}}]}}"
+                ),
+            );
+        }
+
+        fn midas(&self) -> Command {
+            let mut c = midas();
+            let system_path = std::env::var("PATH").unwrap_or_default();
+            // git must stay reachable; the fake bin dir comes first so it shadows any real CLI.
+            c.env_clear()
+                .env("PATH", format!("{}:{system_path}", self.bin.display()))
+                .env("HOME", &self.home)
+                .current_dir(&self.project);
+            c
+        }
+
+        fn log(&self) -> String {
+            fs::read_to_string(&self.log).unwrap_or_default()
+        }
+    }
+
+    fn json(out: &std::process::Output) -> serde_json::Value {
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "stdout is not JSON ({e}):\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
+    }
+
+    const CODEX_OK: &str = "cat > /dev/null\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then printf 'FAKE ANSWER' > \"$2\"; fi\n  shift\ndone\necho transcript";
+
+    #[test]
+    fn config_check_reports_what_is_in_effect() {
+        let s = Sandbox::new();
+        s.fake("codex", "exit 0");
+        write(
+            &s.project,
+            "midas.toml",
+            "[agents.permissions]\ndefault = \"read-only\"\nmax = \"workspace-write\"\n",
+        );
+        s.local(&["codex"], &[("claude", "premium = true")]);
+
+        s.midas()
+            .args(["agent", "config", "check"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("agent config ok"))
+            .stdout(predicate::str::contains("default read-only"));
+
+        let out = s
+            .midas()
+            .args(["--json", "agent", "config", "check"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let v = json(&out);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["shared"]["config"]["permissions"]["default"], "read-only");
+        assert_eq!(v["agents"]["codex"]["enabled"], true);
+        assert_eq!(v["agents"]["codex"]["installed"], true);
+        assert_eq!(v["agents"]["claude"]["premium"], true);
+        assert_eq!(v["agents"]["grok"]["enabled"], false);
+        assert!(v["local"]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("midas.local.toml"));
+    }
+
+    #[test]
+    fn a_missing_local_file_warns_and_still_passes() {
+        let s = Sandbox::new();
+        s.fake("codex", "exit 0");
+        let out = s
+            .midas()
+            .args(["--json", "agent", "config", "check"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let v = json(&out);
+        assert!(v["local"]["path"].is_null());
+        assert!(v["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("midas.local.toml")));
+        assert_eq!(v["agents"]["codex"]["premium"], false);
+    }
+
+    /// Config fails closed: a typo is exit 2 from `config check` and a refusal from `run`.
+    #[test]
+    fn bad_config_is_an_error_everywhere() {
+        let s = Sandbox::new();
+        s.fake("codex", CODEX_OK);
+        write(
+            &s.project,
+            "midas.toml",
+            "[agents.permissions]\nmaxx = \"full\"\n",
+        );
+        let out = s
+            .midas()
+            .args(["--json", "agent", "config", "check"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        let v = json(&out);
+        assert_eq!(v["ok"], false);
+        assert!(v["errors"][0].as_str().unwrap().contains("maxx"));
+
+        s.midas()
+            .args(["agent", "run", "-p", "hi", "--permission", "full", "-y"])
+            .assert()
+            .code(3)
+            .stderr(predicate::str::contains("agent config is invalid"));
+        assert_eq!(s.log(), "", "nothing may run on a broken config");
+
+        // The personal file fails closed too.
+        write(&s.project, "midas.toml", "");
+        write(
+            &s.project,
+            "midas.local.toml",
+            "[agents.codex]\npremium = \"yes\"\n",
+        );
+        s.midas()
+            .args(["agent", "config", "check"])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("error(s)"));
+    }
+
+    #[test]
+    fn explain_routes_on_quota_and_launches_nothing() {
+        let s = Sandbox::new();
+        s.fake("codex", CODEX_OK);
+        s.fake("grok", "exit 0");
+        s.local(&["codex", "grok"], &[]);
+        s.usage_file("codex", 0.99);
+        s.usage_file("grok", 0.10);
+
+        let out = s
+            .midas()
+            .args(["--json", "agent", "explain", "--permission", "read-only"])
+            .args(["-p", "refactor the parser and debug the deadlock"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v = json(&out);
+        // Codex fits the task best but is over the limit.
+        assert_eq!(v["selected"], "grok");
+        assert_eq!(v["classification"]["task"], "deep_code");
+        assert_eq!(v["fallback_order"], serde_json::json!(["grok"]));
+        assert_eq!(v["permission"], "read-only");
+        let args: Vec<&str> = v["command"]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap())
+            .collect();
+        assert!(
+            args.windows(2).any(|w| w == ["--sandbox", "read-only"]),
+            "{args:?}"
+        );
+        let ranking = v["ranking"].as_array().unwrap();
+        assert_eq!(ranking.len(), 4);
+        let codex = ranking.iter().find(|r| r["agent"] == "codex").unwrap();
+        assert_eq!(codex["eligible"], false);
+        assert_eq!(codex["blocked"], "exhausted");
+        assert_eq!(s.log(), "", "explain must not start any agent");
+    }
+
+    #[test]
+    fn run_returns_the_agents_answer_and_passes_the_profile_flags() {
+        let s = Sandbox::new();
+        s.fake("codex", CODEX_OK);
+        s.local(&["codex"], &[("codex", "model = \"gpt-6.3-astra\"")]);
+
+        let out = s
+            .midas()
+            .args([
+                "--json",
+                "agent",
+                "run",
+                "--permission",
+                "read-only",
+                "-p",
+                "say hi",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v = json(&out);
+        assert_eq!(v["agent"], "codex");
+        assert_eq!(v["model"], "gpt-6.3-astra");
+        assert_eq!(v["output"], "FAKE ANSWER");
+        assert_eq!(v["exit_code"], 0);
+        assert_eq!(v["attempts"][0]["result"], "ok");
+        let log = s.log();
+        assert!(
+            log.contains("codex exec -m gpt-6.3-astra -s read-only"),
+            "{log}"
+        );
+        assert!(
+            log.trim_end().ends_with("-"),
+            "prompt comes from stdin: {log}"
+        );
+
+        // Human mode prints just the answer on stdout.
+        s.midas()
+            .args(["agent", "run", "--permission", "read-only", "-p", "say hi"])
+            .assert()
+            .success()
+            .stdout("FAKE ANSWER\n");
+    }
+
+    #[test]
+    fn run_falls_back_on_a_real_rate_limit() {
+        let s = Sandbox::new();
+        s.fake(
+            "grok",
+            "echo 'Error: rate limit exceeded, try again later' >&2\nexit 1",
+        );
+        s.fake("codex", CODEX_OK);
+        s.local(&["codex", "grok"], &[]);
+        let out = s
+            .midas()
+            .args(["--json", "agent", "run", "--permission", "read-only"])
+            .args(["-p", "search the web for the latest news about rust"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v = json(&out);
+        assert_eq!(v["attempts"][0]["agent"], "grok");
+        assert_eq!(v["attempts"][0]["result"], "fallback");
+        assert_eq!(v["agent"], "codex");
+        assert_eq!(v["output"], "FAKE ANSWER");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("falling back"));
+    }
+
+    /// A failing test suite that prints "401"/"quota" is not a reason to re-run the task elsewhere.
+    #[test]
+    fn run_does_not_fall_back_on_ordinary_failures() {
+        let s = Sandbox::new();
+        s.fake(
+            "grok",
+            "echo 'AssertionError: expected capacity 10 got 9' >&2\necho 'HTTP 401 Unauthorized from api under test' >&2\necho 'test_quota failed' >&2\nexit 1",
+        );
+        s.fake("codex", CODEX_OK);
+        s.local(&["codex", "grok"], &[]);
+        s.midas()
+            .args(["agent", "run", "--permission", "read-only"])
+            .args(["-p", "search the web for the latest news about rust"])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains(
+                "without a rate-limit or auth signal",
+            ));
+        assert!(
+            !s.log().contains("codex"),
+            "codex must not be started: {}",
+            s.log()
+        );
+    }
+
+    /// The agent edited files, then hit its limit: a second agent must not redo the work.
+    #[test]
+    fn run_does_not_fall_back_once_the_tree_changed() {
+        let s = Sandbox::new();
+        let ok = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .arg(&s.project)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        s.fake(
+            "grok",
+            "echo partial > half-done.txt\necho 'Error: rate limit exceeded' >&2\nexit 1",
+        );
+        s.fake("codex", CODEX_OK);
+        s.local(&["codex", "grok"], &[]);
+        s.midas()
+            .args([
+                "agent",
+                "run",
+                "-p",
+                "search the web for the latest news about rust",
+            ])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("working tree changed"));
+        assert!(
+            !s.log().contains("codex"),
+            "codex must not be started: {}",
+            s.log()
+        );
+    }
+
+    #[test]
+    fn run_kills_a_hung_agent_and_never_retries_it() {
+        let s = Sandbox::new();
+        s.fake("grok", "sleep 60");
+        s.fake("codex", CODEX_OK);
+        s.local(&["codex", "grok"], &[]);
+        let started = std::time::Instant::now();
+        let out = s
+            .midas()
+            .args([
+                "--json",
+                "agent",
+                "run",
+                "--permission",
+                "read-only",
+                "--timeout",
+                "1",
+            ])
+            .args(["-p", "search the web for the latest news about rust"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        let v = json(&out);
+        assert_eq!(v["exit_code"], 124);
+        assert_eq!(v["attempts"].as_array().unwrap().len(), 1);
+        assert_eq!(v["attempts"][0]["result"], "timeout");
+        assert!(!s.log().contains("codex"));
+    }
+
+    #[test]
+    fn run_enforces_the_permission_ceiling_and_the_recursion_guard() {
+        let s = Sandbox::new();
+        s.fake("codex", CODEX_OK);
+        s.local(&["codex"], &[]);
+        // The default policy tops out at workspace-write.
+        s.midas()
+            .args(["agent", "run", "-p", "hi", "--permission", "full", "-y"])
+            .assert()
+            .code(3)
+            .stderr(predicate::str::contains("ceiling"));
+        // Launched from inside an agent midas started: refused.
+        s.midas()
+            .env("MIDAS_AGENT_DEPTH", "1")
+            .env("MIDAS_AGENT_PARENT", "codex")
+            .args(["agent", "run", "-p", "hi"])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("nested"));
+        // A model without an agent would leak to whichever provider wins: a usage error.
+        s.midas()
+            .args(["agent", "run", "-p", "hi", "--model", "opus"])
+            .assert()
+            .failure();
+        assert_eq!(s.log(), "");
+    }
+
+    #[test]
+    fn full_permission_needs_the_policy_and_a_confirmation() {
+        let s = Sandbox::new();
+        s.fake("codex", CODEX_OK);
+        s.local(&["codex"], &[]);
+        write(
+            &s.project,
+            "midas.toml",
+            "[agents.permissions]\nmax = \"full\"\n",
+        );
+        // Allowed by policy, but no TTY and no --yes: a would-prompt usage error.
+        s.midas()
+            .args(["agent", "run", "-p", "hi", "--permission", "full"])
+            .assert()
+            .code(3)
+            .stderr(predicate::str::contains("--yes"));
+        assert_eq!(s.log(), "");
+        s.midas()
+            .args(["agent", "run", "-p", "hi", "--permission", "full", "-y"])
+            .assert()
+            .success();
+        assert!(s
+            .log()
+            .contains("--dangerously-bypass-approvals-and-sandbox"));
+    }
+
+    #[test]
+    fn status_lists_agents_and_windows() {
+        let s = Sandbox::new();
+        s.fake("codex", "exit 0");
+        s.local(&["codex"], &[]);
+        s.usage_file("codex", 0.25);
+        let out = s
+            .midas()
+            .args(["--json", "agent", "status"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let v = json(&out);
+        let codex = v["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["agent"] == "codex")
+            .unwrap();
+        assert_eq!(codex["installed"], true);
+        assert_eq!(codex["stale"], false);
+        assert_eq!(codex["windows"][0]["label"], "Weekly (7-day)");
+        assert_eq!(codex["windows"][0]["duration_seconds"], 604800);
+        s.midas()
+            .args(["agent", "status"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Weekly (7-day)"))
+            .stdout(predicate::str::contains("25%"));
+    }
+
+    /// `midas sync` is the managed mechanism that keeps the personal file out of git.
+    #[test]
+    fn sync_git_ignores_the_local_file() {
+        let s = Sandbox::new();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .arg(&s.project)
+            .status()
+            .unwrap()
+            .success());
+        write(&s.project, ".gitignore", "/target\n");
+        s.midas().args(["sync", "--check"]).assert().code(2);
+        s.midas()
+            .arg("sync")
+            .assert()
+            .success()
+            .stderr(predicate::str::contains(".gitignore"));
+        let ignore = fs::read_to_string(s.project.join(".gitignore")).unwrap();
+        assert!(ignore.starts_with("/target\n"));
+        assert!(ignore.lines().any(|l| l == "midas.local.toml"));
+        s.midas().args(["sync", "--check"]).assert().success();
+
+        // A tracked local file is an error; an ignored one is fine.
+        s.fake("codex", "exit 0");
+        s.local(&["codex"], &[]);
+        s.midas()
+            .args(["agent", "config", "check"])
+            .assert()
+            .success();
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(&s.project)
+            .args(["add", "-f", "midas.local.toml"])
+            .status()
+            .unwrap()
+            .success());
+        s.midas()
+            .args(["agent", "config", "check"])
+            .assert()
+            .code(2)
+            .stdout(predicate::str::contains("tracked by git"));
+    }
+}

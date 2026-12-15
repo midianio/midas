@@ -1,3 +1,4 @@
+mod agent;
 mod checks;
 mod cmd;
 mod core;
@@ -10,6 +11,7 @@ mod registry;
 use crate::core::exit::{finish, CliResult};
 use crate::core::{Ctx, GlobalArgs};
 use clap::{CommandFactory, Parser, Subcommand};
+use cmd::agent::AgentCmd;
 use cmd::flow::FlowCmd;
 use cmd::migrate::MigrateCmd;
 use cmd::new::Profile;
@@ -32,7 +34,7 @@ struct Cli {
 }
 
 /// Declaration order is help order (clap keeps it), grouped by rhythm: the daily loop
-/// (dev · flow · migrate), the standards family (check · drift · sync · explain · conventions ·
+/// (dev · flow · migrate · agent), the standards family (check · drift · sync · explain · conventions ·
 /// deviate), then setup & tooling (touch · adopt · doctor · completions).
 #[derive(Subcommand)]
 enum Commands {
@@ -66,6 +68,11 @@ enum Commands {
         /// Defaults to `apply` when omitted.
         #[command(subcommand)]
         cmd: Option<MigrateCmd>,
+    },
+    /// Route work to agent CLIs (claude · codex · grok · agy): run · explain · status · config.
+    Agent {
+        #[command(subcommand)]
+        cmd: AgentCmd,
     },
     /// Lint the repo against the pinned standard — the mechanical conformance gate.
     Check {
@@ -181,6 +188,7 @@ fn main() {
         Commands::Migrate { cmd } => {
             cmd::migrate::run(&ctx, cmd.unwrap_or(MigrateCmd::Apply { force: false }))
         }
+        Commands::Agent { cmd } => cmd::agent::run(&ctx, cmd),
         Commands::Check { changed, base } => cmd::check::run(&ctx, changed, base),
         Commands::Drift {
             spec,

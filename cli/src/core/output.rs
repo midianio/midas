@@ -89,6 +89,16 @@ impl Output {
         self.line(format!("    {}", self.style.dim(msg.as_ref())));
     }
 
+    /// Mirror a child process's stderr bytes to ours, unframed (a running agent's progress).
+    pub fn raw_err(&self, bytes: &[u8]) {
+        if self.quiet {
+            return;
+        }
+        let mut w = std::io::stderr().lock();
+        let _ = w.write_all(bytes);
+        let _ = w.flush();
+    }
+
     /// Errors print even under `--quiet` (a failure must always be visible).
     pub fn error(&self, msg: impl AsRef<str>) {
         let _ = std::io::stdout().flush();

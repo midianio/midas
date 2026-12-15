@@ -109,6 +109,35 @@ pub fn utc_calendar_date(s: &str) -> Option<String> {
     Some(format_ymd(civil_from_days(days)))
 }
 
+/// An RFC 3339 timestamp (`2026-12-16T03:15:10.533+00:00`, `…Z`) → Unix epoch seconds (fraction
+/// dropped). `None` for anything else — callers treat an unparseable time as "unknown".
+pub fn rfc3339_to_epoch(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if !s.is_ascii() || s.len() < 19 || !is_iso_date(&s[..10]) {
+        return None;
+    }
+    let sep = s.as_bytes()[10];
+    if sep != b'T' && sep != b't' && sep != b' ' {
+        return None;
+    }
+    let y: i64 = s[0..4].parse().ok()?;
+    let m: u32 = s[5..7].parse().ok()?;
+    let d: u32 = s[8..10].parse().ok()?;
+    let h: i64 = s[11..13].parse().ok()?;
+    let min: i64 = s[14..16].parse().ok()?;
+    let sec: i64 = s[17..19].parse().ok()?;
+    if !(1..=12).contains(&m)
+        || !(1..=31).contains(&d)
+        || !(0..24).contains(&h)
+        || !(0..60).contains(&min)
+        || !(0..61).contains(&sec)
+    {
+        return None;
+    }
+    let offset_min = parse_utc_offset(&s[19..])?;
+    Some(days_from_civil(y, m, d) * 86_400 + h * 3600 + min * 60 + sec - offset_min * 60)
+}
+
 /// Parse `Z`, `+HH:MM`, `+HHMM`, or `+HH` after an optional fractional-second suffix.
 fn parse_utc_offset(rest: &str) -> Option<i64> {
     let rest = rest.trim();
