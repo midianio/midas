@@ -132,6 +132,9 @@ pub struct ReviewGate {
     pub required: bool,
     #[serde(default)]
     pub lenses: Vec<String>,
+    /// Built-in council skills the base branch permits the project to replace.
+    #[serde(default)]
+    pub allow_skill_overrides: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
@@ -164,6 +167,16 @@ impl SharedAgents {
         }
         if r.timeout_seconds == 0 {
             bail!("[agents.routing] timeout_seconds must be greater than 0");
+        }
+        for lens in &self.review.lenses {
+            if lens.trim().is_empty() || lens.chars().any(char::is_control) {
+                bail!("[agents.review] lens names must be nonempty and single-line");
+            }
+        }
+        for name in &self.review.allow_skill_overrides {
+            if !super::skills::is_builtin(name) {
+                bail!("[agents.review] unknown built-in skill {name:?} in allow_skill_overrides");
+            }
         }
         for (name, v) in &self.verify {
             if v.commands.is_empty() || v.commands.iter().any(|c| c.trim().is_empty()) {
@@ -352,6 +365,8 @@ pub struct LoadedShared {
     /// False when no base branch or primary checkout could vouch for it (not a git repo, or no
     /// trunk ref): the working tree's own file was used.
     pub trusted: bool,
+    /// The resolved trunk ref, also the default comparison point for agent review.
+    pub base_ref: Option<String>,
     #[serde(skip)]
     pub warnings: Vec<String>,
 }
@@ -429,6 +444,7 @@ pub fn load_shared(root: &Path) -> Result<LoadedShared> {
             config: working,
             source: "working tree (not a git repository)".into(),
             trusted: false,
+            base_ref: None,
             warnings,
         });
     };
@@ -476,6 +492,7 @@ pub fn load_shared(root: &Path) -> Result<LoadedShared> {
                 config: SharedAgents::default(),
                 source: format!("defaults ({base} has no {rel})"),
                 trusted: true,
+                base_ref: Some(base),
                 warnings,
             });
         };
@@ -490,6 +507,7 @@ pub fn load_shared(root: &Path) -> Result<LoadedShared> {
             config,
             source: at,
             trusted: true,
+            base_ref: Some(base),
             warnings,
         });
     }
@@ -511,6 +529,7 @@ pub fn load_shared(root: &Path) -> Result<LoadedShared> {
                 config,
                 source: format!("primary checkout ({})", file.display()),
                 trusted: true,
+                base_ref: None,
                 warnings,
             });
         }
@@ -522,6 +541,7 @@ pub fn load_shared(root: &Path) -> Result<LoadedShared> {
         config: working,
         source: "working tree (no base ref)".into(),
         trusted: false,
+        base_ref: None,
         warnings,
     })
 }
@@ -943,6 +963,7 @@ memory_max = "6G"
             config: SharedAgents::default(),
             source: "test".into(),
             trusted: true,
+            base_ref: None,
             warnings: vec![],
         }
     }

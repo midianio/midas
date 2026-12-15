@@ -359,9 +359,8 @@ fn score_agent(agent: AgentId, c: &Candidate, req: &Request, max_today_tokens: u
     }
 }
 
-/// Score every candidate and pick one. `Err` carries a message for the user (no usable agent, or
-/// a forced agent that cannot run).
-pub fn route(candidates: &BTreeMap<AgentId, Candidate>, req: &Request) -> Result<Decision, String> {
+/// Councils use this ranking directly. They may never force or recover a blocked agent.
+pub fn rank(candidates: &BTreeMap<AgentId, Candidate>, req: &Request) -> Vec<Score> {
     let max_today_tokens = candidates
         .values()
         .map(|c| c.usage.today_tokens)
@@ -379,6 +378,13 @@ pub fn route(candidates: &BTreeMap<AgentId, Candidate>, req: &Request) -> Result
             .then(a.agent.cmp(&b.agent))
     });
 
+    ranking
+}
+
+/// Score every candidate and pick one. `Err` carries a message for the user (no usable agent, or
+/// a forced agent that cannot run).
+pub fn route(candidates: &BTreeMap<AgentId, Candidate>, req: &Request) -> Result<Decision, String> {
+    let ranking = rank(candidates, req);
     let decision = |selected: &Score, forced, recovery, fallback_order| Decision {
         selected: selected.agent,
         model: selected.model.clone(),

@@ -3818,6 +3818,7 @@ fn dev_tears_down_children_on_sighup() {
 /// tests behave the same inside an agent session (`CLAUDECODE=1`) as outside one.
 #[cfg(unix)]
 mod agent_cli {
+    mod council;
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
@@ -3852,7 +3853,7 @@ mod agent_cli {
         fn fake(&self, name: &str, body: &str) {
             let path = self.bin.join(name);
             let script = format!(
-                "#!/bin/sh\nprintf '%s ' {name} \"$@\" >> '{log}'\nprintf '\\n' >> '{log}'\n{body}\n",
+                "#!/bin/sh\nprintf '%s\\n' \"{name} $*\" >> '{log}'\n{body}\n",
                 log = self.log.display()
             );
             fs::write(&path, script).unwrap();

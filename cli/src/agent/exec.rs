@@ -72,6 +72,15 @@ pub fn child_env(env: &Env, agent: AgentId) -> Vec<(String, String)> {
 
 /// Which agent CLI midas is running inside, if any (from the markers each one exports).
 pub fn caller_agent(env: &Env) -> Option<AgentId> {
+    // A nested process can inherit markers from several CLIs. Prefer its immediate parent.
+    if depth(env) > 0 {
+        if let Some(parent) = AgentId::ALL
+            .into_iter()
+            .find(|id| env.get(PARENT_VAR) == Some(id.as_str()))
+        {
+            return Some(parent);
+        }
+    }
     let any = |keys: &[&str]| keys.iter().any(|k| env.get(k).is_some());
     if any(&["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"]) {
         Some(AgentId::Claude)
@@ -95,8 +104,9 @@ pub fn caller_agent(env: &Env) -> Option<AgentId> {
 // Working-tree fingerprint
 // ---------------------------------------------------------------------------------------------
 
-fn git_bytes(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
+pub(super) fn git_bytes(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let out = Command::new("git")
+        .arg("--no-optional-locks")
         .arg("-C")
         .arg(cwd)
         .args(args)
@@ -119,11 +129,16 @@ pub fn tree_state(cwd: &Path) -> Option<String> {
     let mut h = Sha256::new();
     h.update(git_bytes(cwd, &["rev-parse", "HEAD"]).unwrap_or_default());
     h.update(&status);
-    h.update(git_bytes(cwd, &["diff", "HEAD", "--binary"]).unwrap_or_default());
+    // Cover staged-only changes even if the working copy is already dirty or HEAD is unborn.
+    h.update(git_bytes(cwd, &["ls-files", "--stage", "-z"])?);
+    h.update(git_bytes(
+        cwd,
+        &["diff", "--binary", "--no-ext-diff", "--no-textconv", "--"],
+    )?);
     for entry in status.split(|b| *b == 0) {
         if let Some(path) = entry.strip_prefix(b"?? ") {
             let path = top.join(String::from_utf8_lossy(path).as_ref());
-            if let Ok(meta) = std::fs::metadata(&path) {
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
                 h.update(meta.len().to_le_bytes());
                 if let Ok(d) = meta.modified().and_then(|m| {
                     m.duration_since(std::time::UNIX_EPOCH)
@@ -152,6 +167,28 @@ pub struct Outcome {
     pub interrupted: bool,
     pub spawn_error: Option<String>,
     pub duration_ms: u64,
+}
+
+impl Outcome {
+    pub fn code(&self) -> i32 {
+        if self.timed_out {
+            124
+        } else if self.interrupted {
+            130
+        } else if self.spawn_error.is_some() {
+            127
+        } else {
+            self.exit_code.unwrap_or(1)
+        }
+    }
+
+    pub fn answer(&self, inv: &Invocation) -> String {
+        inv.result_file
+            .as_ref()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.stdout.clone())
+    }
 }
 
 /// The seam tests replace: production spawns a process, tests return a scripted [`Outcome`].
@@ -493,6 +530,7 @@ pub fn run_with_fallback(
         let scratch = plan.scratch.join(format!("attempt-{idx}"));
         std::fs::create_dir_all(&scratch)?;
         let inv = adapter::build(&RunSpec {
+            private_prompt: false,
             agent: attempt.agent,
             permission: plan.permission,
             model: attempt.model.as_deref(),
@@ -521,22 +559,8 @@ pub fn run_with_fallback(
             fallback_enabled: plan.fallback,
         });
 
-        let exit_code = if outcome.timed_out {
-            124
-        } else if outcome.interrupted {
-            130
-        } else if outcome.spawn_error.is_some() {
-            127
-        } else {
-            outcome.exit_code.unwrap_or(1)
-        };
-        // Prefer the CLI's own "final message" file over its stdout stream.
-        let output = inv
-            .result_file
-            .as_ref()
-            .and_then(|f| std::fs::read_to_string(f).ok())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| outcome.stdout.clone());
+        let exit_code = outcome.code();
+        let output = outcome.answer(&inv);
         let (result, detail) = match &v {
             Verdict::Done => ("ok", None),
             Verdict::Fallback(signal) => ("fallback", Some(signal.clone())),

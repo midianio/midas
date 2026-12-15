@@ -25,6 +25,8 @@ pub struct RunSpec<'a> {
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
     pub prompt: &'a str,
+    /// Keep even short prompts and review diffs out of process listings.
+    pub private_prompt: bool,
     /// The agent's working directory.
     pub cwd: &'a Path,
     /// A private per-attempt directory for prompt/result files (outside the work tree).
@@ -120,7 +122,10 @@ pub fn build(spec: &RunSpec) -> std::io::Result<Invocation> {
             if let Some(e) = spec.effort {
                 push(&["--reasoning-effort", e]);
             }
-            if large {
+            if spec.private_prompt && cfg!(unix) {
+                push(&["--prompt-file", "/dev/stdin"]);
+                stdin = Some(spec.prompt.to_string());
+            } else if large || spec.private_prompt {
                 let file = spec.scratch.join("prompt.md");
                 let file_arg = file.to_string_lossy().into_owned();
                 push(&["--prompt-file", &file_arg]);
@@ -177,6 +182,7 @@ mod tests {
             model: None,
             effort: None,
             prompt,
+            private_prompt: false,
             cwd: Path::new("/work/repo"),
             scratch: Path::new("/tmp/scratch"),
             in_git: true,

@@ -1,9 +1,7 @@
-//! `midas agent` — run · explain · status · config check. The command layer over
-//! [`crate::agent`]: it resolves config and quota, asks the router, and (for `run` only) launches
-//! one agent CLI headlessly. `explain`, `status` and `config check` never start an agent.
-//!
-//! midas never pushes, opens PRs, or merges on an agent's behalf; `run` hands back the agent's
-//! answer and leaves any changes uncommitted in the working tree.
+//! Agent commands share config, quota, exclusions and process supervision.
+//! Planning, status and config inspection never launch an agent.
+
+mod council;
 
 use crate::agent::adapter::{self, RunSpec};
 use crate::agent::classify::classify;
@@ -29,6 +27,10 @@ pub enum AgentCmd {
     Run(RunArgs),
     /// Show which agent a prompt would go to, and why. Launches nothing.
     Explain(RouteArgs),
+    /// Run a read-only panel of specialists and synthesize their findings.
+    Council(council::CouncilArgs),
+    /// Request one independent read-only review of <base>...HEAD.
+    Review(council::ReviewArgs),
     /// Installed agent CLIs, plans, and quota windows.
     Status,
     /// Agent configuration (`midas.toml [agents]` + `midas.local.toml`).
@@ -94,6 +96,8 @@ pub fn run(ctx: &Ctx, cmd: AgentCmd) -> CliResult {
     match cmd {
         AgentCmd::Run(args) => run_agent(ctx, args),
         AgentCmd::Explain(args) => explain(ctx, args),
+        AgentCmd::Council(args) => council::council(ctx, args),
+        AgentCmd::Review(args) => council::review(ctx, args),
         AgentCmd::Status => status(ctx),
         AgentCmd::Config {
             cmd: ConfigCmd::Check,
@@ -115,6 +119,55 @@ fn load_usage(settings: &Settings, now: i64) -> BTreeMap<AgentId, Usage> {
             (
                 id,
                 quota::read_usage(dir, id, now, settings.stale_after_secs()),
+            )
+        })
+        .collect()
+}
+
+fn exclusions(
+    ctx: &Ctx,
+    env: &Env,
+    exclude: &[AgentId],
+    second_opinion: bool,
+    forced: Option<AgentId>,
+    allow_nested: bool,
+) -> BTreeMap<AgentId, String> {
+    let mut excluded: BTreeMap<AgentId, String> = exclude
+        .iter()
+        .map(|id| (*id, "excluded via --exclude".to_string()))
+        .collect();
+    let caller = exec::caller_agent(env);
+    if second_opinion {
+        match caller {
+            Some(c) if forced != Some(c) => {
+                excluded.insert(c, format!("the calling agent ({c}), via --second-opinion"));
+            }
+            Some(_) => {}
+            None => ctx
+                .out
+                .warn("--second-opinion: not running inside a known agent, nothing to exclude"),
+        }
+    }
+    // Claude Code refuses to start inside another Claude Code session.
+    if caller == Some(AgentId::Claude) && !allow_nested && forced != Some(AgentId::Claude) {
+        excluded
+            .entry(AgentId::Claude)
+            .or_insert_with(|| "avoiding a nested claude session".into());
+    }
+
+    excluded
+}
+
+fn candidates(settings: &Settings, now: i64) -> BTreeMap<AgentId, Candidate> {
+    load_usage(settings, now)
+        .into_iter()
+        .map(|(id, usage)| {
+            (
+                id,
+                Candidate {
+                    settings: settings.agent(id),
+                    usage,
+                },
             )
         })
         .collect()
@@ -166,44 +219,16 @@ fn route_prompt(ctx: &Ctx, args: &RouteArgs, allow_nested: bool) -> Result<Route
         }
     }
 
-    let mut excluded: BTreeMap<AgentId, String> = args
-        .exclude
-        .iter()
-        .map(|id| (*id, "excluded via --exclude".to_string()))
-        .collect();
-    let caller = exec::caller_agent(&env);
-    if args.second_opinion {
-        match caller {
-            Some(c) if args.agent != Some(c) => {
-                excluded.insert(c, format!("the calling agent ({c}), via --second-opinion"));
-            }
-            Some(_) => {}
-            None => ctx
-                .out
-                .warn("--second-opinion: not running inside a known agent, nothing to exclude"),
-        }
-    }
-    // Claude Code refuses to start inside another Claude Code session.
-    if caller == Some(AgentId::Claude) && !allow_nested && args.agent != Some(AgentId::Claude) {
-        excluded
-            .entry(AgentId::Claude)
-            .or_insert_with(|| "avoiding a nested claude session".into());
-    }
-
+    let excluded = exclusions(
+        ctx,
+        &env,
+        &args.exclude,
+        args.second_opinion,
+        args.agent,
+        allow_nested,
+    );
     let now = quota::now_epoch();
-    let usage = load_usage(&settings, now);
-    let candidates: BTreeMap<AgentId, Candidate> = usage
-        .into_iter()
-        .map(|(id, usage)| {
-            (
-                id,
-                Candidate {
-                    settings: settings.agent(id),
-                    usage,
-                },
-            )
-        })
-        .collect();
+    let candidates = candidates(&settings, now);
     let decision = route::route(
         &candidates,
         &Request {
@@ -276,6 +301,7 @@ fn explain(ctx: &Ctx, args: RouteArgs) -> CliResult {
     // The argv `run` would use, with the prompt elided (it may be large, or private).
     let attempt = attempts(&r, args.effort.as_deref(), false).remove(0);
     let inv = adapter::build(&RunSpec {
+        private_prompt: false,
         agent: attempt.agent,
         permission: r.permission,
         model: attempt.model.as_deref(),
@@ -343,6 +369,16 @@ fn explain(ctx: &Ctx, args: RouteArgs) -> CliResult {
     Ok(())
 }
 
+fn interrupt_flag() -> Arc<AtomicBool> {
+    let interrupted = Arc::new(AtomicBool::new(false));
+    {
+        let flag = Arc::clone(&interrupted);
+        // Ctrl-C / SIGTERM: the runner tears the child's process group down, then we report.
+        let _ = ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst));
+    }
+    interrupted
+}
+
 fn run_agent(ctx: &Ctx, args: RunArgs) -> CliResult {
     let process_env = Env::from_process();
     exec::nested_guard(&process_env, args.allow_nested).map_err(CliError::expected)?;
@@ -388,12 +424,7 @@ fn run_agent(ctx: &Ctx, args: RunArgs) -> CliResult {
         std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700))?;
     }
 
-    let interrupted = Arc::new(AtomicBool::new(false));
-    {
-        let flag = Arc::clone(&interrupted);
-        // Ctrl-C / SIGTERM: the runner tears the child's process group down, then we report.
-        let _ = ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst));
-    }
+    let interrupted = interrupt_flag();
     let mut runner = ProcessRunner {
         interrupted,
         echo: Some(ctx.out),

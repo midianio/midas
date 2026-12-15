@@ -69,7 +69,7 @@ enum Commands {
         #[command(subcommand)]
         cmd: Option<MigrateCmd>,
     },
-    /// Route work to agent CLIs (claude · codex · grok · agy): run · explain · status · config.
+    /// Route prompts, convene read-only councils, review diffs and inspect agent settings.
     Agent {
         #[command(subcommand)]
         cmd: AgentCmd,

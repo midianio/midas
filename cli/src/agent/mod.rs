@@ -8,13 +8,16 @@
 //! - [`classify`] / [`route`] — task classification and the scoring engine.
 //! - [`adapter`] — each CLI's real flags for a permission profile.
 //! - [`exec`] — process-group execution, timeout teardown, and the fallback decision.
+//! - [`council`] / [`skills`] — read-only reviewers, parallel panels and saved reports.
 
 pub mod adapter;
 pub mod classify;
 pub mod config;
+pub mod council;
 pub mod exec;
 pub mod quota;
 pub mod route;
+pub mod skills;
 
 use serde::{Deserialize, Serialize};
 
