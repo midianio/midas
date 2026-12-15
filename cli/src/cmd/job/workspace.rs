@@ -153,7 +153,9 @@ pub(super) fn validate(job: &Job) -> Result<()> {
     let path = &job.worktree;
     let repo = Repo::at(path)?;
     ensure!(
-        repo.toplevel == *path && branch(path)? == job.branch,
+        repo.toplevel == *path
+            && repo.main_worktree == job.repository
+            && branch(path)? == job.branch,
         "job worktree or branch changed"
     );
     ensure!(

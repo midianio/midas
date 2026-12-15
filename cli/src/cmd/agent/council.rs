@@ -404,7 +404,7 @@ pub(in crate::cmd) fn job_review(
     };
     let input = review_input(settings, review, prompt);
     let args = Common {
-        exclude: vec![job.agent],
+        exclude: job.contributors.clone(),
         ..Default::default()
     };
     let mut report = plan(

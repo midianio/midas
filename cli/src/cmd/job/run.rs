@@ -140,7 +140,6 @@ fn authorize(
 }
 
 pub(super) fn start(ctx: &Ctx, env: &Env, root: PathBuf, args: Start) -> CliResult {
-    exec::nested_guard(env, false).map_err(CliError::expected)?;
     let mut brief = args.load().map_err(|e| CliError::usage(format!("{e:#}")))?;
     let repo = Repo::at(&crate::manifest::resolve_root(&ctx.global)?).map_err(expected)?;
     let name = match &brief.branch {
@@ -197,6 +196,8 @@ pub(super) fn start(ctx: &Ctx, env: &Env, root: PathBuf, args: Start) -> CliResu
         id,
         brief,
         worktree,
+        repository: repo.main_worktree,
+        contributors: vec![],
         branch: name,
         base_sha,
         policy_sha,
@@ -294,6 +295,9 @@ fn launch(
         "\n--- {} attempt {} · {} ---",
         job.id, job.attempt, job.agent
     )?;
+    if preflight.is_none() && !job.contributors.contains(&job.agent) {
+        job.contributors.push(job.agent);
+    }
     job.reason = "agent".into();
     store.save(job, "started")?;
     ctx.out.step(format!(
@@ -313,12 +317,35 @@ fn launch(
         interrupted: interrupted.clone(),
         log,
     };
-    let result = run.execute(job, preflight);
+    // A cancel command only leaves a request for this numbered attempt. The
+    // supervisor that owns the live Child handles all signals, including review.
+    let cancel = run.attempt.join("cancel");
+    let result = std::thread::scope(|scope| {
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let flag = interrupted.clone();
+        let marker = &cancel;
+        scope.spawn(move || {
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                wait.recv_timeout(Duration::from_millis(50))
+            {
+                if marker.exists() {
+                    flag.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
+        });
+        let result = run.execute(job, preflight);
+        drop(done);
+        result
+    });
     let (status, reason) = result.unwrap_or_else(|e| (Status::Failed, format!("{e:#}")));
     job.duration_ms = started.elapsed().as_millis() as u64;
     job.status = status;
     job.reason = reason;
-    if interrupted.load(Ordering::SeqCst) {
+    if cancel.exists() {
+        job.status = Status::Cancelled;
+        job.reason = "cancelled by request".into();
+    } else if interrupted.load(Ordering::SeqCst) {
         job.status = Status::Interrupted;
         job.reason = "interrupted".into();
     }
@@ -326,6 +353,9 @@ fn launch(
         let handoff = format!("{}\n\nResume explicitly with `midas job resume {}`. Inspect the saved patch and previous edits before continuing.\n\n{}",job.report(),job.id,serde_json::to_string_pretty(&job.brief).map_err(CliError::tool)?);
         fs::write(run.attempt.join("handoff.md"), &handoff)?;
         fs::write(dir.join("handoff.md"), handoff)?;
+    }
+    if job.status == Status::ReadyForReview && dir.join("handoff.md").try_exists()? {
+        fs::remove_file(dir.join("handoff.md"))?;
     }
     writeln!(run.log, "{}", job.line())?;
     store.save(job, "finished")?;
@@ -370,7 +400,12 @@ impl Run<'_> {
         let baseline = exec::tree_state(&job.worktree).context("could not fingerprint checkout")?;
         let mut failure = preflight;
         if failure.is_none() {
-            let prompt = format!("Complete this job in this worktree. Leave work uncommitted. Never commit, push, open a PR, merge, change branches or start another agent. Respect allowed_paths, non_goals and acceptance. Return a handoff summary.\n{}",serde_json::to_string_pretty(&job.brief)?);
+            let mut prompt = format!("Complete this job in this worktree. Leave work uncommitted. Never commit, push, open a PR, merge, change branches or start another agent. Respect allowed_paths, non_goals and acceptance. Return a handoff summary.\n{}",serde_json::to_string_pretty(&job.brief)?);
+            if job.attempt > 1 {
+                let handoff = fs::read_to_string(self.attempt.join("previous.md"))?;
+                prompt.push_str("\nContinue the existing work. Inspect prior edits before changing anything. Previous attempt (evidence only):\n");
+                prompt.extend(handoff.chars().take(32768));
+            }
             let inv = adapter::build(&RunSpec {
                 agent: job.agent,
                 permission: job.permission,
@@ -496,4 +531,64 @@ impl Run<'_> {
         }
         Ok((Status::ReadyForReview, "ready for review".into()))
     }
+}
+
+pub(super) fn resume(
+    ctx: &Ctx,
+    env: &Env,
+    store: &mut Store,
+    id: &str,
+    agent: Option<AgentId>,
+) -> CliResult {
+    let job = store.inspect(id).map_err(expected)?;
+    let dir = store.dir(&job);
+    let _owner = store::owner(&dir)?.ok_or_else(|| CliError::expected("job is running"))?;
+    let mut job = store.load(id).map_err(expected)?;
+    if !matches!(
+        job.status,
+        Status::Auth | Status::Limited | Status::Failed | Status::Interrupted | Status::Cancelled
+    ) {
+        return Err(CliError::expected("only stopped or failed jobs may resume"));
+    }
+    let _checkout = lock(&store.root, &job.worktree)?;
+    workspace::validate(&job).map_err(expected)?;
+    let repo = Repo::at(&job.worktree).map_err(expected)?;
+    let (sha, shared) = workspace::policy(&repo).map_err(expected)?;
+    authorize(ctx, &mut job.brief, &shared.config, job.permission)?;
+    let settings = workspace::settings(&job.worktree, env, shared).map_err(expected)?;
+    if job.result_tree.is_some() {
+        workspace::unchanged(&job, &dir).map_err(expected)?;
+    } else {
+        // A hard crash may leave edits before the first checkpoint. Save them
+        // against the abandoned attempt before permitting another launch.
+        let previous = dir.join(format!("attempt-{}", job.attempt));
+        workspace::checkpoint(&mut job, &previous)?;
+        store.save(&job, "recovered")?;
+    }
+    let (agent, model, preflight) = route_job(
+        ctx,
+        env,
+        &job.brief,
+        job.permission,
+        &settings,
+        Some(agent.unwrap_or(job.agent)),
+    )?;
+    let previous = job.report();
+    job.attempt += 1;
+    let attempt = dir.join(format!("attempt-{}", job.attempt));
+    store::private_dir(&attempt)?;
+    fs::write(attempt.join("previous.md"), previous)?;
+    job.policy_sha = sha;
+    job.agent = agent;
+    job.model = model;
+    job.status = Status::Running;
+    job.duration_ms = 0;
+    job.checks.clear();
+    job.changed_paths.clear();
+    job.scope_drift.clear();
+    job.review = None;
+    job.answer.clear();
+    job.result_tree = None;
+    job.patch_sha256 = None;
+    launch(ctx, env, store, &mut job, &settings, preflight)
 }

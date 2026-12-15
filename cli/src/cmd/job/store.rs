@@ -249,7 +249,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let mut store = Store::open(temp.path().to_owned()).unwrap();
         let job: Job = serde_json::from_value(json!({
-            "id":"J1","brief":{"goal":"goal"},"worktree":"/missing","branch":"job",
+            "id":"J1","brief":{"goal":"goal"},"worktree":"/missing","repository":"/missing","contributors":[],"branch":"job",
             "base_sha":"a","policy_sha":"b","permission":"workspace-write","agent":"codex",
             "attempt":1,"status":"running","reason":"","duration_ms":0,
             "changed_paths":[],"scope_drift":[],"checks":[]

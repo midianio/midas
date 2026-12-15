@@ -20,6 +20,28 @@ pub enum JobCmd {
     Logs { id: String },
     /// Show checks, scope, review and outcome for a job.
     Report { id: String },
+    /// Continue a stopped job in the same checkout with its original brief.
+    Resume {
+        id: String,
+        /// Explicitly change provider (defaults to the last attempt's provider).
+        #[arg(long, short = 'a', value_enum)]
+        agent: Option<AgentId>,
+    },
+    /// Request cancellation of a live attempt and wait for its supervisor.
+    Cancel { id: String },
+    /// Record a human outcome for an exact revision. Never creates a commit.
+    Accept {
+        id: String,
+        /// Full commit SHA (defaults to the tip of the job branch).
+        #[arg(long)]
+        commit: Option<String>,
+        /// Record rejection instead, including the reason.
+        #[arg(long, requires = "reason")]
+        reject: bool,
+        /// Human explanation of the outcome.
+        #[arg(long)]
+        reason: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,6 +93,8 @@ pub(super) struct Job {
     id: String,
     pub(super) brief: Brief,
     pub(super) worktree: PathBuf,
+    repository: PathBuf,
+    pub(super) contributors: Vec<AgentId>,
     branch: String,
     pub(super) base_sha: String,
     policy_sha: String,
@@ -140,12 +164,26 @@ fn expected(e: anyhow::Error) -> CliError {
 pub fn run(ctx: &Ctx, cmd: JobCmd) -> CliResult {
     let env = Env::from_process();
     let root = store::state_root(&env)?;
+    if matches!(
+        cmd,
+        JobCmd::Start(_) | JobCmd::Resume { .. } | JobCmd::Cancel { .. } | JobCmd::Accept { .. }
+    ) {
+        crate::agent::exec::nested_guard(&env, false).map_err(CliError::expected)?;
+    }
     if let JobCmd::Start(args) = cmd {
         return run::start(ctx, &env, root, args);
     }
     let mut store = Store::open(root)?;
     match cmd {
         JobCmd::Start(_) => unreachable!(),
+        JobCmd::Resume { id, agent } => return run::resume(ctx, &env, &mut store, &id, agent),
+        JobCmd::Cancel { id } => return cancel(ctx, &mut store, &id),
+        JobCmd::Accept {
+            id,
+            commit,
+            reject,
+            reason,
+        } => return accept(ctx, &mut store, &id, commit, reject, reason),
         JobCmd::Status { id: None } => {
             let jobs = store
                 .ids()?
@@ -176,5 +214,100 @@ pub fn run(ctx: &Ctx, cmd: JobCmd) -> CliResult {
             ctx.out.data(&job, |_| job.report());
         }
     }
+    Ok(())
+}
+
+fn cancel(ctx: &Ctx, store: &mut Store, id: &str) -> CliResult {
+    let job = store.inspect(id).map_err(expected)?;
+    if job.status != Status::Running {
+        return Err(CliError::expected("job is not running"));
+    }
+    let marker = store
+        .dir(&job)
+        .join(format!("attempt-{}/cancel", job.attempt));
+    std::fs::write(marker, b"cancel\n")?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(75));
+        let current = store.inspect(id).map_err(expected)?;
+        if current.attempt != job.attempt || current.status != Status::Running {
+            ctx.out.data(&current, |_| current.line());
+            return if current.status == Status::Cancelled && current.attempt == job.attempt {
+                Ok(())
+            } else {
+                Err(CliError::expected("attempt finished before cancellation"))
+            };
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(CliError::expected(
+                "cancellation requested; supervisor still finishing, check job status",
+            ));
+        }
+    }
+}
+
+fn accept(
+    ctx: &Ctx,
+    store: &mut Store,
+    id: &str,
+    commit: Option<String>,
+    reject: bool,
+    reason: Option<String>,
+) -> CliResult {
+    let job = store.load(id).map_err(expected)?;
+    let _owner =
+        store::owner(&store.dir(&job))?.ok_or_else(|| CliError::expected("job is running"))?;
+    let mut job = store.load(id).map_err(expected)?;
+    if job.status != Status::ReadyForReview {
+        return Err(CliError::expected(
+            "only a job ready for review can receive an outcome",
+        ));
+    }
+    if reason.as_ref().is_some_and(|r| r.trim().is_empty()) {
+        return Err(CliError::usage("reason must be nonempty"));
+    }
+    let branch_ref = format!("refs/heads/{}", job.branch);
+    let repo = &job.repository;
+    let revision = workspace::git(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{branch_ref}^{{commit}}"),
+        ],
+    )
+    .map_err(expected)?;
+    if commit.is_some_and(|c| c != revision) {
+        return Err(CliError::expected(
+            "expected the full commit SHA at the tip of the job branch",
+        ));
+    }
+    let tree = workspace::git(repo, &["rev-parse", &format!("{revision}^{{tree}}")])?;
+    let parents = workspace::git(repo, &["show", "-s", "--format=%P", &revision])?;
+    let original = revision == job.base_sha;
+    let matches = job.result_tree.as_ref() == Some(&tree)
+        && if job.permission == Permission::ReadOnly {
+            original
+        } else {
+            parents == job.base_sha
+        };
+    if !(matches || reject && original) {
+        return Err(CliError::expected("commit does not match the verified tree and base; commit the reviewed changes yourself before accepting"));
+    }
+    let reason = reason.unwrap_or_else(|| "accepted by user".to_owned());
+    job.status = if reject {
+        Status::Rejected
+    } else {
+        Status::Accepted
+    };
+    job.reason = reason.clone();
+    job.outcome = Some(Outcome {
+        revision,
+        accepted: !reject,
+        reason,
+    });
+    store.save(&job, if reject { "rejected" } else { "accepted" })?;
+    ctx.out.data(&job, |_| job.line());
     Ok(())
 }

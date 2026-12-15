@@ -262,6 +262,16 @@ preference, weighted by strategy. Pacing already rewards unused quota that is ab
   limit. Exclude the writer and caller. Send the saved patch and brief without project skills.
   Require a final `MIDAS_REVIEW: PASS` line because process success alone says nothing about
   findings. Keep the review under its attempt so council pruning cannot erase job evidence.
+- Resume only stopped jobs. Verify the saved repository, branch, HEAD and checkpoint, then load
+  current trunk policy and request full confirmation again if needed. Preserve each attempt and
+  provide its report to the next. A missing checkpoint after a crash is captured on explicit resume.
+  Keep the provider unless `--agent` changes it and exclude all contributors from the review gate.
+- Cancel via a per-attempt request observed by the owning supervisor. Only that process signals
+  its own child groups, so cancellation cannot hit a recycled PID or a later attempt.
+- Accept only once, against the full branch-tip SHA. For writes the human commit must have the
+  verified tree and the original HEAD as its sole parent. Read-only acceptance uses original HEAD.
+  Rejection with a reason may also record the uncommitted patch against its base. Use the primary
+  repo's refs so recording the outcome still works after removing the linked worktree.
 
 ### Phase 4: resources only for active work
 

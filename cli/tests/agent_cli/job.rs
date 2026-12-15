@@ -379,3 +379,186 @@ fn verification_cannot_change_the_reviewed_tree_or_hide_index_drift() {
     let v = start(&s, 2);
     assert_eq!(v["scope_drift"], serde_json::json!(["old"]));
 }
+
+#[test]
+fn resume_keeps_previous_evidence_and_hands_off_only_when_requested() {
+    let s = fixture(VERIFY);
+    s.fake(
+        "claude",
+        "mkdir src; echo first >src/result; echo 'rate limit reached' >&2; exit 2",
+    );
+    let v = start(&s, 2);
+    let id = v["id"].as_str().unwrap();
+    cmd(&s).args(["accept", id]).assert().code(2);
+    s.fake("codex",r#"set -e; cat > "$HOME/resume"; grep first src/result; echo second >>src/result; echo completed"#);
+    let next = result(&s, &["resume", id, "--agent", "codex"], 0);
+    assert_eq!(next["attempt"], 2);
+    assert_eq!(next["agent"], "codex");
+    assert_eq!(next["worktree"], v["worktree"]);
+    assert_eq!(next["brief"], v["brief"]);
+    assert_eq!(next["status"], "ready-for-review");
+    let d = dir(&s, &v);
+    assert!(d.join("attempt-1/handoff.md").is_file() && !d.join("handoff.md").exists());
+    let patch = fs::read_to_string(d.join("changes.patch")).unwrap();
+    assert!(patch.contains("+first") && patch.contains("+second"));
+    assert!(!fs::read_to_string(d.join("attempt-1/changes.patch"))
+        .unwrap()
+        .contains("+second"));
+    assert!(fs::read_to_string(s.home.join("resume"))
+        .unwrap()
+        .contains("rate limit reached"));
+    let lines = fs::read_to_string(d.join("events.jsonl")).unwrap();
+    let events = lines
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect::<Vec<_>>();
+    assert!(events
+        .windows(2)
+        .all(|pair| pair[0]["id"].as_u64() < pair[1]["id"].as_u64()));
+    assert_eq!(events.iter().filter(|e| e["type"] == "started").count(), 2);
+    cmd(&s).args(["resume", id]).assert().code(2);
+    assert_eq!(s.log().lines().count(), 2);
+}
+
+#[test]
+fn resume_refuses_new_edits_and_a_moved_branch() {
+    let s = fixture(VERIFY);
+    s.fake("claude", "echo 'please sign in' >&2; exit 1");
+    let v = start(&s, 2);
+    let id = v["id"].as_str().unwrap();
+    let wt = checkout(&v);
+    write(&wt, "human", "important");
+    cmd(&s)
+        .args(["resume", id])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("checkpoint"));
+    git(&wt, &["add", "human"], None);
+    git(&wt, &["commit", "-qm", "human"], None);
+    cmd(&s)
+        .args(["resume", id])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("HEAD changed"));
+    assert_eq!(s.log().lines().count(), 1);
+}
+
+#[test]
+fn acceptance_is_one_time_and_bound_to_the_exact_human_commit() {
+    let s = fixture(VERIFY);
+    let v = start(&s, 0);
+    let id = v["id"].as_str().unwrap();
+    let wt = checkout(&v);
+    cmd(&s).args(["accept", id]).assert().code(2);
+    assert_eq!(git_sha(&wt), v["base_sha"]);
+    git(&wt, &["add", "src/result"], None);
+    git(&wt, &["commit", "-qm", "human"], None);
+    let sha = git_sha(&wt);
+    cmd(&s)
+        .args(["accept", id, "--commit", &sha[..7]])
+        .assert()
+        .code(2);
+    git(
+        &s.project,
+        &["worktree", "remove", wt.to_str().unwrap()],
+        None,
+    );
+    let accepted = result(
+        &s,
+        &["accept", id, "--commit", &sha, "--reason", "reviewed"],
+        0,
+    );
+    assert_eq!(accepted["status"], "accepted");
+    assert_eq!(accepted["outcome"]["revision"], sha);
+    assert_eq!(accepted["outcome"]["accepted"], true);
+    assert!(dir(&s, &v).join("outcome.json").is_file());
+    assert_eq!(result(&s, &["report", id], 0), accepted);
+    cmd(&s)
+        .args(["accept", id, "--reject", "--reason", "different"])
+        .assert()
+        .code(2);
+    cmd(&s).args(["resume", id]).assert().code(2);
+}
+
+#[test]
+fn a_different_tree_is_never_accepted_and_rejection_preserves_the_patch() {
+    let s = fixture(VERIFY);
+    let v = start(&s, 0);
+    let wt = checkout(&v);
+    write(&wt, "src/result", "different");
+    git(&wt, &["add", "src/result"], None);
+    git(&wt, &["commit", "-qm", "other"], None);
+    cmd(&s)
+        .args(["accept", v["id"].as_str().unwrap()])
+        .assert()
+        .code(2);
+    let s = fixture(VERIFY);
+    let v = start(&s, 0);
+    let id = v["id"].as_str().unwrap();
+    let rejected = result(&s, &["accept", id, "--reject", "--reason", "incorrect"], 0);
+    assert_eq!(rejected["status"], "rejected");
+    assert_eq!(rejected["outcome"]["accepted"], false);
+    assert_eq!(rejected["outcome"]["revision"], v["base_sha"]);
+    assert!(checkout(&v).join("src/result").is_file());
+}
+
+#[test]
+fn cancellation_streams_before_exit_kills_the_owned_group_and_can_resume() {
+    let s = fixture(&format!("{VERIFY}\n[agents.routing]\ntimeout_seconds=10"));
+    s.fake("claude",r#"mkdir src; echo partial >src/result; echo live-output; (trap '' TERM; sleep 1; touch "$HOME/leak") & wait"#);
+    std::thread::scope(|scope| {
+        let start = scope.spawn(|| start(&s, 2));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        let live = loop {
+            let jobs = result(&s, &["status"], 0);
+            if let Some(job) = jobs[0].as_object() {
+                let id = job["id"].as_str().unwrap();
+                if result(&s, &["logs", id], 0)["log"]
+                    .as_str()
+                    .unwrap()
+                    .contains("live-output")
+                {
+                    break jobs[0].clone();
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "job never streamed");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let id = live["id"].as_str().unwrap();
+        assert_eq!(live["status"], "running");
+        cmd(&s).args(["resume", id]).assert().code(2);
+        cmd(&s)
+            .args([
+                "start",
+                "SWA-3",
+                "--goal",
+                "duplicate",
+                "--allow",
+                "src/",
+                "--branch",
+                "feat/work",
+            ])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("owns this checkout"));
+        let cancelled = result(&s, &["cancel", id], 0);
+        assert_eq!(cancelled["status"], "cancelled");
+        assert_eq!(cancelled, start.join().unwrap());
+        cmd(&s).args(["cancel", id]).assert().code(2);
+        s.fake("claude", "echo resumed >>src/result; echo done");
+        assert_eq!(result(&s, &["resume", id], 0)["attempt"], 2);
+        std::thread::sleep(std::time::Duration::from_millis(1050));
+        assert!(!s.home.join("leak").exists());
+    });
+}
+
+#[test]
+fn timeout_keeps_partial_changes_and_never_calls_a_second_provider() {
+    let s = fixture(&format!("{VERIFY}\n[agents.routing]\ntimeout_seconds=1"));
+    s.fake("claude", "mkdir src; echo work >src/result; sleep 15");
+    let v = start(&s, 2);
+    assert!(v["reason"].as_str().unwrap().contains("timed out"));
+    assert_eq!(v["status"], "failed");
+    assert_eq!(s.log().lines().count(), 1);
+    assert!(dir(&s, &v).join("changes.patch").is_file());
+}
