@@ -391,6 +391,17 @@ examples and recovery steps. All seven commands support `--json`.
 - Record per-job usage from each CLI's own JSON output where it exists; mark the rest unknown.
 - Optional `midas agent status --refresh` to run the Omarchy collectors.
 
+#### Decisions
+
+- Request Claude JSON and Codex JSONL only for job agents and their required reviewers.
+  Extract Claude's result and prefer Codex's final-message file over the last agent message.
+  Preserve each call's provider counts and cache fields across attempts. Report unknown when
+  incomplete, including plain Grok and agy output, because account deltas include unrelated work.
+  Keep a bounded 4 MiB Claude buffer for the single result object and stream the full log.
+- Only explicit `agent status --refresh` runs enabled Omarchy collectors with `--force` and
+  a six-second deadline each. Use returned data for that display, warn on failure and fall back
+  to the cache. Let Omarchy own its files so inspection never rewrites account data.
+
 ### Phase 6: tasks and claims
 
 - `midas task ready --json`: open tasks with no unresolved blocker and no live claim.

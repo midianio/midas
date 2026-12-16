@@ -33,7 +33,11 @@ pub enum AgentCmd {
     /// Request one independent read-only review of <base>...HEAD.
     Review(council::ReviewArgs),
     /// Installed agent CLIs, plans, and quota windows.
-    Status,
+    Status {
+        /// Explicitly run enabled Omarchy usage collectors before displaying status.
+        #[arg(long)]
+        refresh: bool,
+    },
     /// Agent configuration (`midas.toml [agents]` + `midas.local.toml`).
     Config {
         #[command(subcommand)]
@@ -99,7 +103,7 @@ pub fn run(ctx: &Ctx, cmd: AgentCmd) -> CliResult {
         AgentCmd::Explain(args) => explain(ctx, args),
         AgentCmd::Council(args) => council::council(ctx, args),
         AgentCmd::Review(args) => council::review(ctx, args),
-        AgentCmd::Status => status(ctx),
+        AgentCmd::Status { refresh } => status(ctx, refresh),
         AgentCmd::Config {
             cmd: ConfigCmd::Check,
         } => config_check(ctx),
@@ -474,12 +478,64 @@ fn run_agent(ctx: &Ctx, args: RunArgs) -> CliResult {
     Ok(())
 }
 
-fn status(ctx: &Ctx) -> CliResult {
+fn status(ctx: &Ctx, refresh: bool) -> CliResult {
     let root = crate::manifest::resolve_root(&ctx.global)?;
     let env = Env::from_process();
-    let settings = Settings::load(&root, &env).map_err(config_error)?;
+    let mut settings = Settings::load(&root, &env).map_err(config_error)?;
+    let mut fresh = BTreeMap::new();
+    if refresh {
+        use exec::Runner;
+        let mut runner = ProcessRunner {
+            interrupted: interrupt_flag(),
+            echo: None,
+        };
+        for id in AgentId::ALL {
+            if !settings.agent(id).enabled {
+                continue;
+            }
+            let program = format!("omarchy-agent-usage-{id}");
+            let Some(path) = crate::proc::on_path(&program) else {
+                settings
+                    .warnings
+                    .push(format!("{program} unavailable, using cached usage"));
+                continue;
+            };
+            let out = runner.run(
+                &adapter::Invocation {
+                    program: path.to_string_lossy().into_owned(),
+                    args: vec!["--force".into()],
+                    stdin: None,
+                    files: vec![],
+                    result_file: None,
+                },
+                &root,
+                &[],
+                Duration::from_secs(6),
+            );
+            if out.interrupted {
+                return Err(CliError::Interrupted);
+            }
+            let usage = quota::parse_usage(
+                id,
+                &out.stdout,
+                quota::now_epoch(),
+                settings.stale_after_secs(),
+            );
+            if out.code() == 0
+                && usage.found
+                && (!usage.windows.is_empty() || !usage.status_text.is_empty())
+            {
+                fresh.insert(id, usage);
+            } else {
+                settings
+                    .warnings
+                    .push(format!("{program} failed, using cached usage"));
+            }
+        }
+    }
     let now = quota::now_epoch();
-    let usage = load_usage(&settings, now);
+    let mut usage = load_usage(&settings, now);
+    usage.extend(fresh);
 
     let agents: Vec<serde_json::Value> = AgentId::ALL
         .into_iter()

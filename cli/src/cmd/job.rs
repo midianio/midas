@@ -92,7 +92,18 @@ struct Check {
 }
 
 #[derive(Serialize, Deserialize)]
+struct CallUsage {
+    attempt: u32,
+    agent: AgentId,
+    model: Option<String>,
+    role: String,
+    tokens: crate::agent::usage::Tokens,
+}
+
+#[derive(Serialize, Deserialize)]
 struct Job {
+    #[serde(default)]
+    usage: Vec<CallUsage>,
     id: String,
     brief: Brief,
     worktree: PathBuf,
@@ -150,6 +161,16 @@ impl Job {
         use std::fmt::Write;
         let mut text = format!("# {}\n\n{}\n\nWorktree `{}`\n\nBase `{}` · policy `{}` · attempt {}\n\nChanged files: {}\n\nScope drift: {}\n",
             self.line(),self.brief.goal,self.worktree.display(),self.base_sha,self.policy_sha,self.attempt,self.changed_paths.join(", "),self.scope_drift.join(", "));
+        for call in &self.usage {
+            let _ = writeln!(
+                text,
+                "\nAttempt {} · {} · {} · tokens {}",
+                call.attempt,
+                call.role,
+                call.agent,
+                serde_json::to_value(&call.tokens).unwrap()
+            );
+        }
         for warning in &self.warnings {
             let _ = writeln!(text, "\nWarning: {warning}");
         }

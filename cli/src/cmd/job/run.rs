@@ -202,6 +202,7 @@ pub(super) fn start(ctx: &Ctx, env: &Env, root: PathBuf, args: Start) -> CliResu
     );
 
     let mut job = Job {
+        usage: vec![],
         id,
         brief,
         worktree,
@@ -313,6 +314,15 @@ fn launch(
     )?;
     if preflight.is_none() && !job.contributors.contains(&job.agent) {
         job.contributors.push(job.agent);
+    }
+    if preflight.is_none() {
+        job.usage.push(super::CallUsage {
+            attempt: job.attempt,
+            agent: job.agent,
+            model: job.model.clone(),
+            role: "agent".into(),
+            tokens: Default::default(),
+        });
     }
     job.local_state = Some(workspace::local_state(job)?);
     job.limits = Some(settings.limits());
@@ -528,7 +538,7 @@ impl Run<'_> {
                 prompt.push_str("\nContinue the existing work. Inspect prior edits before changing anything. Previous attempt (evidence only):\n");
                 prompt.extend(handoff.chars().take(32768));
             }
-            let inv = adapter::build(&RunSpec {
+            let mut inv = adapter::build(&RunSpec {
                 agent: job.agent,
                 permission: job.permission,
                 model: job.model.as_deref(),
@@ -539,11 +549,14 @@ impl Run<'_> {
                 scratch: &self.attempt,
                 in_git: true,
             })?;
+            crate::agent::usage::enable(job.agent, &mut inv);
             for (path, data) in &inv.files {
                 fs::write(path, data)?;
             }
             let out = self.process(job, &inv, true)?;
-            job.answer = out.answer(&inv).chars().take(16384).collect();
+            let (answer, tokens) = crate::agent::usage::decode(job.agent, &inv, &out);
+            job.usage.last_mut().unwrap().tokens = tokens;
+            job.answer = answer.chars().take(16384).collect();
             if inv.result_file.is_some() && !job.answer.is_empty() {
                 writeln!(self.log, "{}", job.answer)?;
             }
@@ -676,6 +689,15 @@ impl Run<'_> {
                 format!("reviewer {reviewer}: {}", usage.status_text),
             ));
         }
+        review.members[0].enable_usage();
+        job.usage.push(super::CallUsage {
+            attempt: job.attempt,
+            agent: reviewer,
+            model: review.members[0].model.clone(),
+            role: "review".into(),
+            tokens: Default::default(),
+        });
+        self.store.save(job, "review-admitted")?;
         let step = self.step(job, true)?;
         review.execute(
             &workspace,
@@ -684,8 +706,9 @@ impl Run<'_> {
             self.interrupted.clone(),
             Some(&step),
         )?;
-        workspace::check_local(job)?;
         let member = &review.members[0];
+        job.usage.last_mut().unwrap().tokens = member.tokens.clone();
+        workspace::check_local(job)?;
         job.review = Some(format!(
             "{} · {}\n{}",
             member.agent, member.status, member.output

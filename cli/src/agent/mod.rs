@@ -19,6 +19,7 @@ pub mod quota;
 pub mod resources;
 pub mod route;
 pub mod skills;
+pub mod usage;
 
 use serde::{Deserialize, Serialize};
 

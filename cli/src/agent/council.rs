@@ -119,6 +119,8 @@ pub struct Member {
     pub stderr_tail: String,
     #[serde(skip)]
     invocation: adapter::Invocation,
+    #[serde(skip)]
+    pub tokens: super::usage::Tokens,
 }
 
 impl Member {
@@ -162,7 +164,15 @@ impl Member {
             output: String::new(),
             stderr_tail: String::new(),
             invocation,
+            tokens: Default::default(),
         })
+    }
+
+    pub fn enable_usage(&mut self) {
+        super::usage::enable(self.agent, &mut self.invocation);
+        self.command = std::iter::once(self.invocation.program.clone())
+            .chain(self.invocation.args.clone())
+            .collect();
     }
 
     fn run(&mut self, run: &Run, prompt: String) {
@@ -199,7 +209,11 @@ impl Member {
         self.read_only_violation = run.changed();
         self.exit_code = Some(outcome.code());
         self.duration_ms = Some(outcome.duration_ms);
-        self.output = outcome.answer(inv);
+        if run.step.is_some() {
+            (self.output, self.tokens) = super::usage::decode(self.agent, inv, &outcome);
+        } else {
+            self.output = outcome.answer(inv);
+        }
         // Codex emits a separate transcript in addition to the final message.
         if inv.result_file.is_some() {
             fs::write(dir.join("stdout.log"), outcome.stdout)?;

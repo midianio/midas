@@ -1645,3 +1645,80 @@ mkdir src; touch src/result"#,
         .unwrap();
     assert!(!status.status.success());
 }
+
+#[test]
+fn structured_writer_and_review_usage_preserve_only_final_messages() {
+    let s = fixture(&format!("{VERIFY}\n[agents.review]\nrequired=true"));
+    s.fake("claude",r#"cat >/dev/null
+mkdir src; touch src/result
+echo '{"type":"result","result":"writer summary","usage":{"input_tokens":23,"output_tokens":11,"cache_read_input_tokens":7,"cache_creation_input_tokens":4}}'"#);
+    s.fake("codex",r#"cat >/dev/null
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = -o ]; then echo 'MIDAS_REVIEW: PASS' > "$2"; fi
+  shift
+done
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"not the final file"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":56,"cached_input_tokens":10,"output_tokens":8}}'"#);
+    let v = start(&s, 0);
+    assert!(s.log().contains("--output-format json"));
+    assert!(s.log().contains("--json -"));
+    assert_eq!(v["answer"], "writer summary");
+    assert!(v["review"]
+        .as_str()
+        .unwrap()
+        .ends_with("MIDAS_REVIEW: PASS\n"));
+    assert_eq!(v["usage"][0]["tokens"]["cache_creation_input_tokens"], 4);
+    assert_eq!(v["usage"][0]["tokens"]["cached_input_tokens"], 7);
+    assert_eq!(v["usage"][1]["tokens"]["input_tokens"], 56);
+    assert_eq!(v["usage"][1]["tokens"]["output_tokens"], 8);
+    assert_eq!(v["usage"][1]["role"], "review");
+    assert_eq!(v, result(&s, &["report", v["id"].as_str().unwrap()], 0));
+}
+
+#[test]
+fn usage_survives_resume_and_unreported_tokens_are_unknown() {
+    let s = fixture(VERIFY);
+    s.fake(
+        "claude",
+        r#"echo '{"result":"stopped","usage":{"input_tokens":9,"output_tokens":2}}'; exit 1"#,
+    );
+    let v = start(&s, 2);
+    s.fake("claude", "mkdir src; touch src/result; echo done");
+    let next = result(&s, &["resume", v["id"].as_str().unwrap()], 0);
+    assert_eq!(next["usage"][0]["tokens"]["input_tokens"], 9);
+    assert_eq!(next["usage"][1]["tokens"], "unknown");
+    assert_eq!(next["usage"][1]["attempt"], 2);
+}
+
+#[test]
+fn status_collects_only_when_requested_and_keeps_cached_data_on_failure() {
+    let s = fixture("");
+    s.usage_file("claude", 0.4);
+    s.usage_file("codex", 0.6);
+    s.fake(
+        "omarchy-agent-usage-claude",
+        r#"test "$1" = --force || exit 1
+echo '{"limits":[{"label":"Session","percent":0.2}]}'"#,
+    );
+    s.fake("omarchy-agent-usage-codex", "exit 2");
+    for name in ["grok", "agy"] {
+        s.fake(&format!("omarchy-agent-usage-{name}"), "exit 99");
+    }
+    let status = |refresh: bool| {
+        let mut c = s.midas();
+        c.args(["agent", "status", "--json"]);
+        if refresh {
+            c.arg("--refresh");
+        }
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        json(&out)
+    };
+    assert_eq!(status(false)["agents"][0]["windows"][0]["used"], 0.4);
+    assert!(s.log().is_empty());
+    let v = status(true);
+    assert_eq!(v["agents"][0]["windows"][0]["used"], 0.2);
+    assert_eq!(v["agents"][1]["windows"][0]["used"], 0.6);
+    assert!(v["warnings"].to_string().contains("codex failed"));
+    assert_eq!(s.log().lines().count(), 2);
+}

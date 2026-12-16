@@ -471,7 +471,16 @@ impl ProcessRunner {
         let (out_buf, out_thread) = pump(
             child.stdout.take().expect("stdout is piped"),
             if log.is_some() {
-                STDERR_KEEP
+                // A Claude result is one JSON document, including the final message.
+                if inv
+                    .args
+                    .windows(2)
+                    .any(|a| a == ["--output-format", "json"])
+                {
+                    4 * 1024 * 1024
+                } else {
+                    STDERR_KEEP
+                }
             } else {
                 usize::MAX
             },
