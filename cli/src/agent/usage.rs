@@ -19,34 +19,57 @@ pub enum Tokens {
 }
 
 fn counts(u: &Value) -> Option<Tokens> {
+    let count = |keys: &[&str]| keys.iter().find_map(|key| u[key].as_u64());
     Some(Tokens::Reported {
-        input_tokens: u["input_tokens"].as_u64()?,
-        output_tokens: u["output_tokens"].as_u64()?,
-        cached_input_tokens: u["cached_input_tokens"]
-            .as_u64()
-            .or_else(|| u["cache_read_input_tokens"].as_u64()),
-        cache_creation_input_tokens: u["cache_creation_input_tokens"].as_u64(),
+        input_tokens: count(&["input_tokens", "inputTokens", "promptTokenCount"])?,
+        output_tokens: count(&["output_tokens", "outputTokens", "candidatesTokenCount"])?,
+        cached_input_tokens: count(&[
+            "cached_input_tokens",
+            "cache_read_input_tokens",
+            "cacheReadTokens",
+            "cachedContentTokenCount",
+        ]),
+        cache_creation_input_tokens: count(&["cache_creation_input_tokens", "cacheWriteTokens"]),
     })
 }
 
 /// Enable structured output only for supervised jobs, including their review gate.
 pub fn enable(agent: AgentId, inv: &mut Invocation) {
     match agent {
-        AgentId::Claude => inv.args[2] = "json".into(),
+        AgentId::Claude | AgentId::Grok | AgentId::Agy => {
+            let flag = inv
+                .args
+                .iter()
+                .position(|arg| arg == "--output-format")
+                .expect("adapter sets output format");
+            inv.args[flag + 1] = "json".into();
+        }
         AgentId::Codex => inv.args.insert(inv.args.len() - 1, "--json".into()),
-        _ => {}
     }
 }
 
 pub fn decode(agent: AgentId, inv: &Invocation, out: &Outcome) -> (String, Tokens) {
     let text = out.stdout.trim();
     match agent {
-        AgentId::Claude => {
+        AgentId::Claude | AgentId::Grok | AgentId::Agy => {
             if let Ok(v @ Value::Object(_)) = serde_json::from_str(text) {
-                return (
-                    v["result"].as_str().unwrap_or_default().to_owned(),
-                    counts(&v["usage"]).unwrap_or_default(),
-                );
+                let fields: &[&str] = match agent {
+                    AgentId::Claude => &["result"],
+                    AgentId::Grok => &["result", "text"],
+                    AgentId::Agy => &["result", "response", "text"],
+                    AgentId::Codex => unreachable!(),
+                };
+                let answer = fields
+                    .iter()
+                    .find_map(|key| v[key].as_str().filter(|s| !s.is_empty()))
+                    .unwrap_or_default();
+                let tokens = counts(&v["usage"]).or_else(|| counts(&v["usageMetadata"]));
+                let message = if v["is_error"] == true && out.code() == 0 {
+                    String::new()
+                } else {
+                    answer.to_owned()
+                };
+                return (message, tokens.unwrap_or_default());
             }
         }
         AgentId::Codex => {
@@ -79,10 +102,13 @@ pub fn decode(agent: AgentId, inv: &Invocation, out: &Outcome) -> (String, Token
                 return (answer.unwrap_or_default(), tokens);
             }
         }
-        _ => {}
     }
     // Older wrappers may still return plain text. Never treat a JSON transcript as a review.
-    (out.answer(inv), Tokens::Unknown)
+    if text.starts_with(['{', '[']) {
+        (String::new(), Tokens::Unknown)
+    } else {
+        (out.answer(inv), Tokens::Unknown)
+    }
 }
 
 #[cfg(test)]
@@ -106,6 +132,11 @@ mod tests {
         out.stdout =
             r#"{"type":"item.completed","item":{"type":"agent_message","text":"final"}}"#.into();
         assert_eq!(decode(AgentId::Codex, &inv, &out).0, "final");
+        out.stdout = "{bad JSON\nMIDAS_REVIEW: PASS".into();
+        assert!(decode(AgentId::Grok, &inv, &out).0.is_empty());
+        out.stdout = r#"{"result":"MIDAS_REVIEW: PASS","is_error":true}"#.into();
+        out.exit_code = Some(0);
+        assert!(decode(AgentId::Claude, &inv, &out).0.is_empty());
         out.stdout = r#"{"result":"answer","usage":{"input_tokens":5}}"#.into();
         assert_eq!(
             decode(AgentId::Claude, &inv, &out),

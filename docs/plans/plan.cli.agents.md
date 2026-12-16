@@ -393,11 +393,13 @@ examples and recovery steps. All seven commands support `--json`.
 
 #### Decisions
 
-- Request Claude JSON and Codex JSONL only for job agents and their required reviewers.
+- Request Claude, Grok and agy JSON and Codex JSONL only for jobs and their required reviews.
   Extract Claude's result and prefer Codex's final-message file over the last agent message.
   Preserve each call's provider counts and cache fields across attempts. Report unknown when
-  incomplete, including plain Grok and agy output, because account deltas include unrelated work.
-  Keep a bounded 4 MiB Claude buffer for the single result object and stream the full log.
+  incomplete because account deltas include unrelated work. Grok and agy advertise JSON in
+  local help. Accept their final result, text or response fields and known numeric usage shapes,
+  leaving tool messages out of approval decisions. Keep a bounded 4 MiB buffer for single
+  result objects and stream the full job log.
 - Only explicit `agent status --refresh` runs enabled Omarchy collectors with `--force` and
   a six-second deadline each. Use returned data for that display, warn on failure and fall back
   to the cache. Let Omarchy own its files so inspection never rewrites account data.

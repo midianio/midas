@@ -2055,3 +2055,74 @@ fn queued_writes_keep_verification_and_block_review_without_fresh_headroom() {
     assert_eq!(result(&s, &["queue", "list"], 0), serde_json::json!([]));
     assert!(dir(&s, &job).join("handoff.md").is_file());
 }
+
+#[test]
+fn grok_and_agy_job_json_preserves_messages_and_only_provider_reported_counts() {
+    for (provider, body, count) in [
+        (
+            "grok",
+            r#"{"text":"final summary","usage":{"input_tokens":14,"output_tokens":13,"cache_read_input_tokens":9}}"#,
+            Some(14),
+        ),
+        (
+            "agy",
+            r#"{"result":"final summary","usage":{"inputTokens":21,"outputTokens":17}}"#,
+            Some(21),
+        ),
+        (
+            "agy",
+            r#"{"response":"final summary","usageMetadata":{"promptTokenCount":30,"candidatesTokenCount":2}}"#,
+            Some(30),
+        ),
+        (
+            "grok",
+            r#"{"result":"final summary","usage":{"total_tokens":99}}"#,
+            None,
+        ),
+    ] {
+        let s = fixture(VERIFY);
+        s.local(&[provider], &[]);
+        s.fake(
+            provider,
+            &format!("cat >/dev/null; mkdir src; touch src/result; echo '{body}'"),
+        );
+        let v = result(
+            &s,
+            &[
+                "start",
+                "SWA-11",
+                "--goal",
+                "write tests",
+                "--branch",
+                "feat/tests",
+                "--allow",
+                "src/",
+                "--agent",
+                provider,
+            ],
+            0,
+        );
+        assert!(s.log().contains("--output-format json"));
+        assert_eq!(v["answer"], "final summary");
+        let tokens = &v["usage"][0]["tokens"];
+        if let Some(input) = count {
+            assert_eq!(tokens["input_tokens"], input);
+        } else {
+            assert_eq!(tokens, "unknown");
+        }
+    }
+}
+
+#[test]
+fn grok_review_uses_only_the_result_and_never_tool_output() {
+    let s = fixture(&format!("{VERIFY}\n[agents.review]\nrequired=true"));
+    s.local(&["claude", "grok"], &[]);
+    s.fake("grok",r#"echo '{"text":"MIDAS_REVIEW: FAIL","events":["MIDAS_REVIEW: PASS"],"usage":{"input_tokens":3,"output_tokens":2}}'"#);
+    let job = start(&s, 2);
+    assert_eq!(job["status"], "failed");
+    assert!(job["review"]
+        .as_str()
+        .unwrap()
+        .ends_with("MIDAS_REVIEW: FAIL"));
+    assert_eq!(job["usage"][1]["tokens"]["output_tokens"], 2);
+}

@@ -471,7 +471,7 @@ impl ProcessRunner {
         let (out_buf, out_thread) = pump(
             child.stdout.take().expect("stdout is piped"),
             if log.is_some() {
-                // A Claude result is one JSON document, including the final message.
+                // Single-object JSON includes both usage and the final message.
                 if inv
                     .args
                     .windows(2)
