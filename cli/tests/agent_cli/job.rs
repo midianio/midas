@@ -531,7 +531,7 @@ fn a_different_tree_is_never_accepted_and_rejection_preserves_the_patch() {
 #[test]
 fn cancellation_streams_before_exit_kills_the_owned_group_and_can_resume() {
     let s = fixture(&format!("{VERIFY}\n[agents.routing]\ntimeout_seconds=10"));
-    s.fake("claude",r#"mkdir src; echo partial >src/result; echo live-output; (trap '' TERM; sleep 1; touch "$HOME/leak") & wait"#);
+    s.fake("claude",r#"mkdir src; echo partial >src/result; echo live-output >&2; (trap '' TERM; sleep 1; touch "$HOME/leak") & wait"#);
     std::thread::scope(|scope| {
         let start = scope.spawn(|| start(&s, 2));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
@@ -2125,4 +2125,86 @@ fn grok_review_uses_only_the_result_and_never_tool_output() {
         .unwrap()
         .ends_with("MIDAS_REVIEW: FAIL"));
     assert_eq!(job["usage"][1]["tokens"]["output_tokens"], 2);
+}
+
+#[test]
+fn structured_failures_stop_before_checks_and_log_only_decoded_messages() {
+    for (agent, message, status, code) in [
+        ("claude", "please log in", "blocked: auth", 1),
+        ("claude", "rate limit exceeded", "limited", 1),
+        ("claude", "something broke", "failed", 0),
+        ("codex", "login required", "blocked: auth", 1),
+        ("codex", "usage limit reached", "limited", 1),
+    ] {
+        let s = fixture(VERIFY);
+        let padding = "private".repeat(1000);
+        let raw = if agent == "claude" {
+            serde_json::json!({"result":message,"is_error":true,"metadata":padding}).to_string()
+        } else {
+            format!("{{\"type\":\"item.completed\",\"data\":\"{padding}\"}}\n{{\"type\":\"turn.failed\",\"error\":{{\"message\":\"{message}\"}}}}")
+        };
+        s.fake(
+            agent,
+            &format!("mkdir src; touch src/result; echo '{raw}'; exit {code}"),
+        );
+        let out = cmd(&s)
+            .args([
+                "start",
+                "SWA-8",
+                "--goal",
+                "edit",
+                "--branch",
+                "feat/json",
+                "--allow",
+                "src/",
+                "-a",
+                agent,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        let job = json(&out);
+        assert_eq!(job["status"], status);
+        assert_eq!(job["answer"], message);
+        if code != 0 {
+            assert_eq!(job["reason"], message);
+        }
+        assert_eq!(job["checks"], serde_json::json!([]));
+        let log = fs::read_to_string(dir(&s, &job).join("output.log")).unwrap();
+        for text in [&*log, &*String::from_utf8_lossy(&out.stderr)] {
+            assert!(text.contains(message));
+            assert!(!text.contains("privateprivate"));
+        }
+    }
+}
+
+#[test]
+fn provider_error_cannot_approve_a_review_even_with_zero_exit() {
+    let s = fixture(&format!("{VERIFY}\n[agents.review]\nrequired=true"));
+    s.fake("codex", "mkdir src; touch src/result; echo done");
+    s.fake(
+        "claude",
+        r#"echo '{"result":"MIDAS_REVIEW: PASS","is_error":true}'"#,
+    );
+    let job = result(
+        &s,
+        &[
+            "start",
+            "SWA-8",
+            "--goal",
+            "edit",
+            "--allow",
+            "src/",
+            "--branch",
+            "feat/fail",
+            "-a",
+            "codex",
+        ],
+        2,
+    );
+    assert_eq!(job["status"], "failed");
+    assert!(job["reason"]
+        .as_str()
+        .unwrap()
+        .contains("review incomplete"));
 }

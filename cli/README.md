@@ -372,7 +372,7 @@ Writing in the primary checkout is refused. `--permission` follows the [agent pr
 and base ceiling. Full access requires confirmation on every attempt (`--yes` without a TTY).
 
 The command stays in the foreground. It prints the job ID and progress on stderr and streams
-agent and verification output to `output.log`. In another terminal, use the printed ID for
+agent stderr and verification output to `output.log`. The decoded final answer follows at exit. In another terminal, use the printed ID for
 `J123` below. Logs show a snapshot of all attempts. Cancel requests go to the current supervisor.
 
 ```sh

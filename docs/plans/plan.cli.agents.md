@@ -399,7 +399,7 @@ examples and recovery steps. All seven commands support `--json`.
   incomplete because account deltas include unrelated work. Grok and agy advertise JSON in
   local help. Accept their final result, text or response fields and known numeric usage shapes,
   leaving tool messages out of approval decisions. Keep a bounded 4 MiB buffer for single
-  result objects and stream the full job log.
+  result objects and stream progress to the job log.
 - Only explicit `agent status --refresh` runs enabled Omarchy collectors with `--force` and
   a six-second deadline each. Use returned data for that display, warn on failure and fall back
   to the cache. Let Omarchy own its files so inspection never rewrites account data.
@@ -432,6 +432,12 @@ examples and recovery steps. All seven commands support `--json`.
   See the [CLI guide](../../cli/README.md#subscription-budget-and-backfill) for the unit examples.
 - Keep account switching out of this phase because collector windows identify providers and
   local plan labels do not reliably distinguish accounts.
+
+- Review #5, #6, #10 and #13. Validate the adapter flags and mark structured invocations
+  explicitly, including inside scopes. Stream stderr and verification output, then append the
+  decoded writer answer so provider metadata stays out of the log. Classify quota and sign-in
+  failures from the decoded message. A provider error stops both writers and reviewers even
+  on exit zero, since an error payload can contain a misleading approval line.
 
 ### Phase 6: tasks and claims
 

@@ -620,21 +620,22 @@ impl Run<'_> {
                 scratch: &self.attempt,
                 in_git: true,
             })?;
-            crate::agent::usage::enable(job.agent, &mut inv);
+            crate::agent::usage::enable(job.agent, &mut inv)?;
             for (path, data) in &inv.files {
                 fs::write(path, data)?;
             }
             let out = self.process(job, &inv, true)?;
-            let (answer, tokens) = crate::agent::usage::decode(job.agent, &inv, &out);
+            let (answer, tokens, failed) = crate::agent::usage::decode(job.agent, &inv, &out);
             job.usage.last_mut().unwrap().tokens = tokens;
             job.answer = answer.chars().take(16384).collect();
-            if inv.result_file.is_some() && !job.answer.is_empty() {
-                writeln!(self.log, "{}", job.answer)?;
+            if !answer.is_empty() {
+                writeln!(self.log, "{answer}")?;
+                self.ctx.out.info(&answer);
             }
-            if out.code() != 0 {
+            if out.code() != 0 || failed {
                 failure = Some(if out.timed_out {
                     (Status::Failed, "agent timed out".into())
-                } else if let Some(signal) = exec::limit_signal(&out.stdout, &out.stderr) {
+                } else if let Some(signal) = exec::limit_signal(&answer, &out.stderr) {
                     (
                         if exec::auth_signal(&signal) {
                             Status::Auth
@@ -643,6 +644,8 @@ impl Run<'_> {
                         },
                         signal,
                     )
+                } else if failed {
+                    (Status::Failed, "provider reported an error".into())
                 } else {
                     (
                         Status::Failed,
@@ -701,6 +704,7 @@ impl Run<'_> {
                     stdin: None,
                     files: vec![],
                     result_file: None,
+                    structured: false,
                 };
                 let out = self.process(job, &inv, profile.heavy)?;
                 job.checks.push(Check {
@@ -772,7 +776,7 @@ impl Run<'_> {
                 format!("reviewer {reviewer} lacks fresh backfill headroom"),
             ));
         }
-        review.members[0].enable_usage();
+        review.members[0].enable_usage()?;
         job.usage.push(super::CallUsage {
             attempt: job.attempt,
             agent: reviewer,

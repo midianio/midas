@@ -387,7 +387,7 @@ impl Runner for ProcessRunner {
 }
 
 impl ProcessRunner {
-    /// Jobs stream the full transcript and keep only bounded diagnostic tails in memory.
+    /// Stream progress and checks. Structured stdout is decoded separately.
     pub fn run_logged(
         &mut self,
         inv: &Invocation,
@@ -470,22 +470,15 @@ impl ProcessRunner {
         let stopped = Arc::new(AtomicBool::new(false));
         let (out_buf, out_thread) = pump(
             child.stdout.take().expect("stdout is piped"),
-            if log.is_some() {
-                // Single-object JSON includes both usage and the final message.
-                if inv
-                    .args
-                    .windows(2)
-                    .any(|a| a == ["--output-format", "json"])
-                {
-                    4 * 1024 * 1024
-                } else {
-                    STDERR_KEEP
-                }
+            if inv.structured {
+                4 * 1024 * 1024
+            } else if log.is_some() {
+                STDERR_KEEP
             } else {
                 usize::MAX
             },
-            log.as_ref().and(self.echo),
-            log.clone(),
+            log.as_ref().filter(|_| !inv.structured).and(self.echo),
+            log.clone().filter(|_| !inv.structured),
             stopped.clone(),
         );
         let (err_buf, err_thread) = pump(
@@ -1205,6 +1198,7 @@ mod tests {
             stdin: stdin.map(str::to_string),
             files: vec![],
             result_file: None,
+            structured: false,
         }
     }
 
@@ -1309,6 +1303,7 @@ mod tests {
             stdin: None,
             files: vec![],
             result_file: None,
+            structured: false,
         };
         let mut r = ProcessRunner {
             interrupted: Arc::new(AtomicBool::new(false)),

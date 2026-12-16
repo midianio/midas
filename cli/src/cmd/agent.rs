@@ -507,6 +507,7 @@ fn status(ctx: &Ctx, refresh: bool) -> CliResult {
                     stdin: None,
                     files: vec![],
                     result_file: None,
+                    structured: false,
                 },
                 &root,
                 &[],

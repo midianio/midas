@@ -38,6 +38,8 @@ pub struct RunSpec<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invocation {
     pub program: String,
+    /// Capture provider JSON privately until the final message is decoded.
+    pub structured: bool,
     pub args: Vec<String>,
     /// Piped to the child's stdin; `None` → stdin is closed (`/dev/null`), so a CLI that reads a
     /// non-TTY stdin can never hang on an inherited pipe.
@@ -163,6 +165,7 @@ pub fn build(spec: &RunSpec) -> std::io::Result<Invocation> {
     }
 
     Ok(Invocation {
+        structured: false,
         program: spec.agent.as_str().to_string(),
         args,
         stdin,

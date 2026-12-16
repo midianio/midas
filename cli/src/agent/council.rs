@@ -168,11 +168,12 @@ impl Member {
         })
     }
 
-    pub fn enable_usage(&mut self) {
-        super::usage::enable(self.agent, &mut self.invocation);
+    pub fn enable_usage(&mut self) -> Result<()> {
+        super::usage::enable(self.agent, &mut self.invocation)?;
         self.command = std::iter::once(self.invocation.program.clone())
             .chain(self.invocation.args.clone())
             .collect();
+        Ok(())
     }
 
     fn run(&mut self, run: &Run, prompt: String) {
@@ -209,8 +210,9 @@ impl Member {
         self.read_only_violation = run.changed();
         self.exit_code = Some(outcome.code());
         self.duration_ms = Some(outcome.duration_ms);
+        let mut failed = false;
         if run.step.is_some() {
-            (self.output, self.tokens) = super::usage::decode(self.agent, inv, &outcome);
+            (self.output, self.tokens, failed) = super::usage::decode(self.agent, inv, &outcome);
         } else {
             self.output = outcome.answer(inv);
         }
@@ -225,7 +227,7 @@ impl Member {
             "timeout"
         } else if outcome.interrupted {
             "interrupted"
-        } else if self.exit_code != Some(0) {
+        } else if failed || self.exit_code != Some(0) {
             "failed"
         } else if self.output.trim().is_empty() {
             "empty"

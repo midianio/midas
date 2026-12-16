@@ -36,6 +36,7 @@ fn control(args: &[&str]) -> Outcome {
                 .collect(),
             files: vec![],
             result_file: None,
+            structured: false,
             stdin: None,
         },
         Path::new("."),
@@ -176,6 +177,7 @@ impl Step {
             stdin: inv.stdin.clone(),
             files: vec![],
             result_file: None,
+            structured: inv.structured,
         };
         // A preview can remain in this scope after the command leader exits.
         // Handoff closes preview admission before stopping any residual scope.
