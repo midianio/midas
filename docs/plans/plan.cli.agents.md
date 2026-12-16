@@ -572,17 +572,19 @@ midas agent explain -p "Refactor the parser" --json
   and cutting at character boundaries. Tiny budgets under 26 tokens favor the goal.
   Count the rendered text, excluding JSON metadata and escaping.
 
-- Generate `attempt-N/context.md` after admission for the writer. Include it as untrusted
-  evidence after the complete JSON contract, replacing the previous large transcript excerpt.
-  Keep the full previous report on disk. Warn on unavailable context so hints cannot block
-  otherwise eligible work. Persist `--no-context` across backfill and resumes to prevent
-  inadvertently restoring material the caller chose to omit. Reviewers keep independent inputs.
+- Review #1, #2, #7 and #8. Always pass the previous stop reason, failed commands with
+  exit codes and writer answer on resume as untrusted evidence, bounded separately at
+  1,536 estimated tokens. Keep the full prior report on disk. Persist `--no-context` across
+  backfill and resumes for optional hints. Writer hints omit the goal and contract already
+  present in the JSON brief. Warn per unavailable section and continue if saving
+  `attempt-N/context.md` fails. Reviewers keep independent inputs.
 
 - `stats --by agent,category` reads machine-wide non-running jobs through a read-only
   connection without migrations or recovery. Attribute each job to its final writer and
   original goal category, classifying legacy goals on read. Count verification failures and
-  scope drift against each attempt’s writer, even when another writer finishes the job. For accepted jobs sum recorded
-  attempt durations and cumulative writer plus reviewer input/output once per job, then
+  scope drift against each attempt’s writer, even when another writer finishes the job.
+  For accepted jobs sum recorded attempt durations and cumulative writer plus reviewer
+  input/output once per job, then
   average over acceptances. Do not add cache subcounts twice. Return null without a denominator
   or for token averages with any unmetered acceptance, and show metered coverage.
 
@@ -599,6 +601,17 @@ midas agent explain -p "Refactor the parser" --json
 - Allocate separate shares to the goal and scope so long prose cannot hide allowed paths.
   An absent manifest is valid for a standalone preview. Jobs always have a pinned policy,
   so report an unreadable policy instead of silently assuming another stack or standard.
+
+- Review #9. Preserve explicit takeover after expiry. Refuse removal or dependency edits
+  while a supervisor holds the job lock. Check inside the write transaction without waiting.
+- Review #10. Exercise learned backfill, file and attempt limits, older checks, six-section
+  budgets, live task edits and read-only access during writes on schema versions 1–3.
+- Review #11 declined. The pinned toolchain passed `cargo fmt --check` on the unmodified
+  Phase 7 tree at `3aaee48`. No formatting-only correction was needed.
+- Review #12 declined. Treat the private state directory as trusted by its owner. SQLx 0.8
+  opens SQLite by pathname without an option for `SQLITE_OPEN_NOFOLLOW`. A separate file
+  check cannot make that open atomic. Keep the existing symlink rejection and accept the
+  remaining race with a process that can already replace the database in that directory.
 
 ## Ported, changed, dropped
 
