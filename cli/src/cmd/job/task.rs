@@ -264,7 +264,9 @@ pub fn run(ctx: &Ctx, cmd: Command) -> CliResult {
     let root = store::state_root(&env)?;
     let (mut store, key) = project(ctx, &env, &root)?;
     let detail = matches!(cmd, Command::Show { .. });
-    let result = store.rt.block_on(execute(&mut store.db, &key, cmd))?;
+    let result = store
+        .rt
+        .block_on(execute(&mut store.db, &store.root, &key, cmd))?;
     match result {
         Output::Removed(id) => ctx.out.data(&serde_json::json!({"removed":id}), |_| {
             format!("Removed task {id}")
@@ -303,7 +305,12 @@ enum Output {
     One(Box<Task>),
 }
 
-async fn execute(db: &mut SqliteConnection, key: &str, cmd: Command) -> Result<Output, CliError> {
+async fn execute(
+    db: &mut SqliteConnection,
+    root: &Path,
+    key: &str,
+    cmd: Command,
+) -> Result<Output, CliError> {
     // Never wait on brief file I/O with the database write lock held.
     let document = if let Command::Add(args) = &cmd {
         let brief = args.load().map_err(|e| CliError::usage(format!("{e:#}")))?;
@@ -316,6 +323,32 @@ async fn execute(db: &mut SqliteConnection, key: &str, cmd: Command) -> Result<O
         .begin_with(if read { "BEGIN" } else { "BEGIN IMMEDIATE" })
         .await
         .map_err(CliError::tool)?;
+    // Expiry allows explicit takeover. Do not let a graph edit silently
+    // displace a running supervisor between lease renewals. BEGIN IMMEDIATE
+    // prevents a new claim from publishing between this probe and the edit.
+    if let Command::Remove { id } | Command::BlockOn { id, .. } | Command::Unblock { id, .. } = &cmd
+    {
+        let job: Option<String> = sqlx::query_scalar(
+            "SELECT job_id FROM tasks WHERE project=? AND id=? AND status='open'
+             AND job_id IS NOT NULL",
+        )
+        .bind(key)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(CliError::tool)?;
+        if let Some(job) = job {
+            if !store::valid_job_id(&job) {
+                return Err(CliError::expected("invalid stored job id"));
+            }
+            let dir = root.join("jobs").join(&job);
+            if dir.try_exists()? && store::owner(&dir)?.is_none() {
+                return Err(CliError::expected(format!(
+                    "task still has a live job {job}"
+                )));
+            }
+        }
+    }
     let id = match &cmd {
         Command::Ready => None,
         Command::Show { id } => Some(*id),

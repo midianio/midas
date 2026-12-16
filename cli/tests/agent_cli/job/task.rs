@@ -412,6 +412,40 @@ fn task_job_heartbeats_and_manual_commands_cannot_bypass_its_supervisor() {
 }
 
 #[test]
+fn expired_live_job_survives_removal_and_dependency_edits() {
+    let s = waiting_job();
+    task(&s, &["add", "prerequisite"]);
+    task(&s, &["claim", "2", "--owner", "worker"]);
+    task(
+        &s,
+        &["close", "2", "--owner", "worker", "--generation", "1"],
+    );
+    task(&s, &["block-on", "1", "2"]);
+    task(&s, &["add", "other"]);
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| result(&s, &["start", "--task", "1", "-a", "codex"], 0));
+        wait_for_file(&s.home.join("started"));
+        for args in [
+            vec!["remove", "1"],
+            vec!["unblock", "1", "2"],
+            vec!["block-on", "1", "3"],
+        ] {
+            state_sql(&s, "UPDATE tasks SET expires_at=0 WHERE id=1");
+            command(&s)
+                .args(args)
+                .assert()
+                .code(2)
+                .stderr(predicate::str::contains("live job"));
+        }
+        write(&s.home, "finish", "");
+        assert_eq!(running.join().unwrap()["status"], "ready-for-review");
+        let task = task(&s, &["show", "1"]);
+        assert_eq!(task["blocked_by"], json!([2]));
+        assert_eq!(task["status"], "review");
+    });
+}
+
+#[test]
 fn replaced_job_cannot_publish_a_late_success_or_release_the_new_claim() {
     let s = waiting_job();
     std::thread::scope(|scope| {

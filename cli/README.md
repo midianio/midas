@@ -415,7 +415,9 @@ Substitute the returned task and job IDs. A task without allowed paths defaults 
 A scoped task uses the usual job policy. `--branch` and `--verify` can override the saved choices
 for that job. A start or resume claims in the same transaction that records the attempt. A job
 renews every five seconds for 60 seconds and retries database errors for up to one lease. Manual updates cannot change a job claim. On lease
-loss, the supervisor stops its own work and refuses a late success.
+loss, the supervisor stops its own work and refuses a late success. Expiry permits an explicit
+takeover. While the job still holds its owner lock, `remove`, `block-on` and `unblock` refuse
+to displace it even if a heartbeat is late.
 
 A verified job moves the task to `review`, keeping dependents blocked until human acceptance.
 `job accept` closes it. `job accept J123 --reject --reason "Missing test"` reopens it.

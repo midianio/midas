@@ -52,6 +52,10 @@ pub(in crate::cmd) fn state_root(env: &Env) -> Result<PathBuf> {
     Ok(existing.canonicalize()?.join(root.strip_prefix(existing)?))
 }
 
+pub(super) fn valid_job_id(id: &str) -> bool {
+    id.starts_with('J') && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 pub(in crate::cmd) fn owner(dir: &Path) -> Result<Option<File>> {
     ensure!(dir.symlink_metadata()?.is_dir(), "invalid job directory");
     let file = File::options()
@@ -320,10 +324,7 @@ impl Store {
             )?
             .with_context(|| format!("unknown job {id}"))?;
         let job: Job = serde_json::from_str(&doc)?;
-        ensure!(
-            job.id == id && id.starts_with('J') && id.bytes().all(|b| b.is_ascii_alphanumeric()),
-            "invalid stored job id"
-        );
+        ensure!(job.id == id && valid_job_id(id), "invalid stored job id");
         Ok(job)
     }
 
