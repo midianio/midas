@@ -127,3 +127,68 @@ fn context_keeps_prior_attempts_checks_and_only_the_final_human_outcome() {
     let other = context(&s, &["SWA-124", "--goal", "different"]);
     assert!(!other["text"].as_str().unwrap().contains(id));
 }
+
+#[test]
+fn job_context_is_evidence_separate_from_scope_and_an_opt_out_survives_resume() {
+    for (initial, later) in [(false, false), (false, true), (true, false)] {
+        let s = fixture("");
+        task(&s, &["add", "inspect carefully"]);
+        s.fake("codex", r#"cat > "$HOME/input"; test -e "$HOME/pass""#);
+        let mut args = vec!["start", "--task", "1", "-a", "codex"];
+        if initial {
+            args.push("--no-context");
+        }
+        let first = result(&s, &args, 2);
+        let id = first["id"].as_str().unwrap();
+        let input = || fs::read_to_string(s.home.join("input")).unwrap();
+        assert_eq!(input().contains("Local context"), !initial);
+        assert!(input().contains("allowed_paths"));
+        assert_eq!(
+            dir(&s, &first).join("attempt-1/context.md").exists(),
+            !initial
+        );
+        write(&s.home, "pass", "");
+        let mut resume = vec!["resume", id];
+        if later {
+            resume.push("--no-context");
+        }
+        let second = result(&s, &resume, 0);
+        let disabled = initial || later;
+        assert_eq!(second["no_context"], disabled);
+        assert_eq!(input().contains("Local context"), !disabled);
+        assert_eq!(input().contains("#1 · codex · failed"), !disabled);
+        assert!(!input().contains("#2 · codex"));
+        assert!(input().contains("inspect carefully"));
+        if !disabled {
+            let report = fs::read_to_string(dir(&s, &first).join("attempt-2/context.md")).unwrap();
+            assert!(report.len() <= 10000 && input().ends_with(&report));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn queued_context_opt_out_survives_dispatch() {
+    let s = fixture("");
+    usage_snapshot(&s, "codex", 1800, 0.25);
+    let item = result(
+        &s,
+        &[
+            "queue",
+            "add",
+            "SWA-1",
+            "--goal",
+            "inspect",
+            "-a",
+            "codex",
+            "--no-context",
+        ],
+        0,
+    );
+    assert_eq!(item["no_context"], true);
+    let job = result(&s, &["queue", "run-due"], 0);
+    assert_eq!(job["no_context"], true);
+    assert!(!fs::read_to_string(s.home.join("review"))
+        .unwrap()
+        .contains("Local context"));
+}

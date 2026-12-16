@@ -38,6 +38,9 @@ pub enum JobCmd {
         /// Snapshot inspected edits after a stopped writing attempt, retaining its original patch.
         #[arg(long)]
         adopt_changes: bool,
+        /// Omit generated context on this and subsequent attempts.
+        #[arg(long)]
+        no_context: bool,
     },
     /// Request cancellation of a live attempt and wait for its supervisor.
     Cancel { id: String },
@@ -112,6 +115,8 @@ struct CallUsage {
 
 #[derive(Serialize, Deserialize)]
 struct Job {
+    #[serde(default)]
+    no_context: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     task: Option<task::Link>,
     #[serde(default)]
@@ -246,7 +251,8 @@ pub fn run(ctx: &Ctx, cmd: JobCmd) -> CliResult {
             id,
             agent,
             adopt_changes,
-        } => return run::resume(ctx, &env, &mut store, &id, agent, adopt_changes),
+            no_context,
+        } => return run::resume(ctx, &env, &mut store, &id, agent, adopt_changes, no_context),
         JobCmd::Cancel { id } => return cancel(ctx, &mut store, &id),
         JobCmd::Accept {
             id,

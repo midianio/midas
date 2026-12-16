@@ -558,6 +558,12 @@ See the [task guide](../../cli/README.md#local-tasks-and-claims) for the CLI and
   and cutting at character boundaries. Tiny budgets under 26 tokens favor the goal.
   Count the rendered text, excluding JSON metadata and escaping.
 
+- Generate `attempt-N/context.md` after admission for the writer. Include it as untrusted
+  evidence after the complete JSON contract, replacing the previous large transcript excerpt.
+  Keep the full previous report on disk. Warn on unavailable context so hints cannot block
+  otherwise eligible work. Persist `--no-context` across backfill and resumes to prevent
+  inadvertently restoring material the caller chose to omit. Reviewers keep independent inputs.
+
 ## Ported, changed, dropped
 
 | air feature | In midas |

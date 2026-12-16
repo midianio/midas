@@ -32,6 +32,8 @@ pub enum Command {
 
 #[derive(Serialize, Deserialize)]
 struct Item {
+    #[serde(default)]
+    no_context: bool,
     brief: Brief,
     permission: Permission,
     agent: Option<AgentId>,
@@ -126,6 +128,7 @@ pub(super) fn run(ctx: &Ctx, env: &Env, root: PathBuf, cmd: Command) -> CliResul
                 .map_err(|e| CliError::usage(format!("{e:#}")))?;
             let prepared = jobs::prepare(ctx, env, &store.root, brief, Some(permission))?;
             let item = Item {
+                no_context: args.no_context,
                 brief: prepared.brief,
                 permission,
                 agent: args.agent,
@@ -294,7 +297,8 @@ fn dispatch(ctx: &Ctx, env: &Env, store: &mut Store, entry: Entry, skipped: &[Sk
             "queued work cannot request full permissions",
         ));
     }
-    let prep = jobs::prepare(ctx, env, &store.root, item.brief, Some(item.permission))?;
+    let mut prep = jobs::prepare(ctx, env, &store.root, item.brief, Some(item.permission))?;
+    prep.no_context = item.no_context;
     let now = quota::now_epoch();
     let settings = &prep.settings;
     let routing = &settings.shared.config.routing;
