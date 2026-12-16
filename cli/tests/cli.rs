@@ -4524,6 +4524,7 @@ fn job_inspection_uses_private_xdg_state_and_needs_no_checkout() {
         let mut c = midas();
         c.current_dir(tmp.path())
             .env_clear()
+            .env("PATH", offline_path())
             .env("HOME", tmp.path())
             .env("XDG_CONFIG_HOME", tmp.path().join("config"))
             .env("XDG_STATE_HOME", tmp.path().join("state"))
