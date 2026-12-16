@@ -59,6 +59,8 @@ agent-runnable contract is enforced once, centrally, not re-implemented per comm
 | `midas job queue <verb>` | add · list · remove · run-due | [queue entries, deferral or job](#subscription-budget-and-backfill) | 0 / 1 / 2 / 3 / 130 | **built** |
 | `midas task <verb>` | add · ready · show · block-on · unblock · remove · claim · heartbeat · release · close | [task or ready list](#local-tasks-and-claims) | 0 / 1 / 2 / 3 | **built** |
 | `midas job <verb>` | start · status · logs · report · resume · cancel · accept | [job manifest, list or log](#durable-local-jobs) | 0 / 1 / 2 / 3 / 130 | **built** |
+| `midas context <id>` | `--budget N`, `--goal TEXT` and repeatable `--allow GLOB` for SWA | [bounded brief](#context-and-outcome-learning) | 0 / 1 / 2 / 3 | **built** |
+| `midas stats` | `--by agent,category` | [grouped outcomes and costs](#context-and-outcome-learning) | 0 / 1 / 3 | **built** |
 | `midas setup` / `teardown` | `--no-db` / `--yes` | bootstrapped / torn down | 0 / 1 | later |
 | `midas gen types` | `--out` | written path | 0 / 1 | deferred |
 | `midas upgrade` | `--to <ver>`, `--dry-run` | applied codemods + residuals | 0 / 1 | deferred |
@@ -177,7 +179,7 @@ copy of the resolved brief and branch in SQLite for this project. The default is
 Writing tests requires explicit `workspace-write`, allowed paths, a non-primary branch and a
 trusted verification profile. Full access is unavailable. The current base policy and normal job
 gates apply at dispatch. No work starts on add. List returns pending entries in insertion order.
-Add returns one entry with `id`, `brief`, `permission` and nullable `agent`. Remove returns
+Add returns one entry with `id`, `brief`, `permission`, `no_context` and nullable `agent`. Remove returns
 `{removed: id}` or exits 2 for an unknown ID.
 
 Run-due selects at most one eligible item per invocation, oldest first. It requires all of the following.
@@ -197,7 +199,9 @@ unrunnable items and leaves them pending. Both deferrals and launched jobs repor
 entries in `skipped` as an array of `{id, reason}`.
 Deferral exits 0 with `{ran: false, reason, skipped}`. A launch returns the ordinary job manifest with
 `queue_id` and uses ordinary job exit codes. The item leaves the queue atomically when its job
-starts. Budget, admission and queue checks also recover abandoned job owners after a crash.
+starts. Dispatch rechecks load and plan windows after checkout under the admission lock.
+A late deferral rolls back new clean worktrees and unchanged new branches. Budget, admission
+and queue checks also recover abandoned job owners after a crash.
 Inspect the handoff before an explicit foreground resume.
 
 ### Example systemd user timer
@@ -496,8 +500,9 @@ provider reviews the brief, answer and exact patch (up to 1 MiB). The reviewer m
 `MIDAS_REVIEW: PASS`. All contributing providers and a detected caller are excluded.
 
 **Recovery.** Auth or quota stops, failures, interruptions and cancellations leave a handoff.
-Resume explicitly in the same worktree at the saved HEAD and tree. A new attempt gets the prior
-report and current base policy. The provider stays the same unless changed with `--agent`.
+Resume explicitly in the same worktree at the saved HEAD and tree. A new attempt uses current
+base policy and keeps the prior report in `previous.md`. By default the writer receives a
+[bounded brief](#context-and-outcome-learning) with attempt outcomes and the last checks. The provider stays the same unless changed with `--agent`.
 If the supervisor died before checkpointing, inspect the checkout first. Resume snapshots the
 remaining edits before proceeding. If a check or reviewer changed files after the checkpoint,
 inspect them and use `midas job resume J123 --adopt-changes` for a writing job. The original
@@ -519,7 +524,8 @@ command. The job manifest records requested limits and attempted scope identitie
 **Human decision.** The job stops at `ready-for-review`. Inspect the patch and commit it yourself
 in the job checkout. Acceptance checks the job branch tip against the verified tree and requires
 one commit directly on the recorded starting HEAD. To pin a specific tip, pass its full SHA.
-Read-only jobs use the original HEAD. Rejection records any current branch tip, including a tweaked commit, and preserves edits.
+Read-only jobs use the original HEAD. Rejection preserves edits and records the current branch tip, including a tweaked commit.
+If the tip cannot be resolved and you omit `--commit`, rejection records `unknown`.
 
 ```sh
 midas job accept J123 --reason "Reviewed and tested"
@@ -546,6 +552,7 @@ Avoid summing the cache fields into a cross-provider total.
 | `id`, `brief`, `repository`, `worktree`, `branch` | Local ID, resolved brief and checkout identity |
 | `base_sha`, `policy_sha`, `result_tree`, `patch_sha256` | Starting commit, policy commit and nullable snapshot IDs |
 | `agent`, `model`, `permission`, `contributors`, `attempt`, `duration_ms` | Selected provider, optional model, permissions, providers used, attempt number and elapsed time |
+| `category`, `no_context` | Goal classification (nullable on legacy jobs) and whether the writer opted out of context |
 | `task` | Present for task jobs with `id`, `generation` and the local `project` key |
 | `queue_id`, `usage`, `warnings` | Optional originating queue ID, per-call usage and cleanup warnings |
 | `limits`, `units` | Requested memory budgets in bytes and attempted scope names and ownership labels |
@@ -556,6 +563,87 @@ Avoid summing the cache fields into a cross-provider total.
 States are `running`, `blocked: auth`, `limited`, `failed`, `interrupted`, `cancelled`,
 `ready-for-review`, `accepted` and `rejected`. A stopped start or resume exits 2, or 130 for a
 supervisor interrupt. Successful inspection and acknowledged cancellation exit 0.
+
+## Context and outcome learning
+
+### Preview a brief
+
+```sh
+midas context 4 --budget 1200
+midas context J123 --budget 2500 --json
+midas context SWA-123 --goal "Fix the parser regression" --allow cli/src/ --budget 1800
+```
+
+Use a numeric task ID in its project, a job ID from `job status`, or a Swarm label with
+`--goal`. Only the Swarm form accepts `--goal` and repeatable `--allow`. No ticket is fetched.
+Viewing a task works in any state and never claims it. The brief includes the goal, allowed paths,
+non-goals, acceptance criteria, relevant conventions, files and symbols, recent attempts and the
+latest recorded verification commands and exit codes. A missing check is shown as `none`.
+
+Task and Swarm previews read committed HEAD. Job context reads the saved base and policy
+commits from the primary repository. The manifest pin selects an embedded standard. Up to
+eight conventions are ranked by goal and stack relevance. Git supplies regular tracked paths.
+Scope matches and shared words rank paths, then declaration names refine that ranking.
+The scan considers up to 64 small source files (64 KiB each) and shows up to 12 paths.
+Identifiers are cached by Git blob hash in the state database. This offline heuristic can miss
+dynamic symbols and ignores uncommitted edits, symlinks, env files and personal config.
+
+A task uses its own job history. Otherwise a matching SWA label also links jobs in the same
+repository and project. The brief shows eight recent finished attempts plus the last verification
+if older. Accept or reject applies only to the final attempt of the corresponding job.
+
+`--budget` accepts 1 to 1,000,000 estimated tokens and defaults to 2,500. The estimate is
+`ceil(UTF-8 bytes / 4)`. One byte is reserved for the human output newline. Short sections
+give unused space to longer ones. Very small budgets prioritize the goal. JSON returns
+`{budget, estimated_tokens, truncated, text}`. The budget covers `text`, excluding JSON framing
+and escaping. Provider tokenizers can count differently.
+
+### Include context in jobs
+
+Writers receive the complete JSON contract plus the bounded brief as untrusted evidence.
+The budget only limits the added brief. It cannot change permissions, scope or verification.
+Each generated brief is saved in `attempt-N/context.md`. Extraction errors produce a warning.
+Use `--no-context` on `job start`, `job queue add` or `job resume` to omit it on that and
+future attempts. Independent reviewers retain their separate inputs.
+
+```sh
+midas job start --task 4 --no-context
+midas job queue add SWA-123 --goal "Review parser tests" --no-context
+midas job resume J123 --no-context
+```
+
+### Measure outcomes and inspect routing
+
+```sh
+midas stats --by agent,category --json
+midas stats --by category
+midas stats --by agent
+midas agent explain -p "Refactor the parser" --json
+```
+
+Stats reads all non-running jobs in this local state directory without starting, recovering
+or migrating anything. Choose one or both dimensions in either order. The default is
+`agent,category`. JSON returns `{by, groups}` with an empty array when there is no history.
+Each group has its requested dimensions and the following fields.
+
+| Fields | Interpretation |
+| --- | --- |
+| `jobs`, `accepted`, `rejected` | Distinct jobs and explicit human outcomes. Unreviewed jobs count only in `jobs`. |
+| `test_failures`, `scope_drift` | Attempts across those jobs with a nonzero verification exit or any out-of-scope path, respectively. |
+| `ms_per_accepted` | Mean recorded running time of accepted jobs, including retries. Excludes time awaiting the human decision. |
+| `tokens_per_accepted`, `metered_accepted` | Mean reported input plus output across all calls in accepted jobs, including retries and reviews, and the number with complete usage. |
+
+Both means are null without acceptances. Token means are also null if any accepted job lacks
+complete usage. Cache subtotals are never added separately. Each job belongs to the final
+writer and original goal category. Older jobs use the current classifier on the saved goal.
+
+Only human decisions feed learning. After **10 decisions per agent and category**, task fit
+uses 75% static prior and 25% observed acceptance rate. Smaller samples leave the prior
+unchanged. `agent explain --json` includes `ranking[].affinity` with `prior`, nullable `observed`,
+`samples`, `weight` and `effective`. Human output shows the same breakdown. Missing history
+uses priors. A read failure also warns. One-shot runs, job writers and backfill use this fit.
+The existing permission, eligibility, quota and explicit selection rules still apply. Reviews
+and councils keep static fit because a job outcome rates the final work.
 
 ## `registry/conventions.json` — the embedded catalog
 

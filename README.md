@@ -28,7 +28,7 @@ code** (the midian Rust backend + Svelte frontend, and the `midflow` release CLI
 | `standards/process.md` | L4 — setup, CI, the midflow release flow, testing, migrations *(Phase 0)*. |
 | `standards/agents.md` | L5 — the AI/agent playbook (delivery + the semantic-review contract). |
 | `standards/playbooks/go-to-rust.md` | The reusable Go→Rust migration method *(prayer re-runs it; Phase 0)*. |
-| `cli/` | The one-stop `midas` binary — built: `flow`/`check`/`drift`/`sync`/`doctor`/`touch`/`dev`/`migrate`/`agent` on its internal `core` contract kernel (`cli/src/core/`) *(blueprint in `cli/README.md`, live status in `BUILD.md`)*. |
+| `cli/` | The one-stop `midas` binary — built: `flow`/`check`/`drift`/`sync`/`doctor`/`touch`/`dev`/`migrate`/`agent`/`job`/`budget`/`task`/`context`/`stats` on its internal `core` contract kernel (`cli/src/core/`) *(blueprint in `cli/README.md`, live status in `BUILD.md`)*. |
 | `templates/` | Runnable project skeletons embedded into the binary *(`rust-service` + `svelte-app` built & verified)*. |
 | `packages/` | Home for **graduated** shared seams — empty for now; behavioral seams start vendored-with-provenance in each consumer *(→ Phase 3 to graduate)*. |
 | `registry/` | Machine-readable convention catalog (`conventions.json`), embedded in the binary *(built; codemods later)*. |
@@ -64,15 +64,23 @@ midas job start ../brief.json --branch fix/parser  # local foreground job, stops
 midas job status --json         # inspect jobs across checkouts
 midas task add "Check parser behavior" --swa SWA-123  # coordinate agent sub-work for a Swarm ticket
 midas task ready --json         # list unblocked work without a live claim
-midas job start --task 1        # use the numeric ID returned by task add
+midas context 1 --budget 1200   # preview the saved task using committed files
+midas context SWA-123 --goal "Check parser behavior" --budget 2500 --json
+midas job start --task 1        # include context by default, or pass --no-context
+midas context J123              # use the job ID from job status
+midas stats --by agent,category --json  # human outcomes, costs, failed checks and drift
+midas budget                    # plan windows, reservations and available headroom
+midas job queue list            # pending local backfill
 midas upgrade                   # carry the project to a newer standard version via codemods — deferred
 ```
 
 Claude uses `--permission-mode auto` for `workspace-write`. Claude and Codex default to premium
 with a 15% reserve. See the [agent profiles](cli/README.md#agent-permission-profiles) and
 [read-only council and review guide](cli/README.md#read-only-councils-and-reviews).
-The [task guide](cli/README.md#local-tasks-and-claims) covers dependencies and leased claims.
+Linear Swarm owns the human backlog. The [task guide](cli/README.md#local-tasks-and-claims) covers dependencies and leased claims.
 The [job guide](cli/README.md#durable-local-jobs) covers briefs, verification and exact-commit acceptance.
+[Context and outcome learning](cli/README.md#context-and-outcome-learning) explains the offline
+brief, token estimate and how human decisions affect `agent explain`.
 
 Each project carries a `midas.toml` lockfile pinning its `midas` version (which governs the CLI, the
 embedded rules, **and** the shared-package versions — one git tag), declaring per-layer stack state,

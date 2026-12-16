@@ -7,13 +7,14 @@ owner: matt
 
 # Plan: fold air (ai-router) into midas
 
-`air` is Matt's personal Python router (~4,100 lines) that sends coding prompts to the agent CLIs he
-subscribes to: claude, codex, grok, and agy (Gemini). Decision: air does not stay a separate tool.
-Everything it does moves into midas, and the bugs a four-model review verified get fixed on the
-way in. This plan also takes in the midas-native job, task, and context design from the Astra
-review.
+`air` is Matt's Python router for Claude, Codex, Grok and agy (Gemini). This build brings
+headless routing and councils into midas and adds local execution, verification, resource
+limits, task coordination, context and outcome learning. The port table below records the
+features intentionally dropped or deferred after the four-model review.
 
-Phases 1 to 6 are built. Phase 7 is planned here.
+**All seven phases are built on the feature branch.** Review, release, consumer upgrades
+and retiring air are still pending. The installed CLI and personal tools are unchanged.
+See the [CLI reference](../../cli/README.md) for flags, JSON fields and recovery procedures.
 
 ## What midas owns after this
 
@@ -25,7 +26,7 @@ Phases 1 to 6 are built. Phase 7 is planned here.
 | Resources | jobs as systemd user units in `midas.slice`; heavy-step queue; idle previews | 4, built |
 | Subscription budget | `midas budget`, `midas job queue` (backfill) | 5, built |
 | Tasks and claims | `midas task add · ready · show · block-on · unblock · remove · claim · heartbeat · release · close` | 6, built |
-| Context and learning | `midas context`, `midas stats` | 7 |
+| Context and learning | `midas context`, `midas stats` | 7, built |
 
 midas never pushes, opens a pull request, or merges for an agent. A run ends with changes left in
 the working tree (Phase 1) or a job that stops at "ready for review" (Phase 3).
@@ -150,7 +151,7 @@ the prompt, JSON manifest, per-call inputs, answers and stderr tails. From Phase
 
 ```text
 ~/.local/state/midas/
-  state.sqlite3            jobs, attempts, events, artifacts, outcomes, backfill, provider call times, tasks and dependencies
+  state.sqlite3            jobs, attempts, events, artifacts, outcomes, backfill, provider call times, tasks, dependencies, project aliases and blob facts
   jobs/<job-id>/
     manifest.json          agent, model, permission, base sha, worktree
     brief.json             goal, allowed paths, non-goals, acceptance, verification
@@ -162,6 +163,8 @@ the prompt, JSON manifest, per-call inputs, answers and stderr tails. From Phase
     outcome.json           accepted or rejected, and why
     handoff.md             latest stopped attempt, until ready
     attempt-<n>/           preserved patch, handoff and optional review evidence
+      context.md           exact added writer context when generated
+      previous.md          preceding attempt report on resume
 ```
 
 Job results live outside the worktree, so removing a worktree cannot lose them. SQLite is the
@@ -180,8 +183,12 @@ local authority; the JSONL files are an export. No midas daemon runs when idle.
 - `midas agent config check`: validates both files and shows what is in effect. Exit 2 on error.
 - All four support `--json`.
 
-Routing is air's engine: task classification, then task fit + quota headroom + burn-rate pacing +
-preference, weighted by strategy. Pacing already rewards unused quota that is about to reset.
+#### Decisions
+
+- Classify locally and combine task fit, quota headroom, pacing and personal preference
+  using strategy weights. Pacing rewards unused quota near reset. Phase 7 adjusts only fit.
+- Enforce base policy in adapter flags. Refuse unsafe fallback after mutation, interruption
+  or timeout. Keep routing explanations free of provider calls so inspection spends no quota.
 
 ### Phase 2: councils and reviews (read-only, built)
 
@@ -270,7 +277,7 @@ examples and recovery steps. All seven commands support `--json`.
   findings. Keep the review under its attempt so council pruning cannot erase job evidence.
 - Resume only stopped jobs. Verify the saved repository, branch, HEAD and checkpoint, then load
   current trunk policy and request full confirmation again if needed. Preserve each attempt and
-  provide its report to the next. A missing checkpoint after a crash is captured on explicit resume.
+  save its report for the next. Phase 7 supplies a bounded summary to the writer. A missing checkpoint after a crash is captured on explicit resume.
   Keep the provider unless `--agent` changes it and exclude all contributors from the review gate.
 - Cancel via a per-attempt request observed by the owning supervisor. Only that process signals
   its own child groups, so cancellation cannot hit a recycled PID or a later attempt.
@@ -530,13 +537,19 @@ See the [task guide](../../cli/README.md#local-tasks-and-claims) for the CLI and
   forward even for listings. Advise upgrading midas on unsupported versions. Released 0.10
   does not open this DB, and previously built development binaries cannot gain this diagnostic.
 
-### Phase 7: context and outcome learning
+### Phase 7: context and outcome learning (built)
 
-- `midas context <task> --budget <tokens>`: a bounded brief with the goal, allowed paths,
-  applicable conventions, relevant files, previous attempts, and last verification results. Facts
-  are cached against git blob hashes.
-- `midas stats --by agent,category`: accepted jobs, time and tokens per accepted result, test
-  failures, scope drift. Task affinities become data-driven instead of hardcoded.
+See [context and outcome learning](../../cli/README.md#context-and-outcome-learning) for
+budget semantics, job integration and metric definitions.
+
+```sh
+midas context 4 --budget 1200
+midas context J123 --budget 2500 --json
+midas context SWA-123 --goal "Refactor the parser" --allow cli/src/
+midas job start --task 4 --no-context
+midas stats --by agent,category --json
+midas agent explain -p "Refactor the parser" --json
+```
 
 #### Decisions
 
@@ -590,7 +603,7 @@ See the [task guide](../../cli/README.md#local-tasks-and-claims) for the CLI and
 | air feature | In midas |
 | --- | --- |
 | Strategies, classification, pacing, `--explain --json`, `--second-opinion`, `--exclude` | Ported (Phase 1) |
-| Usage files from Omarchy | Ported, read-only. midas does not run collectors yet |
+| Usage files from Omarchy | Read cached snapshots by default. Only `agent status --refresh` runs collectors |
 | Headless `-p` with fallback | Ported with the narrow fallback rules above |
 | Recursion guard | Ported as `MIDAS_AGENT_DEPTH`; also honors `AI_ROUTER_DEPTH` |
 | `auto_permissions` (bypass by default) | Replaced by permission profiles |
@@ -631,17 +644,23 @@ Phase 2 covers exit codes, synthesis size, skill shadowing and bounded paralleli
 
 - Is optional `--swa` right for offline job breakdown, or should every local graph require a
   Swarm ticket? Swarm remains the only human backlog either way.
+- Should the job history and blob cache gain a retention period? Both currently persist
+  locally, including rejected outcomes and the evidence needed for resume.
+- After collecting real verdicts, should fit remain machine-wide or be split by repository
+  or model? Separate samples would take longer to reach the ten-decision minimum.
 
 ## Retiring air
 
-1. **Now.** `midas agent run -p` covers `air -p`. Both guards honor each other's depth variable.
-2. **After the Phase 2 release.** `midas agent council` and `review` cover `air /code-review` and `air
-   council`. Update the global agent instructions to call midas, and make `~/.local/bin/air` a
-   shim that prints the midas equivalent.
-3. **After Phase 3.** Remove the shim and archive `~/Projects/ai-router`. Nothing reads
-   `~/.config/ai-router/` or `~/.local/state/ai-router/` after that.
+Pending a separate release and Matt's approval. The new commands cover headless runs,
+reviews and councils. Both tools honor the recursion guard. No shim or machine migration
+is part of this build.
 
-## Known limits of Phase 1
+1. After release, verify installed adapters and plan data on the target desktop.
+2. Update the global agent instructions, then use a temporary `air` shim pointing users to
+   the equivalent midas commands.
+3. After confirming the cutover, retire the shim and archive the Python router.
+
+## Known limits
 
 - agy is excluded from read-only runs. Its headless plan and sandbox modes do not reliably enforce read-only access.
 - A rate-limit phrase printed by a test at the very end of an agent's error output could still
@@ -649,3 +668,18 @@ Phase 2 covers exit codes, synthesis size, skill shadowing and bounded paralleli
 - In a repo with no `origin/HEAD` and no separate primary checkout, the trunk name comes from the
   working tree.
 - The process-group kill is Unix. On Windows the tree is killed with `taskkill /T /F`.
+
+- Agent flags and tree fingerprints are backstops. Trusted verification commands can execute
+  branch code. Process groups alone cannot contain detached descendants. Real systemd testing
+  requires an isolated user manager and remains opt-in.
+- Backfill relies on Linux memory and load data, collector snapshots and fixed percentage
+  estimates. Interactive usage and provider accounting can differ. A failed rollback leaves
+  a warning when the checkout is dirty or the branch tip has changed.
+- Claims, sibling aliases and the queue are local to one state directory. No distributed
+  locking or Linear updates occur. Keep sibling paths current and upgrade DB clients together.
+- Context needs local Git objects and an embedded standard. It scans a bounded shortlist,
+  misses some declarations and ignores working changes. A byte estimate cannot predict exact
+  provider tokenization. No external index, remote fetch or provider call fills those gaps.
+- Timing covers recorded attempt work. Abrupt death can leave an incomplete duration.
+  Unreported tokens stay unknown. Learning reflects selected human decisions, including
+  contributions from earlier writers, and gives no causal estimate of model quality.
