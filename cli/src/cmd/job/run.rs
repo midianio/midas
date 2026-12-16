@@ -59,8 +59,9 @@ pub struct Options {
 }
 
 pub(super) fn swa(s: &str) -> bool {
-    s.strip_prefix("SWA-")
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+    s.strip_prefix("SWA-").is_some_and(|n| {
+        !n.is_empty() && !n.starts_with('0') && n.bytes().all(|c| c.is_ascii_digit())
+    })
 }
 
 impl Brief {
@@ -992,7 +993,7 @@ pub(super) fn resume(
         return Err(CliError::expected("only stopped or failed jobs may resume"));
     }
     if let Some(link) = &job.task {
-        link.ready(store)?;
+        job.brief.swa = link.ready(store)?.swa;
     }
     let _checkout = lock(&store.root, &job.worktree)?;
     workspace::validate(&job).map_err(expected)?;

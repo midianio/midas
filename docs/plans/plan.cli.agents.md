@@ -25,7 +25,7 @@ See the [CLI reference](../../cli/README.md) for flags, JSON fields and recovery
 | Durable jobs | `midas job start · status · logs · report · resume · cancel · accept` | 3, built |
 | Resources | jobs as systemd user units in `midas.slice`; heavy-step queue; idle previews | 4, built |
 | Subscription budget | `midas budget`, `midas job queue` (backfill) | 5, built |
-| Tasks and claims | `midas task add · ready · show · block-on · unblock · remove · claim · heartbeat · release · close` | 6, built |
+| Tasks and claims | `midas task add · link · unlinked · ready · show · block-on · unblock · remove · claim · heartbeat · release · close` | 6, built |
 | Context and learning | `midas context`, `midas stats` | 7, built |
 
 midas never pushes, opens a pull request, or merges for an agent. A run ends with changes left in
@@ -476,7 +476,7 @@ See the [task guide](../../cli/README.md#local-tasks-and-claims) for the CLI and
 - `midas task ready --json`: open tasks with no unresolved blocker and no live claim.
 - Claims are one SQLite transaction with a lease, a heartbeat, and a generation number, so a
   crashed worker's task comes back and a late result from a replaced worker is rejected.
-- Linear Swarm owns the human backlog. Local tasks coordinate agent sub-work for a ticket or job.
+- Linear Swarm owns the human backlog. Local tasks coordinate agent sub-work for a ticket.
 
 #### Decisions
 
@@ -484,7 +484,13 @@ See the [task guide](../../cli/README.md#local-tasks-and-claims) for the CLI and
   alongside the task so work can run offline. One transaction can coordinate claims and jobs
   without touching the checkout or synchronizing a second backlog. Linked worktrees share one
   project key per relative project directory.
-- Use numeric IDs and optional offline SWA labels. Accept goal text or a strict JSON brief,
+- Matt, 2026-12-16. Require an explicit offline `--swa SWA-123` for every task so each unit
+  of work traces to the human backlog. JSON labels must agree. The only task insert is
+  `task add`. Standalone jobs, queue snapshots and context previews create no task rows.
+  Preserve older tasks and flag missing or invalid labels in `unlinked`, `show` and `ready`.
+  Permit repair with `link` on open, unclaimed work so dependencies and IDs survive. Check
+  the label before job setup and inside every claim transaction, including resume.
+- Use numeric IDs. Accept goal text or a strict JSON brief,
   with repeatable `--blocked-by` and a later `block-on`. Only change edges on open unclaimed
   tasks so the worker's prerequisites stay stable. Serialize recursive cycle checks and writes
   with BEGIN IMMEDIATE, including all edges on add. Repeated edges are harmless.
@@ -524,8 +530,7 @@ See the [task guide](../../cli/README.md#local-tasks-and-claims) for the CLI and
   and unchanged new ref on failure. Preserve reused branches and published work even if
   exporting the manifest fails. This keeps slow hooks out of the global lock.
 
-- Review #5, #7 and #11. Keep offline agent coordination with an optional SWA link so a
-  job can be subdivided without network access. Show invalid briefs with a reason, refuse
+- Review #5, #7 and #11. Keep coordination offline. Show invalid briefs with a reason, refuse
   claims and allow removal. `unblock ID BLOCKER` removes one edge. `remove ID` abandons open
   unclaimed work only after dependents are disconnected explicitly, so nothing becomes
   complete by accident. Index blocker lookups for that guard.
@@ -657,8 +662,6 @@ Phase 2 covers exit codes, synthesis size, skill shadowing and bounded paralleli
 
 ## Open questions for Matt
 
-- Is optional `--swa` right for offline job breakdown, or should every local graph require a
-  Swarm ticket? Swarm remains the only human backlog either way.
 - Should job history gain a retention period? Rejected outcomes and the evidence needed
   for resume persist locally. The blob cache has a separate entry cap.
 - After collecting real verdicts, should fit remain machine-wide or be split by repository

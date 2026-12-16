@@ -13,6 +13,14 @@ use std::path::{Path, PathBuf};
 pub enum Command {
     /// Save an offline goal or a full JSON job brief.
     Add(Add),
+    /// Attach a missing or invalid Swarm label to an open, unclaimed task.
+    Link {
+        id: i64,
+        #[arg(long)]
+        swa: String,
+    },
+    /// List legacy tasks that need a Swarm label, including blocked tasks.
+    Unlinked,
     /// List open tasks with no unresolved blockers or live claim, oldest first.
     Ready,
     /// Inspect a task and its dependencies, lease and generation.
@@ -49,7 +57,7 @@ pub struct Add {
     /// Path to a JSON job brief.
     #[arg(long,conflicts_with_all=["goal","allow","branch","verify"])]
     brief: Option<PathBuf>,
-    /// Optional offline SWA-123 label.
+    /// Required offline label, e.g. --swa SWA-123, even with --brief.
     #[arg(long)]
     swa: Option<String>,
     /// Allowed path glob for a writing job (repeatable).
@@ -79,6 +87,11 @@ pub struct Token {
 
 impl Add {
     fn load(&self) -> Result<Brief> {
+        let label = self
+            .swa
+            .as_deref()
+            .context("task add requires --swa SWA-123")?;
+        ensure!(super::run::swa(label), "expected --swa SWA-123");
         let mut brief = match &self.brief {
             Some(path) => serde_json::from_slice(
                 &std::fs::read(path).with_context(|| format!("read brief {}", path.display()))?,
@@ -93,13 +106,11 @@ impl Add {
                 swa: None,
             },
         };
-        if let Some(label) = &self.swa {
-            ensure!(
-                brief.swa.as_ref().is_none_or(|s| s == label),
-                "conflicting SWA labels"
-            );
-            brief.swa = Some(label.clone());
-        }
+        ensure!(
+            brief.swa.as_deref().is_none_or(|s| s == label),
+            "conflicting SWA labels in --brief and --swa"
+        );
+        brief.swa = Some(label.to_owned());
         brief.validate()?;
         Ok(brief)
     }
@@ -131,7 +142,9 @@ impl Task {
             );
         };
         let mut line = format!("{} · {} · {}", self.id, self.status, brief.goal);
-        if let Some(swa) = &brief.swa {
+        if let Some(reason) = &self.reason {
+            line.push_str(&format!(" · {reason}"));
+        } else if let Some(swa) = &brief.swa {
             line.push_str(&format!(" · {swa}"));
         }
         if !self.blocked_by.is_empty() {
@@ -258,11 +271,15 @@ async fn resolve_project(
 
 pub fn run(ctx: &Ctx, cmd: Command) -> CliResult {
     let env = Env::from_process();
-    if !matches!(cmd, Command::Ready | Command::Show { .. }) {
+    if !matches!(
+        cmd,
+        Command::Ready | Command::Unlinked | Command::Show { .. }
+    ) {
         exec::nested_guard(&env, false).map_err(CliError::expected)?;
     }
     let root = store::state_root(&env)?;
     let (mut store, key) = project(ctx, &env, &root)?;
+    let unlinked = matches!(cmd, Command::Unlinked);
     let detail = matches!(cmd, Command::Show { .. });
     let result = store
         .rt
@@ -271,9 +288,14 @@ pub fn run(ctx: &Ctx, cmd: Command) -> CliResult {
         Output::Removed(id) => ctx.out.data(&serde_json::json!({"removed":id}), |_| {
             format!("Removed task {id}")
         }),
-        Output::Ready(tasks) => ctx.out.data(&tasks, |_| {
+        Output::List(tasks) => ctx.out.data(&tasks, |_| {
             if tasks.is_empty() {
-                "No ready tasks.".into()
+                if unlinked {
+                    "No unlinked tasks."
+                } else {
+                    "No ready tasks."
+                }
+                .into()
             } else {
                 tasks.iter().map(Task::line).collect::<Vec<_>>().join("\n")
             }
@@ -301,7 +323,7 @@ pub fn run(ctx: &Ctx, cmd: Command) -> CliResult {
 
 enum Output {
     Removed(i64),
-    Ready(Vec<Task>),
+    List(Vec<Task>),
     One(Box<Task>),
 }
 
@@ -318,7 +340,10 @@ async fn execute(
     } else {
         None
     };
-    let read = matches!(cmd, Command::Ready | Command::Show { .. });
+    let read = matches!(
+        cmd,
+        Command::Ready | Command::Unlinked | Command::Show { .. }
+    );
     let mut tx = db
         .begin_with(if read { "BEGIN" } else { "BEGIN IMMEDIATE" })
         .await
@@ -326,7 +351,10 @@ async fn execute(
     // Expiry allows explicit takeover. Do not let a graph edit silently
     // displace a running supervisor between lease renewals. BEGIN IMMEDIATE
     // prevents a new claim from publishing between this probe and the edit.
-    if let Command::Remove { id } | Command::BlockOn { id, .. } | Command::Unblock { id, .. } = &cmd
+    if let Command::Link { id, .. }
+    | Command::Remove { id }
+    | Command::BlockOn { id, .. }
+    | Command::Unblock { id, .. } = &cmd
     {
         let job: Option<String> = sqlx::query_scalar(
             "SELECT job_id FROM tasks WHERE project=? AND id=? AND status='open'
@@ -350,7 +378,40 @@ async fn execute(
         }
     }
     let id = match &cmd {
-        Command::Ready => None,
+        Command::Ready | Command::Unlinked => None,
+        Command::Link { id, swa } => {
+            if !super::run::swa(swa) {
+                return Err(CliError::usage("expected --swa SWA-123"));
+            }
+            let doc: String = sqlx::query_scalar(
+                "SELECT brief FROM tasks WHERE project=? AND id=? AND status='open'
+                 AND (expires_at IS NULL OR expires_at<=unixepoch())",
+            )
+            .bind(key)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(CliError::tool)?
+            .ok_or_else(|| CliError::expected("need an open unclaimed task in this project"))?;
+            let mut brief: Brief = serde_json::from_str(&doc)
+                .map_err(|e| CliError::expected(format!("invalid task brief: {e}")))?;
+            if linked(&brief) {
+                return Err(CliError::expected("task already has a valid SWA link"));
+            }
+            brief.swa = Some(swa.clone());
+            brief.validate().map_err(expected)?;
+            // Fence any expired claim just as a dependency edit does.
+            sqlx::query(
+                "UPDATE tasks SET brief=json_set(brief,'$.swa',?), owner=NULL, job_id=NULL,
+                         expires_at=NULL, lease_seconds=NULL WHERE id=?",
+            )
+            .bind(swa)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(CliError::tool)?;
+            Some(*id)
+        }
         Command::Show { id } => Some(*id),
         Command::Add(args) => {
             let id = sqlx::query("INSERT INTO tasks(project,brief) VALUES(?,?)")
@@ -439,14 +500,13 @@ async fn execute(
             Some(token.id)
         }
     };
-    let mut tasks = select(&mut tx, key, id).await?;
-    if matches!(cmd, Command::Claim { .. }) {
-        if let Some(reason) = tasks.first().and_then(|t| t.reason.as_ref()) {
-            return Err(CliError::expected(reason));
-        }
+    let unlinked = matches!(cmd, Command::Unlinked);
+    let mut tasks = select(&mut tx, key, id, unlinked).await?;
+    if unlinked {
+        tasks.retain(|task| task.brief.as_ref().is_some_and(|b| !linked(b)));
     }
     let output = match id {
-        None => Output::Ready(tasks),
+        None => Output::List(tasks),
         Some(id) => Output::One(Box::new(
             tasks
                 .pop()
@@ -457,15 +517,29 @@ async fn execute(
     Ok(output)
 }
 
-async fn select(db: &mut SqliteConnection, key: &str, id: Option<i64>) -> Result<Vec<Task>> {
+fn linked(brief: &Brief) -> bool {
+    brief.swa.as_deref().is_some_and(super::run::swa)
+}
+
+fn needs_link(id: i64) -> String {
+    format!("needs a SWA link (midas task link {id} --swa SWA-123)")
+}
+
+async fn select(
+    db: &mut SqliteConnection,
+    key: &str,
+    id: Option<i64>,
+    all: bool,
+) -> Result<Vec<Task>> {
     let rows = sqlx::query(
         "SELECT t.*, t.expires_at>unixepoch() AS live,
             (SELECT json_group_array(blocker ORDER BY blocker) FROM task_edges WHERE task=t.id) AS blockers,
             (SELECT json_group_array(blocker ORDER BY blocker) FROM unresolved WHERE task=t.id) AS remaining
-        FROM tasks t WHERE project=? AND (id=? OR (? IS NULL AND id IN (SELECT id FROM ready_tasks)))
+        FROM tasks t WHERE project=? AND (? OR id=? OR (? IS NULL AND id IN (SELECT id FROM ready_tasks)))
         ORDER BY t.id",
     )
     .bind(key)
+    .bind(all)
     .bind(id)
     .bind(id)
     .fetch_all(db)
@@ -475,11 +549,15 @@ async fn select(db: &mut SqliteConnection, key: &str, id: Option<i64>) -> Result
             let live = row.try_get::<Option<bool>, _>("live")?.unwrap_or(false);
             let status: String = row.try_get("status")?;
             let parsed = (|| -> Result<Brief> {
-                let brief: Brief = serde_json::from_str(row.try_get("brief")?)?;
+                let mut brief: Brief = serde_json::from_str(row.try_get("brief")?)?;
+                // Preserve the stored label for inspection, even if it needs repair.
+                let label = brief.swa.take();
                 brief.validate()?;
+                brief.swa = label;
                 Ok(brief)
             })();
             let (brief, reason) = match parsed {
+                Ok(brief) if !linked(&brief) => (Some(brief), Some(needs_link(row.try_get("id")?))),
                 Ok(brief) => (Some(brief), None),
                 Err(e) => (None, Some(format!("invalid task brief: {e:#}"))),
             };
@@ -576,6 +654,7 @@ async fn claim(
     seconds: i64,
     job: Option<&str>,
 ) -> Result<i64, CliError> {
+    ready_brief(db, key, id).await?;
     sqlx::query_scalar(
         "UPDATE tasks SET generation=generation+1, owner=?, lease_seconds=?,
         expires_at=unixepoch()+?,job_id=? WHERE project=? AND id=? AND id IN (SELECT id FROM ready_tasks)
@@ -621,7 +700,7 @@ pub(super) fn load(ctx: &Ctx, env: &Env, root: &Path, id: i64) -> Result<(Brief,
 pub(super) fn brief(store: &mut Store, key: &str, id: i64) -> Result<Brief, CliError> {
     let task = store
         .rt
-        .block_on(select(&mut store.db, key, Some(id)))?
+        .block_on(select(&mut store.db, key, Some(id), false))?
         .pop()
         .ok_or_else(|| CliError::expected(format!("unknown task {id}")))?;
     task.brief
@@ -631,20 +710,27 @@ pub(super) fn brief(store: &mut Store, key: &str, id: i64) -> Result<Brief, CliE
 impl Link {
     /// Early refusal avoids checkout work. The publishing transaction checks again.
     pub fn ready(&self, store: &mut Store) -> Result<Brief, CliError> {
-        let doc: String = store
+        store
             .rt
-            .block_on(
-                sqlx::query_scalar("SELECT brief FROM ready_tasks WHERE project=? AND id=?")
-                    .bind(&self.project)
-                    .bind(self.id)
-                    .fetch_optional(&mut store.db),
-            )
-            .map_err(CliError::tool)?
-            .ok_or_else(|| not_ready(self.id))?;
-        let brief: Brief = serde_json::from_str(&doc).map_err(CliError::tool)?;
-        brief.validate().map_err(expected)?;
-        Ok(brief)
+            .block_on(ready_brief(&mut store.db, &self.project, self.id))
     }
+}
+
+async fn ready_brief(db: &mut SqliteConnection, project: &str, id: i64) -> Result<Brief, CliError> {
+    let doc: String = sqlx::query_scalar("SELECT brief FROM ready_tasks WHERE project=? AND id=?")
+        .bind(project)
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .map_err(CliError::tool)?
+        .ok_or_else(|| not_ready(id))?;
+    let brief: Brief = serde_json::from_str(&doc)
+        .map_err(|e| CliError::expected(format!("invalid task brief: {e}")))?;
+    if !linked(&brief) {
+        return Err(CliError::expected(needs_link(id)));
+    }
+    brief.validate().map_err(expected)?;
+    Ok(brief)
 }
 
 const JOB_LEASE: i64 = 60;

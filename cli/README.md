@@ -57,7 +57,7 @@ agent-runnable contract is enforced once, centrally, not re-implemented per comm
 | `midas agent config check` | — | `{ok, errors[], warnings[], shared, local, detection, agents, effective}` | 0 / 2 | **shipped** (fail-closed validation of `midas.toml [agents]` and `midas.local.toml`) |
 | `midas budget` | `--json` | [plans and windows](#subscription-budget-and-backfill) | 0 / 1 / 2 / 3 | **built** |
 | `midas job queue <verb>` | add · list · remove · run-due | [queue entries, deferral or job](#subscription-budget-and-backfill) | 0 / 1 / 2 / 3 / 130 | **built** |
-| `midas task <verb>` | add · ready · show · block-on · unblock · remove · claim · heartbeat · release · close | [task or ready list](#local-tasks-and-claims) | 0 / 1 / 2 / 3 | **built** |
+| `midas task <verb>` | add · link · unlinked · ready · show · block-on · unblock · remove · claim · heartbeat · release · close | [task or ready list](#local-tasks-and-claims) | 0 / 1 / 2 / 3 | **built** |
 | `midas job <verb>` | start · status · logs · report · resume · cancel · accept | [job manifest, list or log](#durable-local-jobs) | 0 / 1 / 2 / 3 / 130 | **built** |
 | `midas context <id>` | `--budget N`, `--goal TEXT` and repeatable `--allow GLOB` for SWA | [bounded brief](#context-and-outcome-learning) | 0 / 1 / 2 / 3 | **built** |
 | `midas stats` | `--by agent,category` | [grouped outcomes and costs](#context-and-outcome-learning) | 0 / 1 / 3 | **built** |
@@ -349,8 +349,10 @@ under `$XDG_STATE_HOME/midas/previews/` and only tear down their own child group
 ## Local tasks and claims
 
 Linear Swarm is the human backlog. Local tasks coordinate agent sub-work and dependencies
-for a Swarm ticket or job. Use `--swa SWA-123` to carry the ticket ID offline. Workers can also
-break down a job without a ticket. No command fetches or updates Linear.
+for a Swarm ticket. Every `task add` requires `--swa SWA-123`, including `--brief`. Use uppercase
+`SWA-` followed by a positive decimal number without leading zeros. Any label in the JSON must
+match. Missing, malformed or conflicting labels exit 3. No command fetches or updates Linear.
+Standalone jobs, queue entries and context previews do not create tasks.
 
 Workers share one SQLite database under `$XDG_STATE_HOME/midas`. Even listing tasks migrates
 older job databases to v3. Upgrade midas on every client that uses this store before sharing it.
@@ -368,8 +370,8 @@ Keep sibling paths current. Moving to a different filesystem or recloning can lo
 
 ```sh
 midas task add "Check empty input behavior" --swa SWA-123
-midas task add --brief ../parser.json --blocked-by 1
-midas task add "Review parser docs" --blocked-by 1
+midas task add --swa SWA-123 --brief ../parser.json --blocked-by 1
+midas task add "Review parser docs" --swa SWA-123 --blocked-by 1
 midas task block-on 3 2
 midas task ready --json
 midas task show 3
@@ -383,6 +385,12 @@ claim is live. Listing ready work does not reserve it.
 Use `midas task unblock 3 2` to remove that edge. To abandon open, unclaimed work, first
 remove any edges that depend on it, then run `midas task remove 3`. Removal drops its own
 prerequisites and preserves job history. It never marks the work completed.
+
+**Older tasks.** Run `midas task unlinked` to find missing or malformed labels, including blocked
+tasks. `show` and otherwise eligible entries in `ready` also display a diagnostic `reason`.
+Skip those entries when dispatching work. Manual claims, job starts and resumes refuse them.
+Repair open, unclaimed work with `midas task link 3 --swa SWA-123`. This preserves dependencies
+and cannot replace a valid link. Existing claims, reviews and closed history stay intact.
 
 **Manual workers.** Use a consistent owner name and the generation returned by the successful
 claim. Here the worker renews once and closes the completed task.
@@ -404,7 +412,7 @@ generation cannot change the current claim. Owner names identify workers and pro
 For goal text, `add` also accepts `--allow` (repeatable), `--branch` and `--verify`.
 
 ```sh
-midas task add "Fix parser tests" --allow cli/tests/ --branch fix/parser-tests
+midas task add "Fix parser tests" --swa SWA-123 --allow cli/tests/ --branch fix/parser-tests
 midas job start --task 4 --permission workspace-write --json
 midas job report J123
 # After reviewing and committing the verified edits in the job checkout
@@ -426,7 +434,7 @@ Failure, cancellation and interruption release the claim. After a crash it expir
 or job recovery releases it earlier. Inspect leftover edits before resuming. Task claims cover
 only workers sharing this local database. They cannot prevent edits from a disconnected worker.
 
-**Output and errors.** Each command supports `--json`. `ready` returns a task array in ID order.
+**Output and errors.** Each command supports `--json`. `ready` and `unlinked` return task arrays in ID order.
 An unreadable brief has `brief: null` and a diagnostic `reason`. It cannot be claimed.
 Use `remove` to discard it. Removal returns `{"removed": 3}`. Other commands return one task. Fields are `id`, `brief` (including nullable `swa`), `status`
 (`open`, `review` or `closed`), `blocked_by` (all direct blocker IDs), `unresolved` (still open

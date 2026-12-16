@@ -77,7 +77,8 @@ midas upgrade                   # carry the project to a newer standard version 
 Claude uses `--permission-mode auto` for `workspace-write`. Claude and Codex default to premium
 with a 15% reserve. See the [agent profiles](cli/README.md#agent-permission-profiles) and
 [read-only council and review guide](cli/README.md#read-only-councils-and-reviews).
-Linear Swarm owns the human backlog. The [task guide](cli/README.md#local-tasks-and-claims) covers dependencies and leased claims.
+Every local task requires an offline Swarm ticket ID, including tasks added from JSON.
+The [task guide](cli/README.md#local-tasks-and-claims) covers dependencies and leased claims.
 The [job guide](cli/README.md#durable-local-jobs) covers briefs, verification and exact-commit acceptance.
 [Context and outcome learning](cli/README.md#context-and-outcome-learning) explains the offline
 brief, token estimate and how human decisions affect `agent explain`.

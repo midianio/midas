@@ -49,10 +49,19 @@ fn task_graph_is_atomic_and_only_closed_blockers_unlock_dependents() {
     assert_eq!(first["brief"]["swa"], "SWA-123");
     assert_eq!(first["brief"]["allowed_paths"], json!(["src/"]));
     assert_eq!(first, task(&s, &["show", "1"]));
-    task(&s, &["add", "tests", "--blocked-by", "1"]);
+    task(&s, &["add", "--swa", "SWA-1", "tests", "--blocked-by", "1"]);
     task(
         &s,
-        &["add", "docs", "--blocked-by", "2", "--blocked-by", "1"],
+        &[
+            "add",
+            "--swa",
+            "SWA-1",
+            "docs",
+            "--blocked-by",
+            "2",
+            "--blocked-by",
+            "1",
+        ],
     );
     assert_eq!(
         task(&s, &["block-on", "3", "1"])["blocked_by"],
@@ -66,7 +75,16 @@ fn task_graph_is_atomic_and_only_closed_blockers_unlock_dependents() {
             .stderr(predicate::str::contains("cycle"));
     }
     command(&s)
-        .args(["add", "broken", "--blocked-by", "1", "--blocked-by", "99"])
+        .args([
+            "add",
+            "--swa",
+            "SWA-1",
+            "broken",
+            "--blocked-by",
+            "1",
+            "--blocked-by",
+            "99",
+        ])
         .assert()
         .code(2);
     command(&s).args(["show", "4"]).assert().code(2);
@@ -102,7 +120,7 @@ fn task_graph_is_atomic_and_only_closed_blockers_unlock_dependents() {
 #[test]
 fn two_processes_racing_for_one_task_have_one_winner() {
     let s = fixture("");
-    task(&s, &["add", "shared"]);
+    task(&s, &["add", "--swa", "SWA-1", "shared"]);
     let barrier = std::sync::Barrier::new(2);
     let race = |name: &str| {
         let mut cmd = command(&s);
@@ -125,7 +143,7 @@ fn two_processes_racing_for_one_task_have_one_winner() {
 #[test]
 fn expiry_and_release_fence_every_late_update_even_with_the_same_owner() {
     let s = fixture("");
-    task(&s, &["add", "short"]);
+    task(&s, &["add", "--swa", "SWA-1", "short"]);
     let claim = || task(&s, &["claim", "1", "--owner", "a", "--lease-seconds", "90"]);
     assert_eq!(claim()["generation"], 1);
     state_sql(&s, "UPDATE tasks SET expires_at=unixepoch()+30");
@@ -167,9 +185,9 @@ fn expiry_and_release_fence_every_late_update_even_with_the_same_owner() {
 fn task_project_and_brief_validation_prevent_cross_project_edits() {
     let mut s = fixture("");
     for args in [
-        vec!["add", "  "],
+        vec!["add", "--swa", "SWA-1", "  "],
         vec!["add", "bad", "--swa", "MID-22"],
-        vec!["add", "bad", "--allow", "../"],
+        vec!["add", "--swa", "SWA-1", "bad", "--allow", "../"],
         vec!["claim", "1", "--owner", " "],
     ] {
         command(&s).args(args).assert().code(3);
@@ -190,7 +208,10 @@ fn task_project_and_brief_validation_prevent_cross_project_edits() {
         .args(["add", "--brief", path.to_str().unwrap(), "--swa", "SWA-4"])
         .assert()
         .code(3);
-    let saved = task(&s, &["add", "--brief", path.to_str().unwrap()]);
+    let saved = task(
+        &s,
+        &["add", "--swa", "SWA-3", "--brief", path.to_str().unwrap()],
+    );
     fs::remove_file(path).unwrap();
     assert_eq!(saved["brief"]["acceptance"], json!(["passed"]));
     command(&s)
@@ -217,7 +238,7 @@ fn task_project_and_brief_validation_prevent_cross_project_edits() {
     fs::create_dir(s._keep.path().join("project/sub")).unwrap();
     s.project = sub;
     assert!(ready(&s).is_empty());
-    task(&s, &["add", "other"]);
+    task(&s, &["add", "--swa", "SWA-1", "other"]);
     for args in [
         vec!["show", "1"],
         vec!["block-on", "2", "1"],
@@ -231,8 +252,8 @@ fn task_project_and_brief_validation_prevent_cross_project_edits() {
 #[test]
 fn racing_reciprocal_edges_cannot_commit_a_cycle() {
     let s = fixture("");
-    task(&s, &["add", "one"]);
-    task(&s, &["add", "two"]);
+    task(&s, &["add", "--swa", "SWA-1", "one"]);
+    task(&s, &["add", "--swa", "SWA-1", "two"]);
     let barrier = std::sync::Barrier::new(2);
     let race = |from, to| {
         barrier.wait();
@@ -256,7 +277,7 @@ fn racing_reciprocal_edges_cannot_commit_a_cycle() {
 #[test]
 fn a_worker_that_exits_without_releasing_returns_to_ready_without_cleanup() {
     let s = fixture("");
-    task(&s, &["add", "orphan"]);
+    task(&s, &["add", "--swa", "SWA-1", "orphan"]);
     task(
         &s,
         &["claim", "1", "--owner", "gone", "--lease-seconds", "1"],
@@ -282,7 +303,10 @@ fn task_job_enters_review_until_acceptance_of_the_verified_commit() {
             "src/",
         ],
     );
-    task(&s, &["add", "follow-up", "--blocked-by", "1"]);
+    task(
+        &s,
+        &["add", "--swa", "SWA-1", "follow-up", "--blocked-by", "1"],
+    );
     cmd(&s)
         .args(["start", "--task", "2", "--branch", "feat/blocked"])
         .assert()
@@ -303,7 +327,7 @@ fn task_job_enters_review_until_acceptance_of_the_verified_commit() {
     assert!(ready(&s).is_empty());
     let review = task(&s, &["show", "1"]);
     assert_eq!(review["status"], "review");
-    task(&s, &["add", "another prerequisite"]);
+    task(&s, &["add", "--swa", "SWA-1", "another prerequisite"]);
     command(&s).args(["block-on", "1", "3"]).assert().code(2);
     task(&s, &["claim", "3", "--owner", "worker"]);
     task(
@@ -338,7 +362,7 @@ fn task_job_enters_review_until_acceptance_of_the_verified_commit() {
 #[test]
 fn failed_task_attempt_releases_resume_reclaims_and_human_rejection_reopens() {
     let s = fixture("");
-    task(&s, &["add", "inspect"]);
+    task(&s, &["add", "--swa", "SWA-1", "inspect"]);
     s.fake("codex", "echo 'please log in' >&2; exit 1");
     let failed = result(&s, &["start", "--task", "1", "-a", "codex"], 2);
     let id = failed["id"].as_str().unwrap();
@@ -370,7 +394,7 @@ fn failed_task_attempt_releases_resume_reclaims_and_human_rejection_reopens() {
 
 fn waiting_job() -> Sandbox {
     let s = fixture("");
-    task(&s, &["add", "read"]);
+    task(&s, &["add", "--swa", "SWA-1", "read"]);
     s.fake(
         "codex",
         r#"touch "$HOME/started"
@@ -414,14 +438,14 @@ fn task_job_heartbeats_and_manual_commands_cannot_bypass_its_supervisor() {
 #[test]
 fn expired_live_job_survives_removal_and_dependency_edits() {
     let s = waiting_job();
-    task(&s, &["add", "prerequisite"]);
+    task(&s, &["add", "--swa", "SWA-1", "prerequisite"]);
     task(&s, &["claim", "2", "--owner", "worker"]);
     task(
         &s,
         &["close", "2", "--owner", "worker", "--generation", "1"],
     );
     task(&s, &["block-on", "1", "2"]);
-    task(&s, &["add", "other"]);
+    task(&s, &["add", "--swa", "SWA-1", "other"]);
     std::thread::scope(|scope| {
         let running = scope.spawn(|| result(&s, &["start", "--task", "1", "-a", "codex"], 0));
         wait_for_file(&s.home.join("started"));
@@ -473,7 +497,7 @@ fn replaced_job_cannot_publish_a_late_success_or_release_the_new_claim() {
 #[test]
 fn claim_rolls_back_if_job_publication_fails_and_invalid_sources_never_launch() {
     let s = fixture("");
-    task(&s, &["add", "inspect"]);
+    task(&s, &["add", "--swa", "SWA-1", "inspect"]);
     for args in [
         vec!["start", "--task", "1", "other"],
         vec!["start", "--task", "1", "--goal", "other"],
@@ -510,7 +534,7 @@ fn configured_siblings_share_one_task_generation() {
     for primary in [&clone, &s.project] {
         write(primary, "midas.local.toml", &config);
     }
-    task(&s, &["add", "shared"]);
+    task(&s, &["add", "--swa", "SWA-1", "shared"]);
     let original = std::mem::replace(&mut s.project, clone);
     task(&s, &["claim", "1", "--owner", "worker"]);
     s.project = original;
@@ -541,7 +565,16 @@ fn manual_claim_during_job_setup_wins_before_publication() {
     let s = fixture(VERIFY);
     task(
         &s,
-        &["add", "write", "--branch", "feat/race", "--allow", "src/"],
+        &[
+            "add",
+            "--swa",
+            "SWA-1",
+            "write",
+            "--branch",
+            "feat/race",
+            "--allow",
+            "src/",
+        ],
     );
     executable(
         &s,
@@ -605,7 +638,17 @@ fn task_human_output_includes_the_claim_token_and_full_saved_scope() {
 #[test]
 fn discarded_branch_can_be_rejected_but_never_accepted() {
     let s = fixture("");
-    task(&s, &["add", "inspect", "--branch", "feat/discard"]);
+    task(
+        &s,
+        &[
+            "add",
+            "--swa",
+            "SWA-1",
+            "inspect",
+            "--branch",
+            "feat/discard",
+        ],
+    );
     let job = result(&s, &["start", "--task", "1", "-a", "codex"], 0);
     let id = job["id"].as_str().unwrap();
     git(
@@ -635,8 +678,8 @@ fn discarded_branch_can_be_rejected_but_never_accepted() {
 #[test]
 fn expired_worker_cannot_finish_after_a_dependency_edit_or_resume_after_close() {
     let s = fixture("");
-    task(&s, &["add", "inspect"]);
-    task(&s, &["add", "prerequisite"]);
+    task(&s, &["add", "--swa", "SWA-1", "inspect"]);
+    task(&s, &["add", "--swa", "SWA-1", "prerequisite"]);
     s.fake("codex", "exit 1");
     let failed = result(&s, &["start", "--task", "1", "-a", "codex"], 2);
     let id = failed["id"].as_str().unwrap();
@@ -688,9 +731,12 @@ fn transient_renewal_error_retries_and_unreplaced_late_handoff_succeeds() {
 #[test]
 fn invalid_briefs_are_visible_removable_and_never_claimed() {
     let s = fixture("");
-    task(&s, &["add", "bad"]);
-    task(&s, &["add", "good"]);
-    task(&s, &["add", "depends", "--blocked-by", "1"]);
+    task(&s, &["add", "--swa", "SWA-1", "bad"]);
+    task(&s, &["add", "--swa", "SWA-1", "good"]);
+    task(
+        &s,
+        &["add", "--swa", "SWA-1", "depends", "--blocked-by", "1"],
+    );
     for doc in ["{", r#"{"goal":" "}"#] {
         state_sql(&s, &format!("UPDATE tasks SET brief='{doc}' WHERE id=1"));
         let list = task(&s, &["ready"]);
@@ -716,14 +762,17 @@ fn invalid_briefs_are_visible_removable_and_never_claimed() {
     let job = result(&s, &["start", "--task", "2", "-a", "codex"], 0);
     assert_eq!(job["status"], "ready-for-review");
     command(&s).args(["remove", "2"]).assert().code(2);
-    task(&s, &["add", "abandon", "--blocked-by", "2"]);
+    task(
+        &s,
+        &["add", "--swa", "SWA-1", "abandon", "--blocked-by", "2"],
+    );
     assert_eq!(task(&s, &["remove", "4"])["removed"], 4);
 }
 
 #[test]
 fn grouping_and_reordering_clones_preserves_project_and_names_missing_paths() {
     let mut s = fixture("");
-    let saved = task(&s, &["add", "keep"]);
+    let saved = task(&s, &["add", "--swa", "SWA-1", "keep"]);
     let clone = s.home.join("worker");
     git(
         &s.project,
@@ -772,9 +821,93 @@ fn same_filesystem_rename_retains_tasks_with_git_directory_birth_time() {
     {
         return;
     }
-    task(&s, &["add", "move"]);
+    task(&s, &["add", "--swa", "SWA-1", "move"]);
     let moved = s._keep.path().join("renamed");
     fs::rename(&s.project, &moved).unwrap();
     s.project = moved;
     assert_eq!(ready(&s), [1]);
+}
+
+#[test]
+fn a_ticket_is_required_even_for_json_and_legacy_tasks_can_be_repaired() {
+    let s = fixture("");
+    write(&s.home, "saved.json", r#"{"goal":"old","swa":"SWA-8"}"#);
+    let path = s.home.join("saved.json");
+    for args in [
+        vec!["add", "missing"],
+        vec!["add", "--brief", path.to_str().unwrap()],
+        vec!["add", "invalid", "--swa", "SWA-0"],
+        vec!["add", "invalid", "--swa", "SWA-1x"],
+    ] {
+        command(&s)
+            .args(args)
+            .assert()
+            .code(3)
+            .stderr(predicate::str::contains("--swa"));
+    }
+    assert!(ready(&s).is_empty());
+    task(
+        &s,
+        &["add", "--brief", path.to_str().unwrap(), "--swa", "SWA-8"],
+    );
+    task(&s, &["add", "next", "--swa", "SWA-8", "--blocked-by", "1"]);
+    state_sql(
+        &s,
+        "UPDATE tasks SET brief=json_remove(brief,'$.swa') WHERE id=1;
+        UPDATE tasks SET brief=json_set(brief,'$.swa','MID-4') WHERE id=2",
+    );
+    let list = task(&s, &["unlinked"]);
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert_eq!(list[0], task(&s, &["ready"])[0]);
+    assert_eq!(list[0]["brief"]["goal"], "old");
+    assert!(list[0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("needs a SWA link"));
+    command(&s)
+        .args(["claim", "1", "--owner", "worker"])
+        .assert()
+        .code(2);
+    cmd(&s).args(["start", "--task", "1"]).assert().code(2);
+    assert!(s.log().is_empty());
+    command(&s)
+        .args(["link", "1", "--swa", "bad"])
+        .assert()
+        .code(3);
+    for id in ["1", "2"] {
+        let repaired = task(&s, &["link", id, "--swa", "SWA-9"]);
+        assert_eq!(repaired["brief"]["swa"], "SWA-9");
+        assert_eq!(repaired["generation"], 0);
+        command(&s)
+            .args(["link", id, "--swa", "SWA-10"])
+            .assert()
+            .code(2);
+    }
+    assert_eq!(task(&s, &["unlinked"]), json!([]));
+    assert_eq!(ready(&s), [1]);
+    assert_eq!(
+        task(&s, &["claim", "1", "--owner", "worker"])["generation"],
+        1
+    );
+}
+
+#[test]
+fn resume_requires_the_task_link_and_picks_up_legacy_repairs() {
+    let s = fixture("[agents.verify.default]\ncommands=['test -f \"$HOME/pass\"']");
+    task(&s, &["add", "inspect", "--swa", "SWA-1"]);
+    let job = result(&s, &["start", "--task", "1", "-a", "codex"], 2);
+    let id = job["id"].as_str().unwrap();
+    state_sql(
+        &s,
+        "UPDATE tasks SET brief=json_remove(brief,'$.swa');
+        UPDATE jobs SET document=json_remove(document,'$.brief.swa')",
+    );
+    cmd(&s)
+        .args(["resume", id])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("needs a SWA link"));
+    task(&s, &["link", "1", "--swa", "SWA-9"]);
+    write(&s.home, "pass", "");
+    assert_eq!(result(&s, &["resume", id], 0)["brief"]["swa"], "SWA-9");
 }

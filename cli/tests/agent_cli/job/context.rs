@@ -80,8 +80,18 @@ fn context_validates_sources_and_respects_small_human_and_json_budgets() {
     command(&s).args(["99"]).assert().code(2);
     command(&s).args(["Junknown"]).assert().code(2);
     command(&s).args(["1", "--budget", "0"]).assert().failure();
-    task(&s, &["add", "a blocker"]);
-    task(&s, &["add", "🧪 unicode tests", "--blocked-by", "1"]);
+    task(&s, &["add", "--swa", "SWA-1", "a blocker"]);
+    task(
+        &s,
+        &[
+            "add",
+            "--swa",
+            "SWA-1",
+            "🧪 unicode tests",
+            "--blocked-by",
+            "1",
+        ],
+    );
     let out = command(&s).args(["2", "--budget", "4"]).output().unwrap();
     assert!(out.status.success() && out.stdout.len() <= 16);
     let data = context(&s, &["2", "--budget", "4"]);
@@ -135,7 +145,7 @@ fn job_context_is_evidence_separate_from_scope_and_an_opt_out_survives_resume() 
             r#"[agents.verify.default]
 commands=['true', 'test -e "$HOME/pass"']"#,
         );
-        task(&s, &["add", "inspect carefully"]);
+        task(&s, &["add", "--swa", "SWA-1", "inspect carefully"]);
         s.fake(
             "codex",
             &format!(
@@ -370,7 +380,7 @@ fn context_export_failure_only_warns_and_still_delivers_hints() {
         r#"[agents.verify.default]
 commands=['test -e "$HOME/pass"']"#,
     );
-    task(&s, &["add", "inspect"]);
+    task(&s, &["add", "--swa", "SWA-1", "inspect"]);
     let first = result(&s, &["start", "--task", "1", "-a", "codex"], 2);
     fs::create_dir_all(dir(&s, &first).join("attempt-2/context.md")).unwrap();
     write(&s.home, "pass", "");
@@ -385,7 +395,7 @@ commands=['test -e "$HOME/pass"']"#,
 #[test]
 fn eight_attempts_keep_older_checks_and_malformed_checks_do_not_hide_history() {
     let s = fixture("[agents.verify.default]\ncommands=['false']");
-    task(&s, &["add", "inspect"]);
+    task(&s, &["add", "--swa", "SWA-1", "inspect"]);
     let first = result(&s, &["start", "--task", "1", "-a", "codex"], 2);
     let id = first["id"].as_str().unwrap();
     state_sql(
@@ -462,7 +472,7 @@ fn context_initializes_bounded_cache_and_leaves_existing_task_aliases_alone() {
         "WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM nums WHERE n<4096)
         INSERT INTO context_symbols_v1 SELECT 'old'||n,'[]' FROM nums",
     );
-    task(&s, &["add", "inspect", "--allow", "src/"]);
+    task(&s, &["add", "--swa", "SWA-1", "inspect", "--allow", "src/"]);
     state_sql(
         &s,
         "CREATE TRIGGER alias_guard BEFORE UPDATE ON task_projects
