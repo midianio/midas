@@ -175,6 +175,7 @@ pub fn run(ctx: &Ctx, cmd: Command) -> CliResult {
     let root = store::state_root(&env)?;
     let key = project(ctx, &env, &root)?;
     let mut store = Store::open(root)?;
+    let detail = matches!(cmd, Command::Show { .. });
     let result = store.rt.block_on(execute(&mut store.db, &key, cmd))?;
     match result {
         Output::Ready(tasks) => ctx.out.data(&tasks, |_| {
@@ -184,7 +185,24 @@ pub fn run(ctx: &Ctx, cmd: Command) -> CliResult {
                 tasks.iter().map(Task::line).collect::<Vec<_>>().join("\n")
             }
         }),
-        Output::One(task) => ctx.out.data(&task, |_| task.line()),
+        Output::One(task) => ctx.out.data(&task, |_| {
+            let mut line = task.line();
+            if detail {
+                let brief = &task.brief;
+                for (label, values) in [
+                    ("Branch", brief.branch.as_slice()),
+                    ("Verification", brief.verification.as_slice()),
+                    ("Allowed paths", brief.allowed_paths.as_slice()),
+                    ("Non-goals", brief.non_goals.as_slice()),
+                    ("Acceptance", brief.acceptance.as_slice()),
+                ] {
+                    if !values.is_empty() {
+                        line.push_str(&format!("\n  {label} · {}", values.join(", ")));
+                    }
+                }
+            }
+            line
+        }),
     }
     Ok(())
 }
@@ -368,12 +386,189 @@ async fn claim(
         expires_at=unixepoch()+?,job_id=? WHERE project=? AND id=? AND id IN (SELECT id FROM ready_tasks)
         RETURNING generation",
     )
-        .bind(owner)
+    .bind(owner)
     .bind(seconds)
     .bind(seconds)
     .bind(job)
     .bind(key)
     .bind(id)
-        .fetch_optional(db).await.map_err(CliError::tool)?
-        .ok_or_else(||CliError::expected(format!("task {id} is not ready or does not belong to this project")))
+    .fetch_optional(db)
+    .await
+    .map_err(CliError::tool)?
+    .ok_or_else(|| not_ready(id))
+}
+
+fn not_ready(id: i64) -> CliError {
+    CliError::expected(format!(
+        "task {id} is not ready or does not belong to this project"
+    ))
+}
+
+// Keep the project key with the job so a resume does not depend on the caller's cwd.
+#[derive(Clone, Serialize, serde::Deserialize)]
+pub(super) struct Link {
+    pub id: i64,
+    pub generation: i64,
+    project: String,
+}
+
+pub(super) fn load(ctx: &Ctx, env: &Env, root: &Path, id: i64) -> Result<(Brief, Link), CliError> {
+    let link = Link {
+        id,
+        generation: 0,
+        project: project(ctx, env, root)?,
+    };
+    let mut store = Store::open(root.to_owned())?;
+    let brief = link.ready(&mut store)?;
+    Ok((brief, link))
+}
+
+impl Link {
+    /// Early refusal avoids checkout work. The publishing transaction checks again.
+    pub fn ready(&self, store: &mut Store) -> Result<Brief, CliError> {
+        let doc: String = store
+            .rt
+            .block_on(
+                sqlx::query_scalar("SELECT brief FROM ready_tasks WHERE project=? AND id=?")
+                    .bind(&self.project)
+                    .bind(self.id)
+                    .fetch_optional(&mut store.db),
+            )
+            .map_err(CliError::tool)?
+            .ok_or_else(|| not_ready(self.id))?;
+        let brief: Brief = serde_json::from_str(&doc).map_err(CliError::tool)?;
+        brief.validate().map_err(expected)?;
+        Ok(brief)
+    }
+}
+
+const JOB_LEASE: i64 = 60;
+
+/// Called inside the same immediate transaction as job, attempt, event and outcome writes.
+pub(super) async fn transition(
+    db: &mut SqliteConnection,
+    job: &mut super::Job,
+    kind: &str,
+) -> Result<()> {
+    use super::Status;
+    let Some(link) = &mut job.task else {
+        return Ok(());
+    };
+    match kind {
+        "started" => {
+            link.generation = claim(
+                db,
+                &link.project,
+                link.id,
+                &job.id,
+                JOB_LEASE,
+                Some(&job.id),
+            )
+            .await?;
+        }
+        "finished" | "interrupted" => {
+            let review = job.status == Status::ReadyForReview;
+            let result = sqlx::query(
+                "UPDATE tasks SET status=?, job_id=?, owner=NULL,expires_at=NULL,lease_seconds=NULL
+                 WHERE id=? AND project=? AND generation=? AND job_id=? AND status='open'
+                 AND expires_at>unixepoch()",
+            )
+            .bind(if review { "review" } else { "open" })
+            .bind(review.then_some(&job.id))
+            .bind(link.id)
+            .bind(&link.project)
+            .bind(link.generation)
+            .bind(&job.id)
+            .execute(db)
+            .await?;
+            if result.rows_affected() != 1 && review {
+                // Preserve evidence for the old job, never publish a late result for acceptance.
+                job.status = Status::Failed;
+                job.reason = "task claim expired or was replaced before handoff".into();
+            }
+        }
+        "accepted" | "rejected" => {
+            let accepted = job.status == Status::Accepted;
+            let result = sqlx::query(
+                "UPDATE tasks SET status=?,job_id=? WHERE id=? AND project=? AND generation=?
+                 AND job_id=? AND status='review'",
+            )
+            .bind(if accepted { "closed" } else { "open" })
+            .bind(accepted.then_some(&job.id))
+            .bind(link.id)
+            .bind(&link.project)
+            .bind(link.generation)
+            .bind(&job.id)
+            .execute(db)
+            .await?;
+            if result.rows_affected() != 1 {
+                return Err(CliError::expected("task no longer awaits this job generation").into());
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Renew independently of the supervisor, including during long commands and queue waits.
+/// Losing the claim asks the existing supervisor to stop only its own processes.
+pub(super) struct Heartbeat {
+    stop: std::sync::mpsc::Sender<()>,
+    worker: std::thread::JoinHandle<Result<()>>,
+}
+
+impl Heartbeat {
+    pub fn start(
+        root: PathBuf,
+        link: Link,
+        job: String,
+        interrupted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        let (stop, wait) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = renew(root, link, job, wait);
+            if result.is_err() {
+                interrupted.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            result
+        });
+        Self { stop, worker }
+    }
+
+    pub fn stop(self) -> Result<()> {
+        drop(self.stop);
+        self.worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("task heartbeat thread failed"))?
+    }
+}
+
+fn renew(
+    root: PathBuf,
+    link: Link,
+    job: String,
+    wait: std::sync::mpsc::Receiver<()>,
+) -> Result<()> {
+    let mut store = Store::open(root)?;
+    while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+        wait.recv_timeout(std::time::Duration::from_secs(5))
+    {
+        let result = store.rt.block_on(
+            sqlx::query(
+                "UPDATE tasks SET expires_at=unixepoch()+lease_seconds
+             WHERE project=? AND id=? AND generation=? AND job_id=? AND status='open'
+             AND expires_at>unixepoch()",
+            )
+            .bind(&link.project)
+            .bind(link.id)
+            .bind(link.generation)
+            .bind(&job)
+            .execute(&mut store.db),
+        )?;
+        ensure!(
+            result.rows_affected() == 1,
+            "task claim expired or was replaced"
+        );
+    }
+    Ok(())
 }

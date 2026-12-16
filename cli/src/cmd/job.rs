@@ -15,7 +15,7 @@ use store::Store;
 
 #[derive(Subcommand)]
 pub enum JobCmd {
-    /// Run a local JSON brief or an offline SWA label with --goal in the foreground.
+    /// Run a local task, JSON brief or offline SWA label in the foreground.
     Start(run::Start),
     /// Defer low-priority briefs until a subscription reset and an idle machine.
     Queue {
@@ -111,6 +111,8 @@ struct CallUsage {
 
 #[derive(Serialize, Deserialize)]
 struct Job {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task: Option<task::Link>,
     #[serde(default)]
     usage: Vec<CallUsage>,
     queue_id: Option<i64>,
@@ -173,6 +175,9 @@ impl Job {
         use std::fmt::Write;
         let mut text = format!("# {}\n\n{}\n\nWorktree `{}`\n\nBase `{}` · policy `{}` · attempt {}\n\nChanged files: {}\n\nScope drift: {}\n",
             self.line(),self.brief.goal,self.worktree.display(),self.base_sha,self.policy_sha,self.attempt,self.changed_paths.join(", "),self.scope_drift.join(", "));
+        if let Some(link) = &self.task {
+            let _ = writeln!(text, "\nTask {} · generation {}", link.id, link.generation);
+        }
         for call in &self.usage {
             let _ = writeln!(
                 text,
@@ -370,7 +375,9 @@ fn accept(
         accepted: !reject,
         reason,
     });
-    store.save(&job, if reject { "rejected" } else { "accepted" })?;
+    store
+        .save(&mut job, if reject { "rejected" } else { "accepted" })
+        .map_err(store::publication_error)?;
     ctx.out.data(&job, |_| job.line());
     Ok(())
 }

@@ -1299,9 +1299,22 @@ fn interrupt_and_crash_recovery_keep_the_attempt_and_clean_registered_scopes() {
         let s = fixture(&format!(
             r#"{VERIFY}
 [dev]
-processes=[{{name="supervisor",cmd="echo $$ >$HOME/supervisor; exec midas-test job start SWA-1 --goal edit --branch feat/work --allow src/ -a claude"}}]
+processes=[{{name="supervisor",cmd="echo $$ >$HOME/supervisor; exec midas-test job start --task 1 -a claude"}}]
 "#
         ));
+        task::task(
+            &s,
+            &[
+                "add",
+                "edit",
+                "--swa",
+                "SWA-1",
+                "--branch",
+                "feat/work",
+                "--allow",
+                "src/",
+            ],
+        );
         std::os::unix::fs::symlink(
             assert_cmd::cargo::cargo_bin("midas"),
             s.bin.join("midas-test"),
@@ -1362,6 +1375,8 @@ sleep 2"#
         let jobs = result(&s, &["status"], 0);
         let v = &jobs[0];
         assert_eq!(v["status"], "interrupted", "{out:?}");
+        assert_eq!(v["task"]["generation"], 1);
+        assert_eq!(task::task(&s, &["ready"])[0]["id"], 1);
         assert_eq!(v["result_tree"].is_null(), signal == "KILL");
         let first_unit = v["units"][0]["name"].as_str().unwrap();
         assert!(fs::read_to_string(s.home.join("ctl"))
@@ -1381,6 +1396,7 @@ sleep 2"#
         );
         let next = result(&s, &["resume", v["id"].as_str().unwrap()], 0);
         assert_eq!(next["attempt"], 2);
+        assert_eq!(next["task"]["generation"], 2);
         let d = dir(&s, v);
         assert!(fs::read_to_string(d.join("attempt-1/changes.patch"))
             .unwrap()

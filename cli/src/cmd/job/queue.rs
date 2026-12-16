@@ -16,7 +16,12 @@ use std::path::PathBuf;
 #[derive(clap::Subcommand)]
 pub enum Command {
     /// Save a brief for this project. Defaults to read-only. Full access is forbidden.
-    Add(jobs::Start),
+    Add {
+        /// JSON brief path or offline SWA-123 label.
+        source: String,
+        #[command(flatten)]
+        options: jobs::Options,
+    },
     /// List pending briefs for this project.
     List,
     /// Remove one pending brief by its numeric ID.
@@ -107,14 +112,19 @@ pub(super) fn run(ctx: &Ctx, env: &Env, root: PathBuf, cmd: Command) -> CliResul
         .context("queue needs a UTF-8 project path")?;
     let mut store = Store::open(root)?;
     match cmd {
-        Command::Add(args) => {
+        Command::Add {
+            source,
+            options: args,
+        } => {
             let permission = args.permission.unwrap_or(Permission::ReadOnly);
             if permission == Permission::Full {
                 return Err(CliError::usage(
                     "queued work cannot request full permissions",
                 ));
             }
-            let brief = args.load().map_err(|e| CliError::usage(format!("{e:#}")))?;
+            let brief = args
+                .load(&source)
+                .map_err(|e| CliError::usage(format!("{e:#}")))?;
             let prepared = jobs::prepare(ctx, env, &store.root, brief, Some(permission))?;
             let item = Item {
                 brief: prepared.brief,

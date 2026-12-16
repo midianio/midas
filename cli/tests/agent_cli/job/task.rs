@@ -10,7 +10,7 @@ fn command(s: &Sandbox) -> Command {
     c
 }
 
-fn task(s: &Sandbox, args: &[&str]) -> Value {
+pub(super) fn task(s: &Sandbox, args: &[&str]) -> Value {
     let out = command(s).args(args).output().unwrap();
     assert!(
         out.status.success(),
@@ -262,4 +262,292 @@ fn a_worker_that_exits_without_releasing_returns_to_ready_without_cleanup() {
     std::thread::sleep(std::time::Duration::from_millis(1050));
     assert_eq!(ready(&s), [1]);
     assert_eq!(task(&s, &["claim", "1", "--owner", "new"])["generation"], 2);
+}
+
+#[test]
+fn task_job_enters_review_until_acceptance_of_the_verified_commit() {
+    let s = fixture(&format!("{VERIFY}\n[agents.review]\nrequired=true"));
+    task(
+        &s,
+        &[
+            "add",
+            "deliver parser",
+            "--swa",
+            "SWA-37",
+            "--branch",
+            "feat/task",
+            "--allow",
+            "src/",
+        ],
+    );
+    task(&s, &["add", "follow-up", "--blocked-by", "1"]);
+    cmd(&s)
+        .args(["start", "--task", "2", "--branch", "feat/blocked"])
+        .assert()
+        .code(2);
+    assert!(!s.project.join(".git/refs/heads/feat/blocked").exists());
+    let job = result(&s, &["start", "--task", "1", "-a", "claude"], 0);
+    let id = job["id"].as_str().unwrap();
+    assert_eq!(job["task"]["id"], 1);
+    assert_eq!(job["task"]["generation"], 1);
+    assert_eq!(job["brief"]["swa"], "SWA-37");
+    assert_eq!(job["brief"]["goal"], "deliver parser");
+    assert_eq!(job["branch"], "feat/task");
+    assert_eq!(job["checks"][0]["exit_code"], 0);
+    assert!(job["review"]
+        .as_str()
+        .unwrap()
+        .contains("MIDAS_REVIEW: PASS"));
+    assert!(ready(&s).is_empty());
+    let review = task(&s, &["show", "1"]);
+    assert_eq!(review["status"], "review");
+    assert_eq!(review["job_id"], id);
+    assert!(review["owner"].is_null());
+    cmd(&s).args(["accept", id]).assert().code(2);
+    command(&s)
+        .args(["claim", "1", "--owner", "other"])
+        .assert()
+        .code(2);
+    cmd(&s).args(["start", "--task", "1"]).assert().code(2);
+    assert_eq!(task(&s, &["show", "1"]), review);
+    let wt = checkout(&job);
+    git(&wt, &["add", "src/result"], None);
+    git(&wt, &["commit", "-qm", "human"], None);
+    // A later failure inside outcome publication must roll back task closure too.
+    state_sql(&s,"CREATE TRIGGER fail_outcome BEFORE INSERT ON outcomes BEGIN SELECT RAISE(ABORT, 'rollback'); END;");
+    cmd(&s).args(["accept", id]).assert().code(1);
+    assert_eq!(task(&s, &["show", "1"]), review);
+    assert_eq!(result(&s, &["status", id], 0)["status"], "ready-for-review");
+    state_sql(&s, "DROP TRIGGER fail_outcome");
+    result(&s, &["accept", id], 0);
+    let closed = task(&s, &["show", "1"]);
+    assert_eq!(closed["status"], "closed");
+    assert_eq!(closed["job_id"], id);
+    assert_eq!(ready(&s), [2]);
+}
+
+#[test]
+fn failed_task_attempt_releases_resume_reclaims_and_human_rejection_reopens() {
+    let s = fixture("");
+    task(&s, &["add", "inspect"]);
+    s.fake("codex", "echo 'please log in' >&2; exit 1");
+    let failed = result(&s, &["start", "--task", "1", "-a", "codex"], 2);
+    let id = failed["id"].as_str().unwrap();
+    assert_eq!(failed["permission"], "read-only");
+    assert_eq!(failed["status"], "blocked: auth");
+    assert_eq!(ready(&s), [1]);
+    task(&s, &["claim", "1", "--owner", "second"]);
+    cmd(&s).args(["resume", id]).assert().code(2);
+    assert_eq!(s.log().lines().count(), 1);
+    task(
+        &s,
+        &["release", "1", "--owner", "second", "--generation", "2"],
+    );
+    s.fake("codex", "echo finished");
+    let resumed = result(&s, &["resume", id], 0);
+    assert_eq!(resumed["attempt"], 2);
+    assert_eq!(resumed["task"]["generation"], 3);
+    result(
+        &s,
+        &["accept", id, "--reject", "--reason", "needs changes"],
+        0,
+    );
+    assert_eq!(ready(&s), [1]);
+    assert_eq!(
+        task(&s, &["claim", "1", "--owner", "next"])["generation"],
+        4
+    );
+}
+
+fn waiting_job() -> Sandbox {
+    let s = fixture("");
+    task(&s, &["add", "read"]);
+    s.fake(
+        "codex",
+        r#"touch "$HOME/started"
+for i in $(seq 1 300); do test -e "$HOME/finish" && exit 0; sleep 0.05; done; exit 1"#,
+    );
+    s
+}
+
+#[test]
+fn task_job_heartbeats_and_manual_commands_cannot_bypass_its_supervisor() {
+    let s = waiting_job();
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| result(&s, &["start", "--task", "1", "-a", "codex"], 2));
+        wait_for_file(&s.home.join("started"));
+        let initial = task(&s, &["show", "1"]);
+        let job = initial["job_id"].as_str().unwrap();
+        assert_eq!(initial["owner"], job);
+        assert_eq!(initial["lease_seconds"], 60);
+        assert!(ready(&s).is_empty());
+        for verb in ["heartbeat", "release", "close"] {
+            command(&s)
+                .args([verb, "1", "--owner", job, "--generation", "1"])
+                .assert()
+                .code(2);
+        }
+        let started = std::time::Instant::now();
+        while task(&s, &["show", "1"])["expires_at"] == initial["expires_at"] {
+            assert!(
+                started.elapsed().as_secs() < 10,
+                "heartbeat never extended the lease"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let cancelled = result(&s, &["cancel", job], 0);
+        assert_eq!(cancelled["status"], "cancelled");
+        assert_eq!(running.join().unwrap(), cancelled);
+    });
+    assert_eq!(ready(&s), [1]);
+}
+
+#[test]
+fn replaced_job_cannot_publish_a_late_success_or_release_the_new_claim() {
+    let s = waiting_job();
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| result(&s, &["start", "--task", "1", "-a", "codex"], 2));
+        wait_for_file(&s.home.join("started"));
+        state_sql(&s, "UPDATE tasks SET expires_at=unixepoch()-1");
+        let replacement = task(&s, &["claim", "1", "--owner", "new"]);
+        assert_eq!(replacement["generation"], 2);
+        write(&s.home, "finish", "");
+        let ended = running.join().unwrap();
+        assert_eq!(ended["status"], "failed");
+        assert!(ended["reason"].as_str().unwrap().contains("claim expired"));
+        assert!(dir(&s, &ended).join("handoff.md").is_file());
+        cmd(&s)
+            .args(["accept", ended["id"].as_str().unwrap()])
+            .assert()
+            .code(2);
+        assert_eq!(task(&s, &["show", "1"]), replacement);
+    });
+}
+
+#[test]
+fn claim_rolls_back_if_job_publication_fails_and_invalid_sources_never_launch() {
+    let s = fixture("");
+    task(&s, &["add", "inspect"]);
+    for args in [
+        vec!["start", "--task", "1", "other"],
+        vec!["start", "--task", "1", "--goal", "other"],
+        vec!["queue", "add", "--task", "1"],
+        vec!["start", "--task", "1", "--permission", "workspace-write"],
+    ] {
+        cmd(&s).args(args).assert().failure();
+    }
+    state_sql(&s,"CREATE TRIGGER fail_start BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'rollback'); END;");
+    cmd(&s)
+        .args(["start", "--task", "1", "-a", "codex"])
+        .assert()
+        .code(1);
+    assert_eq!(result(&s, &["status"], 0), json!([]));
+    assert_eq!(ready(&s), [1]);
+    assert_eq!(task(&s, &["show", "1"])["generation"], 0);
+    assert!(s.log().is_empty());
+}
+
+#[test]
+fn configured_siblings_share_one_task_generation() {
+    let mut s = fixture("");
+    let clone = s.home.join("worker");
+    git(
+        &s.project,
+        &["clone", "--local", "-q", ".", clone.to_str().unwrap()],
+        None,
+    );
+    let config = format!(
+        "[jobs]\nsibling_clones=['{}','{}']\n",
+        clone.display(),
+        s.project.display()
+    );
+    for primary in [&clone, &s.project] {
+        write(primary, "midas.local.toml", &config);
+    }
+    task(&s, &["add", "shared"]);
+    let original = std::mem::replace(&mut s.project, clone);
+    task(&s, &["claim", "1", "--owner", "worker"]);
+    s.project = original;
+    assert!(ready(&s).is_empty());
+    assert_eq!(task(&s, &["show", "1"])["owner"], "worker");
+}
+
+#[test]
+fn heartbeat_loss_interrupts_a_still_running_job_and_fences_its_cleanup() {
+    let s = waiting_job();
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| result(&s, &["start", "--task", "1", "-a", "codex"], 2));
+        wait_for_file(&s.home.join("started"));
+        state_sql(&s, "UPDATE tasks SET expires_at=unixepoch()-1");
+        let replacement = task(&s, &["claim", "1", "--owner", "new"]);
+        let ended = running.join().unwrap();
+        assert_eq!(ended["status"], "failed");
+        assert!(ended["reason"]
+            .as_str()
+            .unwrap()
+            .contains("heartbeat failed"));
+        assert_eq!(task(&s, &["show", "1"]), replacement);
+    });
+}
+
+#[test]
+fn manual_claim_during_job_setup_wins_before_publication() {
+    let s = fixture("");
+    task(&s, &["add", "inspect"]);
+    executable(
+        &s,
+        "git",
+        r#"case "$*" in
+    *check-ref-format*)
+        touch "$HOME/checked"
+        for i in $(seq 1 160); do test -e "$HOME/go" && break; sleep 0.05; done ;;
+esac
+PATH="${PATH#*:}" exec git "$@""#,
+    );
+    std::thread::scope(|scope| {
+        let job = scope.spawn(|| {
+            cmd(&s)
+                .args(["start", "--task", "1", "-a", "codex"])
+                .output()
+                .unwrap()
+        });
+        wait_for_file(&s.home.join("checked"));
+        let manual = task(&s, &["claim", "1", "--owner", "winner"]);
+        write(&s.home, "go", "");
+        let rejection = job.join().unwrap();
+        assert_eq!(rejection.status.code(), Some(2), "{rejection:?}");
+        assert_eq!(manual, task(&s, &["show", "1"]));
+    });
+    assert!(s.log().is_empty());
+    assert_eq!(result(&s, &["status"], 0), json!([]));
+}
+
+#[test]
+fn task_human_output_includes_the_claim_token_and_full_saved_scope() {
+    let s = fixture("");
+    task(
+        &s,
+        &[
+            "add", "fix", "--swa", "SWA-34", "--branch", "feat/fix", "--allow", "src/",
+        ],
+    );
+    let human = || {
+        let mut command = s.midas();
+        command
+            .env("XDG_STATE_HOME", s.home.join("state"))
+            .arg("task");
+        command
+    };
+    human()
+        .args(["claim", "1", "--owner", "worker-a"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("worker-a · generation 1"));
+    human()
+        .args(["show", "1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("SWA-34"))
+        .stdout(predicate::str::contains("src/"))
+        .stdout(predicate::str::contains("feat/fix"));
 }

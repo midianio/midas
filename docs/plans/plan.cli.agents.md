@@ -486,6 +486,21 @@ examples and recovery steps. All seven commands support `--json`.
   replacement with the same name. Use the SQLite clock under the lock so no cleanup daemon is
   needed. Reject nested agent mutations to keep control with the supervisor.
 
+- `job start --task ID` uses the saved brief. Branch and verification overrides follow existing
+  job rules. An unscoped task defaults to read-only so a goal alone is runnable without granting
+  writes. Keep backfill separate because it snapshots a brief and may wait past a claim's expiry.
+- Check readiness early, then claim in the job-start transaction, including on resume. This
+  avoids holding a lease during setup and prevents failed SQL publication from stranding it.
+  Keep the project key and generation with the job. Renew a 60-second lease every five seconds
+  on a separate connection so a blocked provider, verification queue or cleanup cannot starve it.
+  On renewal failure interrupt the owned child and reject the result. Manual tokens cannot
+  modify a supervisor's claim.
+- Move to durable `review` at verified handoff so a human can take longer than the lease without
+  releasing duplicate work or unblocking dependents. Commit acceptance and closure together.
+  Rejection reopens the task. Failed, cancelled or interrupted attempts release their own claim.
+  Check generation and job identity on these writes, including recovery. A late success becomes
+  a failed job with evidence and cannot replace a newer worker's result.
+
 ### Phase 7: context and outcome learning
 
 - `midas context <task> --budget <tokens>`: a bounded brief with the goal, allowed paths,

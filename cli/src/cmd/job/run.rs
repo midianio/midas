@@ -1,4 +1,4 @@
-use super::{expected, store, workspace, Brief, Check, Job, Status, Store};
+use super::{expected, store, task, workspace, Brief, Check, Job, Status, Store};
 use crate::agent::adapter::{self, Invocation, RunSpec};
 use crate::agent::classify::classify;
 use crate::agent::config::{Env, Settings, SharedAgents};
@@ -21,7 +21,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[derive(Args)]
 pub struct Start {
     /// Path to a JSON brief or SWA-123 (a label only, never fetched).
-    source: String,
+    #[arg(required_unless_present = "task", conflicts_with = "task")]
+    source: Option<String>,
+    /// Claim a ready local task and use its saved brief.
+    #[arg(long,conflicts_with_all=["brief","goal"])]
+    task: Option<i64>,
+    #[command(flatten)]
+    options: Options,
+}
+
+#[derive(Args)]
+pub struct Options {
     /// Supply a JSON brief for an SWA label.
     #[arg(long, conflicts_with = "goal")]
     brief: Option<PathBuf>,
@@ -62,9 +72,9 @@ impl Brief {
     }
 }
 
-impl Start {
-    pub(super) fn load(&self) -> Result<Brief> {
-        let label = swa(&self.source);
+impl Options {
+    pub(super) fn load(&self, source: &str) -> Result<Brief> {
+        let label = swa(source);
         let mut brief: Brief = if let Some(goal) = &self.goal {
             ensure!(label, "--goal requires an SWA label");
             Brief {
@@ -86,7 +96,7 @@ impl Start {
                     .as_deref()
                     .context("SWA labels require --brief FILE or --goal TEXT (offline)")?
             } else {
-                Path::new(&self.source)
+                Path::new(source)
             };
             serde_json::from_slice(
                 &fs::read(path).with_context(|| format!("read brief {}", path.display()))?,
@@ -94,19 +104,23 @@ impl Start {
         };
         if label {
             ensure!(
-                brief.swa.as_ref().is_none_or(|id| id == &self.source),
+                brief.swa.as_ref().is_none_or(|id| id == source),
                 "conflicting SWA labels"
             );
-            brief.swa = Some(self.source.clone());
+            brief.swa = Some(source.to_owned());
         }
         brief.validate()?;
+        self.overrides(&mut brief);
+        Ok(brief)
+    }
+
+    fn overrides(&self, brief: &mut Brief) {
         if self.branch.is_some() {
             brief.branch = self.branch.clone();
         }
         if self.verify.is_some() {
             brief.verification = self.verify.clone();
         }
-        Ok(brief)
     }
 }
 
@@ -148,20 +162,42 @@ fn authorize(
 }
 
 pub(super) fn start(ctx: &Ctx, env: &Env, root: PathBuf, args: Start) -> CliResult {
-    let brief = args.load().map_err(|e| CliError::usage(format!("{e:#}")))?;
-    let prep = prepare(ctx, env, &root, brief, args.permission)?;
+    let options = args.options;
+    let mut permission = options.permission;
+    let (brief, link) = if let Some(id) = args.task {
+        let (mut brief, link) = task::load(ctx, env, &root, id)?;
+        options.overrides(&mut brief);
+        if brief.allowed_paths.is_empty() {
+            permission.get_or_insert(Permission::ReadOnly);
+        }
+        (brief, Some(link))
+    } else {
+        let source = args
+            .source
+            .as_deref()
+            .ok_or_else(|| CliError::usage("provide a brief, SWA label or --task"))?;
+        (
+            options
+                .load(source)
+                .map_err(|e| CliError::usage(format!("{e:#}")))?,
+            None,
+        )
+    };
+    let mut prep = prepare(ctx, env, &root, brief, permission)?;
+    prep.task = link;
     let selection = route_job(
         ctx,
         env,
         &prep.brief,
         prep.permission,
         &prep.settings,
-        args.agent,
+        options.agent,
     )?;
     begin(ctx, env, &mut Store::open(root)?, prep, selection, None)
 }
 
 pub(super) struct Prepared {
+    task: Option<task::Link>,
     pub brief: Brief,
     pub permission: Permission,
     pub settings: Settings,
@@ -208,6 +244,7 @@ pub(super) fn prepare(
     }
     let settings = workspace::settings(&repo, &project, env, shared).map_err(expected)?;
     Ok(Prepared {
+        task: None,
         brief,
         permission,
         settings,
@@ -227,6 +264,7 @@ pub(super) fn begin(
     dispatch: Option<super::queue::Dispatch>,
 ) -> CliResult {
     let Prepared {
+        task,
         brief,
         permission,
         settings,
@@ -268,6 +306,7 @@ pub(super) fn begin(
     );
 
     let mut job = Job {
+        task,
         usage: vec![],
         queue_id: dispatch.as_ref().map(|d| d.id),
         skipped: vec![],
@@ -414,7 +453,9 @@ fn launch(
     job.warnings.clear();
     job.slice_active = preflight.is_none() && resources::available();
     job.reason = "agent".into();
-    store.save(job, "started")?;
+    store
+        .save(job, "started")
+        .map_err(store::publication_error)?;
     drop(admission);
     ctx.out.step(format!(
         "{} · {} · {}",
@@ -423,6 +464,14 @@ fn launch(
         dir.display()
     ));
     let interrupted = agent::interrupt_flag();
+    let heartbeat = job.task.clone().map(|link| {
+        task::Heartbeat::start(
+            store.root.clone(),
+            link,
+            job.id.clone(),
+            interrupted.clone(),
+        )
+    });
     let started = Instant::now();
     let systemd = preflight.is_none()
         && match store.cap_slice(settings.limits().slice_memory_max, false) {
@@ -496,6 +545,13 @@ fn launch(
         }
         job.reason.push_str(" (oom_kill in job scope)");
     }
+    if let Some(heartbeat) = heartbeat {
+        if let Err(error) = heartbeat.stop() {
+            job.status = Status::Failed;
+            job.reason = format!("task heartbeat failed: {error:#}");
+        }
+    }
+    run.store.finish(job, "finished")?;
     if job.status != Status::ReadyForReview {
         let handoff = format!("{}\n\nResume explicitly with `midas job resume {}`. Inspect the saved patch and previous edits before continuing.\n\n{}",job.report(),job.id,serde_json::to_string_pretty(&job.brief).map_err(CliError::tool)?);
         fs::write(run.attempt.join("handoff.md"), &handoff)?;
@@ -505,7 +561,6 @@ fn launch(
         fs::remove_file(dir.join("handoff.md"))?;
     }
     writeln!(run.log, "{}", job.line())?;
-    store.finish(job, "finished")?;
     for warning in &job.warnings {
         ctx.out.warn(warning);
     }
@@ -860,6 +915,9 @@ pub(super) fn resume(
     ) {
         return Err(CliError::expected("only stopped or failed jobs may resume"));
     }
+    if let Some(link) = &job.task {
+        link.ready(store)?;
+    }
     let _checkout = lock(&store.root, &job.worktree)?;
     workspace::validate(&job).map_err(expected)?;
     workspace::check_local(&job).map_err(expected)?;
@@ -877,14 +935,14 @@ pub(super) fn resume(
             ));
         }
         workspace::snapshot(&mut job, &previous, true)?;
-        store.save(&job, "adopted")?;
+        store.save(&mut job, "adopted")?;
     } else if job.result_tree.is_some() {
         workspace::unchanged(&job, &previous).map_err(expected)?;
     } else {
         // A hard crash may leave edits before the first checkpoint. Save them
         // against the abandoned attempt before permitting another launch.
         workspace::snapshot(&mut job, &previous, false)?;
-        store.save(&job, "recovered")?;
+        store.save(&mut job, "recovered")?;
     }
     let (agent, model, preflight) = route_job(
         ctx,

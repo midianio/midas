@@ -1,7 +1,8 @@
 //! SQLite owns transitions. A per-job file lock serializes writers and is released on
 //! process death, so recovery never has to guess whether a recorded PID still belongs to us.
-use super::{Job, Status};
+use super::{task, Job, Status};
 use crate::agent::{config::Env, quota};
+use crate::core::CliError;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::json;
 use sqlx::{sqlite::SqliteConnectOptions, Connection, SqliteConnection};
@@ -73,6 +74,10 @@ pub(super) fn writer(dir: &Path) -> Result<File> {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     bail!("job is running")
+}
+
+pub(super) fn publication_error(error: anyhow::Error) -> CliError {
+    error.downcast::<CliError>().unwrap_or_else(CliError::tool)
 }
 
 impl Store {
@@ -323,13 +328,14 @@ impl Store {
     }
 
     /// Caller owns owner.lock through the SQL commit and the subsequent export.
-    pub fn save(&mut self, job: &Job, kind: &str) -> Result<()> {
-        let now = quota::now_epoch();
-        let doc = serde_json::to_string(job)?;
-        let body = json!({"v":1, "job":job.id, "type":kind, "at":now, "attempt":job.attempt,
-            "agent":job.agent,"warnings":job.warnings,"status":job.status,"reason":job.reason,"patch_sha256":job.patch_sha256});
+    pub fn save(&mut self, job: &mut Job, kind: &str) -> Result<()> {
         self.rt.block_on(async {
-            let mut tx = self.db.begin().await?;
+            let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+            task::transition(&mut tx, job, kind).await?;
+            let now = quota::now_epoch();
+            let doc = serde_json::to_string(&*job)?;
+            let body = json!({"v":1, "job":job.id, "type":kind, "at":now, "attempt":job.attempt,
+                "task":job.task,"agent":job.agent,"warnings":job.warnings,"status":job.status,"reason":job.reason,"patch_sha256":job.patch_sha256});
             if let Some(id) = job.queue_id.filter(|_| kind == "started" && job.attempt == 1) {
                 let removed = sqlx::query("DELETE FROM backfill WHERE id=?").bind(id).execute(&mut *tx).await?;
                 ensure!(removed.rows_affected()==1,"queue item already removed or started");
@@ -472,7 +478,7 @@ mod tests {
         let mut store = Store::open(root).unwrap();
         assert_eq!(store.ids().unwrap(), ["Jold"]);
         let id = store.enqueue("repo", "{}".into()).unwrap();
-        let job: Job=serde_json::from_value(json!({
+        let mut job: Job=serde_json::from_value(json!({
             "id":"Jnew","brief":{"goal":"review"},"worktree":"/test","repository":"/test",
             "contributors":[],"branch":"main","base_sha":"a","policy_sha":"b","permission":"read-only",
             "agent":"codex","attempt":1,"status":"running","reason":"","duration_ms":0,
@@ -481,7 +487,7 @@ mod tests {
         store.rt.block_on(sqlx::raw_sql(
             "CREATE TRIGGER fail_before_publication BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'test rollback'); END;"
         ).execute(&mut store.db)).unwrap();
-        assert!(store.save(&job, "started").is_err());
+        assert!(store.save(&mut job, "started").is_err());
         assert_eq!(store.queued("repo").unwrap().len(), 1);
         assert_eq!(store.ids().unwrap(), ["Jold"]);
         assert!(store.queued("other").unwrap().is_empty());
@@ -492,7 +498,7 @@ mod tests {
     fn live_owner_prevents_recovery_and_sql_repairs_a_torn_export() {
         let temp = tempfile::tempdir().unwrap();
         let mut store = Store::open(temp.path().to_owned()).unwrap();
-        let job: Job = serde_json::from_value(json!({
+        let mut job: Job = serde_json::from_value(json!({
             "id":"J1","brief":{"goal":"goal"},"worktree":"/missing","repository":"/missing","contributors":[],"branch":"job",
             "base_sha":"a","policy_sha":"b","permission":"workspace-write","agent":"codex",
             "attempt":1,"status":"running","reason":"","duration_ms":0,
@@ -502,7 +508,7 @@ mod tests {
         let dir = store.dir(&job);
         private_dir(&dir).unwrap();
         let lock = owner(&dir).unwrap().unwrap();
-        store.save(&job, "started").unwrap();
+        store.save(&mut job, "started").unwrap();
         assert_eq!(store.inspect("J1").unwrap().status, Status::Running);
         let path = dir.join("events.jsonl");
         let first = fs::read_to_string(&path).unwrap();
