@@ -329,6 +329,11 @@ impl Store {
 
     /// Caller owns owner.lock through the SQL commit and the subsequent export.
     pub fn save(&mut self, job: &mut Job, kind: &str) -> Result<()> {
+        self.commit(job, kind)?;
+        self.export(job)
+    }
+
+    pub fn commit(&mut self, job: &mut Job, kind: &str) -> Result<()> {
         self.rt.block_on(async {
             let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
             task::transition(&mut tx, job, kind).await?;
@@ -361,11 +366,10 @@ impl Store {
             sqlx::query("INSERT INTO events(job,body) VALUES(?,?)").bind(&job.id).bind(body.to_string()).execute(&mut *tx).await?;
             tx.commit().await?;
             Ok::<_,anyhow::Error>(())
-        })?;
-        self.export(job)
+        })
     }
 
-    fn export(&mut self, job: &Job) -> Result<()> {
+    pub fn export(&mut self, job: &Job) -> Result<()> {
         let dir = self.dir(job);
         let rows: Vec<(i64, String)> = self.rt.block_on(
             sqlx::query_as("SELECT seq,body FROM events WHERE job=? ORDER BY seq")

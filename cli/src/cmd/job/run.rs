@@ -280,76 +280,114 @@ pub(super) fn begin(
         None => workspace::new_path(&repo, &name).map_err(expected)?,
     };
     let _checkout = lock(&store.root, &worktree)?;
-    if existing.is_none() {
-        workspace::create(&repo, &name, &policy_sha, &store.root, &project, &worktree)
-            .map_err(expected)?;
-    }
-    workspace::validate_config(&worktree, &project).map_err(expected)?;
-    if !workspace::git(
-        &worktree,
-        &["status", "--porcelain", "-z", "--untracked-files=all"],
-    )?
-    .is_empty()
-    {
-        return Err(CliError::expected(
-            "job checkout is dirty; start from a clean worktree or resume an existing job",
-        ));
-    }
-    let base_sha = workspace::git(&worktree, &["rev-parse", "HEAD"])?;
-    let id = format!(
-        "J{:x}{:x}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(CliError::tool)?
-            .as_nanos(),
-        std::process::id()
-    );
-
-    let mut job = Job {
-        task,
-        usage: vec![],
-        queue_id: dispatch.as_ref().map(|d| d.id),
-        skipped: vec![],
-        id,
-        brief,
-        worktree,
-        repository: repo.main_worktree,
-        project,
-        local_state: None,
-        limits: None,
-        units: vec![],
-        warnings: vec![],
-        slice_active: false,
-        contributors: vec![],
-        branch: name,
-        base_sha,
-        policy_sha,
-        agent,
-        model,
-        permission,
-        attempt: 1,
-        status: Status::Running,
-        reason: String::new(),
-        duration_ms: 0,
-        answer: String::new(),
-        result_tree: None,
-        patch_sha256: None,
-        patch_file: None,
-        changed_paths: vec![],
-        scope_drift: vec![],
-        checks: vec![],
-        review: None,
-        outcome: None,
+    let created = if existing.is_none() {
+        Some(
+            workspace::create(&repo, &name, &policy_sha, &store.root, &project, &worktree)
+                .map_err(expected)?,
+        )
+    } else {
+        None
     };
-    workspace::validate(&job).map_err(expected)?;
-    let dir = store.dir(&job);
-    store::private_dir(&dir)?;
-    let _owner = store::owner(&dir)?.ok_or_else(|| CliError::expected("job already running"))?;
-    let admission = dispatch.map(|d| {
-        job.skipped = d.skipped;
-        d.admission
-    });
-    launch(ctx, env, store, &mut job, &settings, preflight, admission)
+    let mut published = false;
+    let mut new_dir = None;
+    let result = (|| {
+        workspace::validate_config(&worktree, &project).map_err(expected)?;
+        if !workspace::git(
+            &worktree,
+            &["status", "--porcelain", "-z", "--untracked-files=all"],
+        )?
+        .is_empty()
+        {
+            return Err(CliError::expected(
+                "job checkout is dirty; start from a clean worktree or resume an existing job",
+            ));
+        }
+        let base_sha = workspace::git(&worktree, &["rev-parse", "HEAD"])?;
+        let id = format!(
+            "J{:x}{:x}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(CliError::tool)?
+                .as_nanos(),
+            std::process::id()
+        );
+
+        let mut job = Job {
+            task,
+            usage: vec![],
+            queue_id: dispatch.as_ref().map(|d| d.id),
+            skipped: vec![],
+            id,
+            brief,
+            worktree,
+            repository: repo.main_worktree.clone(),
+            project,
+            local_state: None,
+            limits: None,
+            units: vec![],
+            warnings: vec![],
+            slice_active: false,
+            contributors: vec![],
+            branch: name,
+            base_sha,
+            policy_sha,
+            agent,
+            model,
+            permission,
+            attempt: 1,
+            status: Status::Running,
+            reason: String::new(),
+            duration_ms: 0,
+            answer: String::new(),
+            result_tree: None,
+            patch_sha256: None,
+            patch_file: None,
+            changed_paths: vec![],
+            scope_drift: vec![],
+            checks: vec![],
+            review: None,
+            outcome: None,
+        };
+        workspace::validate(&job).map_err(expected)?;
+        let dir = store.dir(&job);
+        // Reserve this ID exclusively before allowing rollback to delete anything.
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir)?;
+        new_dir = Some(dir.clone());
+        let _owner =
+            store::owner(&dir)?.ok_or_else(|| CliError::expected("job already running"))?;
+        if let Some(d) = dispatch {
+            job.skipped = d.skipped;
+        }
+        launch(
+            ctx,
+            env,
+            store,
+            &mut job,
+            &settings,
+            preflight,
+            Some(&mut published),
+        )
+    })();
+    if !published {
+        if let Some(dir) = new_dir {
+            if let Err(e) = fs::remove_dir_all(&dir) {
+                ctx.out
+                    .warn(format!("could not roll back {}: {e}", dir.display()));
+            }
+        }
+        if let Some(created) = created {
+            if let Err(e) = created.rollback(&repo) {
+                ctx.out.warn(format!("could not roll back checkout: {e:#}"));
+            }
+        }
+    }
+    result
 }
 
 fn lock(state: &Path, path: &Path) -> Result<File, CliError> {
@@ -410,7 +448,7 @@ fn launch(
     job: &mut Job,
     settings: &Settings,
     preflight: Option<(Status, String)>,
-    admission: Option<File>,
+    published: Option<&mut bool>,
 ) -> CliResult {
     let dir = store.dir(job);
     let attempt = dir.join(format!("attempt-{}", job.attempt));
@@ -424,11 +462,14 @@ fn launch(
         "\n--- {} attempt {} · {} ---",
         job.id, job.attempt, job.agent
     )?;
-    let queued = admission.is_some();
-    let admission = match admission {
-        Some(lock) => lock,
-        None => store.admission()?,
-    };
+    let queued = job.queue_id.is_some() && job.attempt == 1;
+    let admission = store.admission()?;
+    if queued {
+        if let Some(reason) = super::queue::defer(store, settings, job.agent, job.model.as_deref())?
+        {
+            return Err(CliError::expected(reason));
+        }
+    }
     let preflight = if !queued && preflight.is_none() {
         super::budget::check(ctx, store, settings, job.agent, job.model.as_deref())?
     } else {
@@ -454,9 +495,13 @@ fn launch(
     job.slice_active = preflight.is_none() && resources::available();
     job.reason = "agent".into();
     store
-        .save(job, "started")
+        .commit(job, "started")
         .map_err(store::publication_error)?;
+    if let Some(published) = published {
+        *published = true;
+    }
     drop(admission);
+    store.export(job)?;
     ctx.out.step(format!(
         "{} · {} · {}",
         job.id,

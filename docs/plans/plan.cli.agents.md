@@ -458,7 +458,7 @@ examples and recovery steps. All seven commands support `--json`.
   reasons for skipped items and continue only while the failed item's row still exists. Its
   deletion proves publication even if exporting the new job subsequently fails.
 - Review #7 and #9. Recheck idleness and due windows under admission before checkout allocation,
-  holding the lock through publication to avoid debris on deferral. Require one-minute Linux load
+  then again after checkout (Phase 6 review #9). Require one-minute Linux load
   below 75% of available CPUs as a cheap indication of spare capacity. Defer on unknown load.
   Debug builds can read fixture proc files so tests are independent of host pressure.
 
@@ -511,6 +511,12 @@ See the [task guide](../../cli/README.md#local-tasks-and-claims) for the CLI and
   on a fresh connection for up to one lease since confirmation. A zero-row update proves loss
   immediately. Test late handoff, transient errors, review edits, blocked and closed resumes,
   and recovery of a still-live lease through inspection after supervisor death.
+
+- Review #4 and #9. Hold the destination lock through checkout, recheck backfill readiness
+  under global admission after Git hooks and claim in the publication transaction. Before SQL
+  commit, roll back the exclusive job directory, clean new checkout, exact registry entry
+  and unchanged new ref on failure. Preserve reused branches and published work even if
+  exporting the manifest fails. This keeps slow hooks out of the global lock.
 
 ### Phase 7: context and outcome learning
 

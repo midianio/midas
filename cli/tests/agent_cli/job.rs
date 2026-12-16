@@ -2434,3 +2434,77 @@ PATH="${PATH#*:}" exec git "$@""#,
         .unwrap()
         .contains("memory"));
 }
+
+fn assert_rolled_back(s: &Sandbox, slug: &str) {
+    assert!(!s
+        .project
+        .join(format!(".git/refs/heads/feat/{slug}"))
+        .exists());
+    assert!(!s._keep.path().join(format!("project-feat-{slug}")).exists());
+    let registry: Value =
+        serde_json::from_slice(&fs::read(s.project.join(".git/midas-instances.json")).unwrap())
+            .unwrap();
+    assert_eq!(registry["instances"], serde_json::json!([]));
+    assert_eq!(
+        fs::read_dir(s.home.join("state/midas/jobs"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[cfg(all(target_os = "linux", debug_assertions))]
+#[test]
+fn slow_queue_checkout_allows_budget_and_rolls_back_on_late_deferral() {
+    let s = fixture("");
+    usage_snapshot(&s, "codex", 1800, 0.25);
+    result(
+        &s,
+        &[
+            "queue",
+            "add",
+            "SWA-1",
+            "--goal",
+            "later",
+            "-a",
+            "codex",
+            "--branch",
+            "feat/slow",
+        ],
+        0,
+    );
+    let hook = s.project.join(".git/hooks/post-checkout");
+    fs::write(
+        &hook,
+        r#"#!/bin/sh
+touch "$HOME/slow"
+for i in $(seq 1 160); do test -e "$HOME/go" && exit 0; sleep 0.05; done
+exit 1
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    std::thread::scope(|scope| {
+        let slow = scope.spawn(|| result(&s, &["queue", "run-due"], 0));
+        wait_for_file(&s.home.join("slow"));
+        s.midas()
+            .env("XDG_STATE_HOME", s.home.join("state"))
+            .args(["budget", "--json"])
+            .assert()
+            .success();
+        write(&s.home, "loadavg", "999999");
+        write(&s.home, "go", "");
+        let deferred = slow.join().unwrap();
+        assert_eq!(deferred["ran"], false);
+        assert!(deferred["skipped"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("CPU"));
+    });
+    assert_rolled_back(&s, "slow");
+    assert_eq!(
+        result(&s, &["queue", "list"], 0).as_array().unwrap().len(),
+        1
+    );
+    assert!(s.log().is_empty());
+}

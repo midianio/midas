@@ -504,8 +504,11 @@ fn heartbeat_loss_interrupts_a_still_running_job_and_fences_its_cleanup() {
 
 #[test]
 fn manual_claim_during_job_setup_wins_before_publication() {
-    let s = fixture("");
-    task(&s, &["add", "inspect"]);
+    let s = fixture(VERIFY);
+    task(
+        &s,
+        &["add", "write", "--branch", "feat/race", "--allow", "src/"],
+    );
     executable(
         &s,
         "git",
@@ -530,6 +533,7 @@ PATH="${PATH#*:}" exec git "$@""#,
         assert_eq!(rejection.status.code(), Some(2), "{rejection:?}");
         assert_eq!(manual, task(&s, &["show", "1"]));
     });
+    assert_rolled_back(&s, "race");
     assert!(s.log().is_empty());
     assert_eq!(result(&s, &["status"], 0), json!([]));
 }

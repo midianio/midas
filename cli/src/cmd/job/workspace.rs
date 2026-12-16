@@ -1,7 +1,10 @@
 //! Local Git only. Use flow's worktree primitives without its fetch, env or data setup.
 use super::{Brief, Job, Permission};
 use crate::agent::config::{self, Env, Settings};
-use crate::flow::{config as flow, git, instance::Repo};
+use crate::flow::{
+    config as flow, git,
+    instance::{Instance, Repo},
+};
 use anyhow::{bail, ensure, Context, Result};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use sha2::{Digest, Sha256};
@@ -196,6 +199,28 @@ pub(super) fn new_path(repo: &Repo, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+pub(super) struct Created {
+    instance: Instance,
+    new_tip: Option<String>,
+}
+
+impl Created {
+    pub fn rollback(self, repo: &Repo) -> Result<()> {
+        let instance = self.instance;
+        ensure!(
+            branch(&instance.path)? == instance.branch,
+            "checkout branch changed during setup"
+        );
+        remove_checkout(
+            repo,
+            &instance.path,
+            &instance.branch,
+            self.new_tip,
+            Some(&instance),
+        )
+    }
+}
+
 /// The caller holds the per-path checkout lock, including during Git hooks.
 pub(super) fn create(
     repo: &Repo,
@@ -204,7 +229,7 @@ pub(super) fn create(
     state: &Path,
     project: &Path,
     path: &Path,
-) -> Result<()> {
+) -> Result<Created> {
     let slug = flow::slugify(name).replace('_', "-");
     let root = &repo.main_worktree;
     ensure!(
@@ -236,21 +261,41 @@ pub(super) fn create(
     }
     let result =
         validate_config(path, project).and_then(|()| repo.update(|reg| reg.add(&slug, path, name)));
-    if let Err(error) = result {
-        git::worktree_remove(root, path)
-            .with_context(|| format!("{error:#}; could not remove {}", path.display()))?;
-        if let Some(tip) = new_tip {
-            // Compare-and-delete only our unchanged tip, never a reused branch.
-            let checkouts = git(root, &["worktree", "list", "--porcelain"])?;
-            if !checkouts
-                .lines()
-                .any(|l| l == format!("branch {reference}"))
-            {
-                git(root, &["update-ref", "-d", &reference, &tip])
-                    .with_context(|| format!("{error:#}; could not roll back {name}"))?;
-            }
+    match result {
+        Ok(instance) => Ok(Created { instance, new_tip }),
+        Err(error) => {
+            remove_checkout(repo, path, name, new_tip, None)
+                .with_context(|| format!("{error:#}; could not roll back {}", path.display()))?;
+            Err(error)
         }
-        return Err(error);
+    }
+}
+
+fn remove_checkout(
+    repo: &Repo,
+    path: &Path,
+    name: &str,
+    new_tip: Option<String>,
+    registered: Option<&Instance>,
+) -> Result<()> {
+    let root = &repo.main_worktree;
+    // Never force removal of a dirty checkout. Only unregister the instance we added.
+    git::worktree_remove(root, path)?;
+    if let Some(ours) = registered {
+        repo.update(|reg| {
+            reg.instances.retain(|i| i != ours);
+            Ok(())
+        })?;
+    }
+    if let Some(tip) = new_tip {
+        let reference = format!("refs/heads/{name}");
+        let checkouts = git(root, &["worktree", "list", "--porcelain"])?;
+        if !checkouts
+            .lines()
+            .any(|l| l == format!("branch {reference}"))
+        {
+            git(root, &["update-ref", "-d", &reference, &tip])?;
+        }
     }
     Ok(())
 }

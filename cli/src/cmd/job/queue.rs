@@ -52,7 +52,6 @@ pub(super) struct Skip {
 
 pub(super) struct Dispatch {
     pub id: i64,
-    pub admission: std::fs::File,
     pub skipped: Vec<Skip>,
 }
 
@@ -214,7 +213,7 @@ fn busy(store: &mut Store) -> Result<Option<&'static str>> {
     Ok(None)
 }
 
-fn defer(
+pub(super) fn defer(
     store: &mut Store,
     settings: &Settings,
     agent: AgentId,
@@ -323,9 +322,12 @@ fn dispatch(ctx: &Ctx, env: &Env, store: &mut Store, entry: Entry, skipped: &[Sk
             store.last_call(score.agent)?,
             true,
         ) {
-            let admission = store.admission()?;
-            if let Some(reason) = defer(store, settings, score.agent, score.model.as_deref())? {
-                return Err(CliError::expected(reason));
+            // Cheap precheck. Launch checks again under admission after checkout.
+            {
+                let _guard = store.admission()?;
+                if let Some(reason) = defer(store, settings, score.agent, score.model.as_deref())? {
+                    return Err(CliError::expected(reason));
+                }
             }
             return jobs::begin(
                 ctx,
@@ -335,7 +337,6 @@ fn dispatch(ctx: &Ctx, env: &Env, store: &mut Store, entry: Entry, skipped: &[Sk
                 (score.agent, score.model, None),
                 Some(Dispatch {
                     id,
-                    admission,
                     skipped: skipped.to_vec(),
                 }),
             );
