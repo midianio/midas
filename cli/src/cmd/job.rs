@@ -3,6 +3,7 @@ pub(crate) mod budget;
 mod queue;
 mod run;
 pub(super) mod store;
+pub(crate) mod task;
 mod workspace;
 
 use crate::agent::{config::Env, AgentId, Permission};

@@ -50,6 +50,18 @@ fn swa(s: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
 }
 
+impl Brief {
+    pub(super) fn validate(&self) -> Result<()> {
+        ensure!(
+            self.swa.as_deref().is_none_or(swa),
+            "expected SWA-123 label"
+        );
+        ensure!(!self.goal.trim().is_empty(), "brief goal is empty");
+        workspace::allowed(self)?;
+        Ok(())
+    }
+}
+
 impl Start {
     pub(super) fn load(&self) -> Result<Brief> {
         let label = swa(&self.source);
@@ -87,12 +99,7 @@ impl Start {
             );
             brief.swa = Some(self.source.clone());
         }
-        ensure!(
-            brief.swa.as_deref().is_none_or(swa),
-            "expected SWA-123 label"
-        );
-        ensure!(!brief.goal.trim().is_empty(), "brief goal is empty");
-        workspace::allowed(&brief)?;
+        brief.validate()?;
         if self.branch.is_some() {
             brief.branch = self.branch.clone();
         }

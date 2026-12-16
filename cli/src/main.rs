@@ -72,6 +72,11 @@ enum Commands {
         #[command(subcommand)]
         cmd: cmd::job::JobCmd,
     },
+    /// Coordinate offline tasks, dependencies and leased claims for this project.
+    Task {
+        #[command(subcommand)]
+        cmd: cmd::job::task::Command,
+    },
     /// Lint the repo against the pinned standard — the mechanical conformance gate.
     Check {
         /// Scan only files changed vs origin/<trunk> (+ untracked) — the fast pre-commit pass.
@@ -184,6 +189,7 @@ fn main() {
         }
         Commands::Agent { cmd } => cmd::agent::run(&ctx, cmd),
         Commands::Budget => cmd::job::budget::show(&ctx),
+        Commands::Task { cmd } => cmd::job::task::run(&ctx, cmd),
         Commands::Job { cmd } => cmd::job::run(&ctx, cmd),
         Commands::Check { changed, base } => cmd::check::run(&ctx, changed, base),
         Commands::Drift {

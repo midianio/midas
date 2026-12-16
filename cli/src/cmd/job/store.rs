@@ -12,8 +12,8 @@ use tokio::runtime::Runtime;
 
 pub(super) struct Store {
     pub root: PathBuf,
-    db: SqliteConnection,
-    rt: Runtime,
+    pub(super) db: SqliteConnection,
+    pub(super) rt: Runtime,
 }
 
 pub(in crate::cmd) fn private_dir(path: &Path) -> Result<()> {
@@ -103,11 +103,16 @@ impl Store {
                         .execute(&mut *tx)
                         .await?;
                 }
-                1 | 2 => {}
+                1..=3 => {}
                 _ => bail!("unsupported job database version {version}"),
             }
             if version < 2 {
                 sqlx::raw_sql(include_str!("queue.sql"))
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            if version < 3 {
+                sqlx::raw_sql(include_str!("tasks.sql"))
                     .execute(&mut *tx)
                     .await?;
             }
@@ -425,14 +430,34 @@ mod tests {
         let mut store = Store::open(root.clone()).unwrap();
         store
             .rt
-            .block_on(sqlx::query("PRAGMA user_version=3").execute(&mut store.db))
+            .block_on(sqlx::query("PRAGMA user_version=4").execute(&mut store.db))
             .unwrap();
         drop(store);
         assert!(Store::open(root)
             .err()
             .unwrap()
             .to_string()
-            .contains("version 3"));
+            .contains("version 4"));
+    }
+
+    #[test]
+    fn version_two_queue_survives_task_migration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(tmp.path().to_owned()).unwrap();
+        let id = store.enqueue("project", "brief".into()).unwrap();
+        store.rt.block_on(sqlx::raw_sql(
+            "DROP VIEW ready_tasks; DROP VIEW unresolved; DROP TABLE task_edges; DROP TABLE tasks; PRAGMA user_version=2;"
+        ).execute(&mut store.db)).unwrap();
+        drop(store);
+        let mut store = Store::open(tmp.path().to_owned()).unwrap();
+        assert_eq!(store.queued("project").unwrap(), [(id, "brief".into())]);
+        let count: i64 = store
+            .rt
+            .block_on(
+                sqlx::query_scalar("SELECT count(*) FROM ready_tasks").fetch_one(&mut store.db),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
     }
 
     #[test]
@@ -441,7 +466,7 @@ mod tests {
         let root = temp.path().to_owned();
         let mut store = Store::open(root.clone()).unwrap();
         store.rt.block_on(sqlx::raw_sql(
-            "DROP TABLE backfill; DROP TABLE last_call; INSERT INTO jobs VALUES('Jold',1,'{}'); PRAGMA user_version=1;"
+            "DROP VIEW ready_tasks; DROP VIEW unresolved; DROP TABLE task_edges; DROP TABLE tasks; DROP TABLE backfill; DROP TABLE last_call; INSERT INTO jobs VALUES('Jold',1,'{}'); PRAGMA user_version=1;"
         ).execute(&mut store.db)).unwrap();
         drop(store);
         let mut store = Store::open(root).unwrap();

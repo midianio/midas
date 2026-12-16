@@ -469,6 +469,23 @@ examples and recovery steps. All seven commands support `--json`.
   crashed worker's task comes back and a late result from a replaced worker is rejected.
 - Linear Swarm stays the human-facing tracker; tasks link to it by `SWA-123`. No second backlog.
 
+#### Decisions
+
+- Store tasks, edges and claims only in the private SQLite database (v3). Keep the brief
+  alongside the task so work can run offline. One transaction can coordinate claims and jobs
+  without touching the checkout or synchronizing a second backlog. Use the primary checkout
+  plus project path as the key, or the first configured sibling when the list includes this
+  checkout. Linked worktrees share tasks. Clones need matching ordered lists.
+- Use numeric IDs and optional offline SWA labels. Accept goal text or a strict JSON brief,
+  with repeatable `--blocked-by` and a later `block-on`. Only change edges on open unclaimed
+  tasks so the worker's prerequisites stay stable. Serialize recursive cycle checks and writes
+  with BEGIN IMMEDIATE, including all edges on add. Repeated edges are harmless.
+- Share one ready view between selection and claim. Manual claims default to five minutes,
+  adjustable from one second to one day. Check owner, generation and unexpired lease on every
+  heartbeat, release or close. Keep the generation across expiry and release to fence even a
+  replacement with the same name. Use the SQLite clock under the lock so no cleanup daemon is
+  needed. Reject nested agent mutations to keep control with the supervisor.
+
 ### Phase 7: context and outcome learning
 
 - `midas context <task> --budget <tokens>`: a bounded brief with the goal, allowed paths,
