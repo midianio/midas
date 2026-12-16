@@ -29,7 +29,7 @@ pub enum Command {
         #[arg(long,default_value_t=300,value_parser=clap::value_parser!(i64).range(1..=86400))]
         lease_seconds: i64,
     },
-    /// Renew an unexpired manual claim for its original duration.
+    /// Renew a matching manual claim for its original duration.
     Heartbeat(Token),
     /// Return a manually claimed task to the ready pool.
     Release(Token),
@@ -264,7 +264,7 @@ async fn execute(db: &mut SqliteConnection, key: &str, cmd: Command) -> Result<O
             };
             let sql = format!(
                 "UPDATE tasks SET {change} WHERE project=? AND id=? AND status='open'
-                AND job_id IS NULL AND owner=? AND generation=? AND expires_at>unixepoch()"
+                AND job_id IS NULL AND owner=? AND generation=?"
             );
             let result = sqlx::query(&sql)
                 .bind(key)
@@ -276,7 +276,7 @@ async fn execute(db: &mut SqliteConnection, key: &str, cmd: Command) -> Result<O
                 .map_err(CliError::tool)?;
             if result.rows_affected() != 1 {
                 return Err(CliError::expected(
-                    "no matching live manual claim (check owner, generation and expiry)",
+                    "no matching manual claim (check owner and generation)",
                 ));
             }
             Some(token.id)
@@ -364,6 +364,14 @@ async fn edge(db: &mut SqliteConnection, key: &str, id: i64, blocker: i64) -> Re
     if cycle {
         return Err(CliError::expected("dependency would create a cycle"));
     }
+    // Editing prerequisites after expiry must fence the old worker just like replacement.
+    sqlx::query(
+        "UPDATE tasks SET owner=NULL,job_id=NULL,expires_at=NULL,lease_seconds=NULL WHERE id=?",
+    )
+    .bind(id)
+    .execute(&mut *db)
+    .await
+    .map_err(CliError::tool)?;
     sqlx::query("INSERT INTO task_edges(task,blocker) VALUES(?,?) ON CONFLICT DO NOTHING")
         .bind(id)
         .bind(blocker)
@@ -470,8 +478,7 @@ pub(super) async fn transition(
             let review = job.status == Status::ReadyForReview;
             let result = sqlx::query(
                 "UPDATE tasks SET status=?, job_id=?, owner=NULL,expires_at=NULL,lease_seconds=NULL
-                 WHERE id=? AND project=? AND generation=? AND job_id=? AND status='open'
-                 AND expires_at>unixepoch()",
+                 WHERE id=? AND project=? AND generation=? AND job_id=? AND status='open'",
             )
             .bind(if review { "review" } else { "open" })
             .bind(review.then_some(&job.id))
@@ -484,7 +491,7 @@ pub(super) async fn transition(
             if result.rows_affected() != 1 && review {
                 // Preserve evidence for the old job, never publish a late result for acceptance.
                 job.status = Status::Failed;
-                job.reason = "task claim expired or was replaced before handoff".into();
+                job.reason = "task claim was replaced before handoff".into();
             }
         }
         "accepted" | "rejected" => {
@@ -549,26 +556,38 @@ fn renew(
     job: String,
     wait: std::sync::mpsc::Receiver<()>,
 ) -> Result<()> {
-    let mut store = Store::open(root)?;
+    use std::time::{Duration, Instant};
+    let mut store = None;
+    let mut confirmed = Instant::now();
     while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
-        wait.recv_timeout(std::time::Duration::from_secs(5))
+        wait.recv_timeout(Duration::from_secs(5))
     {
-        let result = store.rt.block_on(
-            sqlx::query(
-                "UPDATE tasks SET expires_at=unixepoch()+lease_seconds
-             WHERE project=? AND id=? AND generation=? AND job_id=? AND status='open'
-             AND expires_at>unixepoch()",
-            )
-            .bind(&link.project)
-            .bind(link.id)
-            .bind(link.generation)
-            .bind(&job)
-            .execute(&mut store.db),
-        )?;
-        ensure!(
-            result.rows_affected() == 1,
-            "task claim expired or was replaced"
-        );
+        let mut attempt = || -> Result<u64> {
+            if store.is_none() {
+                store = Some(Store::open(root.clone())?);
+            }
+            let store = store.as_mut().unwrap();
+            Ok(store
+                .rt
+                .block_on(
+                    sqlx::query(
+                        "UPDATE tasks SET expires_at=unixepoch()+lease_seconds
+                     WHERE project=? AND id=? AND generation=? AND job_id=? AND status='open'",
+                    )
+                    .bind(&link.project)
+                    .bind(link.id)
+                    .bind(link.generation)
+                    .bind(&job)
+                    .execute(&mut store.db),
+                )?
+                .rows_affected())
+        };
+        match attempt() {
+            Ok(1) => confirmed = Instant::now(),
+            Ok(_) => anyhow::bail!("task claim was replaced"),
+            Err(e) if confirmed.elapsed().as_secs() >= JOB_LEASE as u64 => return Err(e),
+            Err(_) => store = None, // Reconnect on the next tick, including after a failed open.
+        }
     }
     Ok(())
 }

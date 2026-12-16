@@ -345,23 +345,32 @@ fn accept(
             &format!("{branch_ref}^{{commit}}"),
         ],
     )
-    .map_err(expected)?;
+    .or_else(|error| {
+        // A discarded branch must not strand a task in review. Never infer acceptance.
+        if reject && commit.is_none() {
+            Ok("unknown".to_owned())
+        } else {
+            Err(expected(error))
+        }
+    })?;
     if commit.is_some_and(|c| c != revision) {
         return Err(CliError::expected(
             "expected the full commit SHA at the tip of the job branch",
         ));
     }
-    let tree = workspace::git(repo, &["rev-parse", &format!("{revision}^{{tree}}")])?;
-    let parents = workspace::git(repo, &["show", "-s", "--format=%P", &revision])?;
-    let original = revision == job.base_sha;
-    let matches = job.result_tree.as_ref() == Some(&tree)
-        && if job.permission == Permission::ReadOnly {
-            original
-        } else {
-            parents == job.base_sha
-        };
-    if !reject && !matches {
-        return Err(CliError::expected("commit does not match the verified tree and base; commit the reviewed changes yourself before accepting"));
+    if !reject {
+        let tree = workspace::git(repo, &["rev-parse", &format!("{revision}^{{tree}}")])?;
+        let parents = workspace::git(repo, &["show", "-s", "--format=%P", &revision])?;
+        let original = revision == job.base_sha;
+        let matches = job.result_tree.as_ref() == Some(&tree)
+            && if job.permission == Permission::ReadOnly {
+                original
+            } else {
+                parents == job.base_sha
+            };
+        if !matches {
+            return Err(CliError::expected("commit does not match the verified tree and base; commit the reviewed changes yourself before accepting"));
+        }
     }
     let reason = reason.unwrap_or_else(|| "accepted by user".to_owned());
     job.status = if reject {

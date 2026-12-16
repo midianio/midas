@@ -483,7 +483,7 @@ See the [task guide](../../cli/README.md#local-tasks-and-claims) for the CLI and
   tasks so the worker's prerequisites stay stable. Serialize recursive cycle checks and writes
   with BEGIN IMMEDIATE, including all edges on add. Repeated edges are harmless.
 - Share one ready view between selection and claim. Manual claims default to five minutes,
-  adjustable from one second to one day. Check owner, generation and unexpired lease on every
+  adjustable from one second to one day. Check owner and generation on every
   heartbeat, release or close. Keep the generation across expiry and release to fence even a
   replacement with the same name. Use the SQLite clock under the lock so no cleanup daemon is
   needed. Reject nested agent mutations to keep control with the supervisor.
@@ -495,13 +495,22 @@ See the [task guide](../../cli/README.md#local-tasks-and-claims) for the CLI and
   avoids holding a lease during setup and prevents failed SQL publication from stranding it.
   Keep the project key and generation with the job. Renew a 60-second lease every five seconds
   on a separate connection so a blocked provider, verification queue or cleanup cannot starve it.
-  On renewal failure interrupt the owned child and reject the result. Manual tokens cannot
+  On confirmed claim loss interrupt the owned child and reject the result. Manual tokens cannot
   modify a supervisor's claim.
 - Move to durable `review` at verified handoff so a human can take longer than the lease without
   releasing duplicate work or unblocking dependents. Commit acceptance and closure together.
   Rejection reopens the task. Failed, cancelled or interrupted attempts release their own claim.
   Check generation and job identity on these writes, including recovery. A late success becomes
   a failed job with evidence and cannot replace a newer worker's result.
+
+- Review #1. Permit reasoned rejection with revision `unknown` when Git cannot resolve the
+  tip and no SHA was supplied. Discarded checkouts must not strand review. Acceptance still
+  requires the verified tip, tree and parent.
+- Review #2, #3 and #10. Expiry permits takeover. Until a replacement or dependency edit
+  fences the worker, matching tokens can renew or finish after suspend. Retry database errors
+  on a fresh connection for up to one lease since confirmation. A zero-row update proves loss
+  immediately. Test late handoff, transient errors, review edits, blocked and closed resumes,
+  and recovery of a still-live lease through inspection after supervisor death.
 
 ### Phase 7: context and outcome learning
 

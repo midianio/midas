@@ -1343,6 +1343,9 @@ sleep 2"#
             );
         }
         if signal == "KILL" {
+            let before = task::task(&s, &["show", "1"]);
+            assert!(before["expires_at"].is_number());
+            assert!(before["job_id"].is_string());
             if fail_stop {
                 result(
                     &s,
@@ -1371,6 +1374,7 @@ sleep 2"#
             let manifest: Value =
                 serde_json::from_slice(&fs::read(jobdir.join("manifest.json")).unwrap()).unwrap();
             assert_eq!(manifest["status"], "interrupted");
+            assert!(task::task(&s, &["show", "1"])["job_id"].is_null());
         }
         let jobs = result(&s, &["status"], 0);
         let v = &jobs[0];

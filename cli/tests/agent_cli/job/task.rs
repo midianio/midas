@@ -149,7 +149,9 @@ fn expiry_and_release_fence_every_late_update_even_with_the_same_owner() {
                 .code(2);
         }
     };
-    stale();
+    assert_eq!(update("heartbeat", "1")["generation"], 1);
+    assert!(ready(&s).is_empty());
+    state_sql(&s, "UPDATE tasks SET expires_at=unixepoch()");
     let replacement = claim();
     assert_eq!(replacement["generation"], 2);
     stale();
@@ -301,6 +303,13 @@ fn task_job_enters_review_until_acceptance_of_the_verified_commit() {
     assert!(ready(&s).is_empty());
     let review = task(&s, &["show", "1"]);
     assert_eq!(review["status"], "review");
+    task(&s, &["add", "another prerequisite"]);
+    command(&s).args(["block-on", "1", "3"]).assert().code(2);
+    task(&s, &["claim", "3", "--owner", "worker"]);
+    task(
+        &s,
+        &["close", "3", "--owner", "worker", "--generation", "1"],
+    );
     assert_eq!(review["job_id"], id);
     assert!(review["owner"].is_null());
     cmd(&s).args(["accept", id]).assert().code(2);
@@ -414,7 +423,10 @@ fn replaced_job_cannot_publish_a_late_success_or_release_the_new_claim() {
         write(&s.home, "finish", "");
         let ended = running.join().unwrap();
         assert_eq!(ended["status"], "failed");
-        assert!(ended["reason"].as_str().unwrap().contains("claim expired"));
+        assert!(ended["reason"]
+            .as_str()
+            .unwrap()
+            .contains("claim was replaced"));
         assert!(dir(&s, &ended).join("handoff.md").is_file());
         cmd(&s)
             .args(["accept", ended["id"].as_str().unwrap()])
@@ -550,4 +562,87 @@ fn task_human_output_includes_the_claim_token_and_full_saved_scope() {
         .stdout(predicate::str::contains("SWA-34"))
         .stdout(predicate::str::contains("src/"))
         .stdout(predicate::str::contains("feat/fix"));
+}
+
+#[test]
+fn discarded_branch_can_be_rejected_but_never_accepted() {
+    let s = fixture("");
+    task(&s, &["add", "inspect", "--branch", "feat/discard"]);
+    let job = result(&s, &["start", "--task", "1", "-a", "codex"], 0);
+    let id = job["id"].as_str().unwrap();
+    git(
+        &s.project,
+        &["worktree", "remove", checkout(&job).to_str().unwrap()],
+        None,
+    );
+    git(&s.project, &["branch", "-D", "feat/discard"], None);
+    cmd(&s).args(["accept", id]).assert().code(2);
+    cmd(&s)
+        .args([
+            "accept",
+            id,
+            "--reject",
+            "--reason",
+            "discarded",
+            "--commit",
+            "unknown",
+        ])
+        .assert()
+        .code(2);
+    let rejected = result(&s, &["accept", id, "--reject", "--reason", "discarded"], 0);
+    assert_eq!(rejected["outcome"]["revision"], "unknown");
+    assert_eq!(ready(&s), [1]);
+}
+
+#[test]
+fn expired_worker_cannot_finish_after_a_dependency_edit_or_resume_after_close() {
+    let s = fixture("");
+    task(&s, &["add", "inspect"]);
+    task(&s, &["add", "prerequisite"]);
+    s.fake("codex", "exit 1");
+    let failed = result(&s, &["start", "--task", "1", "-a", "codex"], 2);
+    let id = failed["id"].as_str().unwrap();
+    task(&s, &["claim", "1", "--owner", "a"]);
+    state_sql(&s, "UPDATE tasks SET expires_at=0 WHERE id=1");
+    task(&s, &["block-on", "1", "2"]);
+    command(&s)
+        .args(["close", "1", "--owner", "a", "--generation", "2"])
+        .assert()
+        .code(2);
+    cmd(&s).args(["resume", id]).assert().code(2);
+    for n in ["2", "1"] {
+        let gen = task(&s, &["claim", n, "--owner", "a"])["generation"].to_string();
+        task(&s, &["close", n, "--owner", "a", "--generation", &gen]);
+    }
+    cmd(&s).args(["resume", id]).assert().code(2);
+    assert_eq!(s.log().lines().count(), 1);
+}
+
+#[test]
+fn transient_renewal_error_retries_and_unreplaced_late_handoff_succeeds() {
+    let s = waiting_job();
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| result(&s, &["start", "--task", "1", "-a", "codex"], 0));
+        wait_for_file(&s.home.join("started"));
+        state_sql(
+            &s,
+            "UPDATE tasks SET expires_at=0;
+            CREATE TRIGGER busy BEFORE UPDATE OF expires_at ON tasks WHEN NEW.expires_at IS NOT NULL
+            BEGIN SELECT RAISE(ABORT,'transient error'); END;",
+        );
+        std::thread::sleep(std::time::Duration::from_millis(6000));
+        assert!(!running.is_finished());
+        state_sql(&s, "DROP TRIGGER busy");
+        for _ in 0..65 {
+            if ready(&s).is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(ready(&s).is_empty());
+        state_sql(&s, "UPDATE tasks SET expires_at=0");
+        write(&s.home, "finish", "");
+        assert_eq!(running.join().unwrap()["status"], "ready-for-review");
+        assert_eq!(task(&s, &["show", "1"])["status"], "review");
+    });
 }

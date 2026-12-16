@@ -379,7 +379,8 @@ midas task close 1 --owner worker-a --generation 1
 
 To give the task back unfinished, use `midas task release 1 --owner worker-a --generation 1`
 in place of `close`. Leases last 300 seconds by default, configurable from 1 to 86400 seconds.
-A heartbeat renews for the original interval from now. After expiry or release a new claim
+A heartbeat renews for the original interval from now. Expiry allows takeover. Until replacement
+or a dependency edit, the matching worker can still renew, release or finish. After expiry or release a new claim
 increments the generation, even for the same owner. Stop work if a renewal fails. A stale
 generation cannot change the current claim. Owner names identify workers and provide no authentication.
 
@@ -397,11 +398,12 @@ midas job accept J123
 Substitute the returned task and job IDs. A task without allowed paths defaults to read-only.
 A scoped task uses the usual job policy. `--branch` and `--verify` can override the saved choices
 for that job. A start or resume claims in the same transaction that records the attempt. A job
-renews every five seconds for 60 seconds. Manual updates cannot change a job claim. On lease
+renews every five seconds for 60 seconds and retries database errors for up to one lease. Manual updates cannot change a job claim. On lease
 loss, the supervisor stops its own work and refuses a late success.
 
 A verified job moves the task to `review`, keeping dependents blocked until human acceptance.
 `job accept` closes it. `job accept J123 --reject --reason "Missing test"` reopens it.
+If the branch is gone, reject without `--commit` to record revision `unknown`.
 Failure, cancellation and interruption release the claim. After a crash it expires automatically
 or job recovery releases it earlier. Inspect leftover edits before resuming. Task claims cover
 only workers sharing this local database. They cannot prevent edits from a disconnected worker.
