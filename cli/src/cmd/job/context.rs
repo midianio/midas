@@ -125,9 +125,9 @@ impl<'a> Source<'a> {
 
     pub fn build(&self, store: &mut Store, budget: u32) -> Result<Report> {
         let b = self.brief;
+        let goal = format!("Goal · {}", b.goal);
         let mut contract = format!(
-            "Goal · {}\nAllowed paths · {}",
-            b.goal,
+            "Allowed paths · {}",
             serde_json::to_string(&b.allowed_paths)?
         );
         for (label, items) in [("Non-goals", &b.non_goals), ("Acceptance", &b.acceptance)] {
@@ -145,7 +145,10 @@ impl<'a> Source<'a> {
         let (attempts, checks) = self.history(store)?;
         let rules = self.conventions(&terms)?;
         let paths = files::relevant(store, self, &terms)?;
-        Ok(render([contract, checks, attempts, rules, paths], budget))
+        Ok(render(
+            [goal, contract, checks, attempts, rules, paths],
+            budget,
+        ))
     }
 
     fn conventions(&self, terms: &files::Terms) -> Result<String> {
@@ -154,8 +157,22 @@ impl<'a> Source<'a> {
             .join("midas.toml")
             .to_string_lossy()
             .replace('\\', "/");
-        let manifest =
-            workspace::git(self.repo, &["show", &format!("{}:{path}", self.policy)]).ok();
+        // Standalone previews also work in repos without midas.toml. A job,
+        // however, always had a policy at admission. Never guess its pin.
+        let manifest = if self.job.is_none()
+            && workspace::git(
+                self.repo,
+                &["--literal-pathspecs", "ls-tree", self.policy, "--", &path],
+            )?
+            .is_empty()
+        {
+            None
+        } else {
+            Some(
+                workspace::git(self.repo, &["show", &format!("{}:{path}", self.policy)])
+                    .context("cannot read committed context policy")?,
+            )
+        };
         let parsed: Manifest = manifest
             .as_deref()
             .map(toml::from_str)
@@ -260,22 +277,22 @@ impl<'a> Source<'a> {
 
 // Split space fairly between sections and redistribute unused space. Reserve
 // the output writer's trailing newline so even raw stdout stays inside budget.
-fn render(sections: [String; 5], budget: u32) -> Report {
+fn render<const N: usize>(sections: [String; N], budget: u32) -> Report {
     let capacity = budget as usize * 4 - 1;
-    let mut limits = [0usize; 5];
+    let mut limits = [0usize; N];
     if capacity < 100 {
-        // Prefer a readable prefix over fragments of five headings.
+        // Prefer a readable prefix over fragments of multiple headings.
         let mut left = capacity;
         for (limit, section) in limits.iter_mut().zip(&sections) {
             *limit = section.len().min(left);
             left = left.saturating_sub(*limit + 1);
         }
     } else {
-        let mut remaining = capacity - 4;
-        let mut order = [0, 1, 2, 3, 4];
+        let mut remaining = capacity - (N - 1);
+        let mut order: [usize; N] = std::array::from_fn(|i| i);
         order.sort_by_key(|&i| sections[i].len());
         for (n, i) in order.into_iter().enumerate() {
-            limits[i] = sections[i].len().min(remaining / (5 - n));
+            limits[i] = sections[i].len().min(remaining / (N - n));
             remaining -= limits[i];
         }
     }

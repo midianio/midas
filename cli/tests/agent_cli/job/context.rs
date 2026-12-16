@@ -192,3 +192,109 @@ fn queued_context_opt_out_survives_dispatch() {
         .unwrap()
         .contains("Local context"));
 }
+
+#[test]
+fn long_goals_leave_room_for_scope_and_jobs_never_guess_a_missing_policy() {
+    let s = fixture("");
+    let preview = context(
+        &s,
+        &[
+            "SWA-9",
+            "--goal",
+            &"🧪".repeat(2000),
+            "--allow",
+            "src/",
+            "--budget",
+            "160",
+        ],
+    );
+    let text = preview["text"].as_str().unwrap();
+    assert!(
+        text.contains("Allowed paths · [\"src/\"]") && text.contains("Conventions"),
+        "{text}"
+    );
+    assert!(text.len() < 640);
+    let job = result(
+        &s,
+        &[
+            "start",
+            "SWA-9",
+            "--goal",
+            "read",
+            "--permission",
+            "read-only",
+            "-a",
+            "codex",
+        ],
+        0,
+    );
+    state_sql(&s,"UPDATE jobs SET document=json_set(document,'$.policy_sha','0000000000000000000000000000000000000000')");
+    command(&s)
+        .arg(job["id"].as_str().unwrap())
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "cannot read committed context policy",
+        ));
+}
+
+#[test]
+fn job_context_survives_linked_checkout_removal_and_keeps_the_original_pin() {
+    let s = fixture("[standard]\nversion='0.9.0'\n[stack]\ncli={current='rust'}");
+    let job = result(
+        &s,
+        &[
+            "start",
+            "SWA-9",
+            "--goal",
+            "read",
+            "--permission",
+            "read-only",
+            "--branch",
+            "feat/pinned",
+            "-a",
+            "codex",
+        ],
+        0,
+    );
+    let id = job["id"].as_str().unwrap();
+    let before = context(&s, &[id]);
+    assert!(before["text"]
+        .as_str()
+        .unwrap()
+        .contains("Conventions · 0.9.0"));
+    git(
+        &s.project,
+        &["worktree", "remove", checkout(&job).to_str().unwrap()],
+        None,
+    );
+    write(&s.project, "midas.toml", "[standard]\nversion='0.10.0'");
+    git(&s.project, &["commit", "-qam", "change pin"], None);
+    assert_eq!(context(&s, &[id]), before);
+}
+
+#[test]
+fn unembedded_standard_warns_without_weakening_job_contract() {
+    let s = fixture("[standard]\nversion='999.0.0'");
+    let job = result(
+        &s,
+        &[
+            "start",
+            "SWA-9",
+            "--goal",
+            "inspect",
+            "--permission",
+            "read-only",
+            "-a",
+            "codex",
+        ],
+        0,
+    );
+    assert!(job["warnings"]
+        .to_string()
+        .contains("999.0.0 is not embedded"));
+    let prompt = fs::read_to_string(s.home.join("review")).unwrap();
+    assert!(prompt.contains("inspect") && prompt.contains("allowed_paths"));
+    assert!(!prompt.contains("Local context"));
+    assert_eq!(job["permission"], "read-only");
+}

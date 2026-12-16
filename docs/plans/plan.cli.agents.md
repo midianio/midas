@@ -581,6 +581,10 @@ See the [task guide](../../cli/README.md#local-tasks-and-claims) for the CLI and
   Leave eligibility, permission, forced selection, fallback and quota checks intact.
   Missing history is normal. Warn and use priors if history cannot be read.
 
+- Allocate separate shares to the goal and scope so long prose cannot hide allowed paths.
+  An absent manifest is valid for a standalone preview. Jobs always have a pinned policy,
+  so report an unreadable policy instead of silently assuming another stack or standard.
+
 ## Ported, changed, dropped
 
 | air feature | In midas |
