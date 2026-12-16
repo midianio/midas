@@ -350,6 +350,9 @@ examples and recovery steps. All seven commands support `--json`.
 - Review #14. Disable manager access when `MIDAS_NO_SYSTEMD` is set, including recovery.
   Sandboxes default to this switch and opt into fakes explicitly. Keep the disposable
   real-manager test ignored because it needs user units and cgroup delegation.
+- Answer review, offline fixtures. Start every integration CLI through one offline PATH,
+  including piped output, proxy and nested previews. Check the three Unix service shims
+  by absolute path before launch. A missing execute bit can otherwise reach an installed CLI.
 - A private, exclusive launch marker distinguishes manager failure from a real command exit.
   Warn and use the existing process-group runner only when setup fails before work starts.
   A timeout, interrupt or failed work command never triggers replay.

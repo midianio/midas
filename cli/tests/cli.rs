@@ -11,13 +11,59 @@ use std::path::{Path, PathBuf};
 fn offline_path() -> std::ffi::OsString {
     let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/offline-bin");
     let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap()
+    let dirs = std::env::split_paths(&path);
+    const SERVICES: [&str; 3] = ["gh", "pscale", "vercel"];
+    // execvp skips a non-executable candidate and tries the next directory.
+    // Check the absolute scripts before allowing any test to start midas.
+    #[cfg(unix)]
+    {
+        static CHECK: std::sync::Once = std::sync::Once::new();
+        CHECK.call_once(|| {
+            for name in SERVICES {
+                let shim = bin.join(name);
+                assert!(shim.symlink_metadata().unwrap().is_file());
+                let status = std::process::Command::new(&shim).status().unwrap();
+                assert_eq!(status.code(), Some(1), "bad offline shim {shim:?}");
+            }
+        });
+    }
+    // Windows cannot execute the shell shims. Omit installed service CLIs.
+    #[cfg(windows)]
+    let dirs = dirs.filter(|dir| {
+        !SERVICES.iter().any(|name| {
+            ["exe", "com", "cmd", "bat"]
+                .iter()
+                .any(|ext| dir.join(name).with_extension(ext).is_file())
+        })
+    });
+    std::env::join_paths(std::iter::once(bin).chain(dirs)).unwrap()
+}
+
+fn midas_process() -> std::process::Command {
+    let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("midas"));
+    cmd.env("PATH", offline_path());
+    cmd
 }
 
 fn midas() -> Command {
-    let mut cmd = Command::cargo_bin("midas").unwrap();
-    cmd.env("PATH", offline_path());
-    cmd
+    Command::from_std(midas_process())
+}
+
+#[cfg(unix)]
+#[test]
+fn offline_service_shims_precede_inherited_tools() {
+    let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/offline-bin");
+    for name in ["gh", "pscale", "vercel"] {
+        let out = std::process::Command::new("sh")
+            .env("PATH", offline_path())
+            .args(["-c", r#"command -v "$1""#, "sh", name])
+            .output()
+            .unwrap();
+        assert_eq!(
+            Path::new(String::from_utf8_lossy(&out.stdout).trim()),
+            bin.join(name)
+        );
+    }
 }
 
 /// Write a file, creating parent dirs.
@@ -904,9 +950,8 @@ fn new_app_scaffolds_backend_and_frontend() {
 }
 
 fn dev_fixture(home: &tempfile::TempDir) -> std::process::Command {
-    let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("midas"));
-    cmd.env("PATH", offline_path())
-        .env("HOME", home.path())
+    let mut cmd = midas_process();
+    cmd.env("HOME", home.path())
         .env("XDG_CONFIG_HOME", home.path().join("config"))
         .env("XDG_STATE_HOME", home.path().join("state"))
         .env_remove("MIDAS_JOB_ID")
@@ -2977,8 +3022,7 @@ fn check_failure_line_follows_the_report_when_piped() {
     );
     let log = dir.path().join("combined.log");
     let file = fs::File::create(&log).unwrap();
-    let bin = assert_cmd::cargo::cargo_bin("midas");
-    let status = std::process::Command::new(&bin)
+    let status = midas_process()
         .args(["--no-color", "check", "--root"])
         .arg(dir.path())
         .stdout(file.try_clone().unwrap())
@@ -3776,7 +3820,7 @@ fn proxy_routes_by_host_header() {
     );
 
     let port = free_port();
-    let mut proxy = std::process::Command::new(assert_cmd::cargo::cargo_bin("midas"))
+    let mut proxy = midas_process()
         .args(["proxy", "--port", &port.to_string()])
         .env("MIDAS_HOME", home.path())
         .stdout(std::process::Stdio::null())

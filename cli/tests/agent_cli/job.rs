@@ -1080,7 +1080,7 @@ fn cancel_during_verification_or_review_stops_only_owned_scopes() {
 }
 
 fn dev_command(s: &Sandbox, root: &Path) -> std::process::Command {
-    let mut c = std::process::Command::new(assert_cmd::cargo::cargo_bin("midas"));
+    let mut c = midas_process();
     c.env_clear()
         .current_dir(root)
         .env("PATH", s.path())

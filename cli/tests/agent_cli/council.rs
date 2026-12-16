@@ -673,7 +673,7 @@ fn interrupt_stops_all_members_and_skips_synthesis() {
             r#"(sleep 1; touch "$HOME/leak") & touch "$HOME/$MIDAS_AGENT_PARENT"; wait"#,
         );
     }
-    let child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("midas"))
+    let child = midas_process()
         .env_clear()
         .env("HOME", &s.home)
         .env("PATH", s.path())
