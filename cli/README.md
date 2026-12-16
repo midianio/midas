@@ -388,11 +388,12 @@ Use `midas task unblock 3 2` to remove that edge. To abandon open, unclaimed wor
 remove any edges that depend on it, then run `midas task remove 3`. Removal drops its own
 prerequisites and preserves job history. It never marks the work completed.
 
-**Older tasks.** Run `midas task unlinked` to find missing or malformed labels, including blocked
-tasks. `show` and otherwise eligible entries in `ready` also display a diagnostic `reason`.
+**Older tasks.** Run `midas task unlinked` to find open, unclaimed tasks with missing or malformed
+labels, including blocked work. `show` and otherwise eligible entries in `ready` also display a diagnostic `reason`.
 Skip those entries when dispatching work. Manual claims, job starts and resumes refuse them.
 Repair open, unclaimed work with `midas task link 3 --swa SWA-123`. This preserves dependencies
-and cannot replace a valid link. Existing claims, reviews and closed history stay intact.
+and IDs. To correct a valid but mistaken label, add `--force`. The same claim and live-job
+checks apply. Existing claims, reviews and closed history stay intact.
 
 **Manual workers.** Use a consistent owner name and the generation returned by the successful
 claim. Here the worker renews once and closes the completed task.

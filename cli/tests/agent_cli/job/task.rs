@@ -451,6 +451,7 @@ fn expired_live_job_survives_removal_and_dependency_edits() {
         wait_for_file(&s.home.join("started"));
         for args in [
             vec!["remove", "1"],
+            vec!["link", "1", "--swa", "SWA-4", "--force"],
             vec!["unblock", "1", "2"],
             vec!["block-on", "1", "3"],
         ] {
@@ -461,6 +462,11 @@ fn expired_live_job_survives_removal_and_dependency_edits() {
                 .code(2)
                 .stderr(predicate::str::contains("live job"));
         }
+        state_sql(
+            &s,
+            "UPDATE tasks SET expires_at=0,brief=json_remove(brief,'$.swa') WHERE id=1",
+        );
+        assert_eq!(task(&s, &["unlinked"]), json!([]));
         write(&s.home, "finish", "");
         assert_eq!(running.join().unwrap()["status"], "ready-for-review");
         let task = task(&s, &["show", "1"]);
@@ -910,4 +916,71 @@ fn resume_requires_the_task_link_and_picks_up_legacy_repairs() {
     task(&s, &["link", "1", "--swa", "SWA-9"]);
     write(&s.home, "pass", "");
     assert_eq!(result(&s, &["resume", id], 0)["brief"]["swa"], "SWA-9");
+}
+
+#[test]
+fn unlinked_only_suggests_repairs_that_can_run_now() {
+    let s = fixture("");
+    for goal in ["closed", "review", "claimed", "expired", "blocked"] {
+        task(&s, &["add", goal, "--swa", "SWA-1"]);
+    }
+    task(&s, &["block-on", "5", "3"]);
+    for id in ["3", "4"] {
+        task(&s, &["claim", id, "--owner", "worker"]);
+    }
+    state_sql(
+        &s,
+        "UPDATE tasks SET brief=json_remove(brief,'$.swa');
+        UPDATE tasks SET status='closed' WHERE id=1;
+        UPDATE tasks SET status='review' WHERE id=2;
+        UPDATE tasks SET expires_at=0 WHERE id=4",
+    );
+    let list = task(&s, &["unlinked"]);
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert_eq!(list[0]["id"], 4);
+    assert_eq!(list[1]["id"], 5);
+    for id in ["1", "2", "3"] {
+        let shown = task(&s, &["show", id]);
+        assert!(!shown["reason"]
+            .as_str()
+            .unwrap()
+            .contains("midas task link"));
+        command(&s)
+            .args(["link", id, "--swa", "SWA-2", "--force"])
+            .assert()
+            .code(2);
+    }
+    for id in ["4", "5"] {
+        task(&s, &["link", id, "--swa", "SWA-2"]);
+    }
+    assert_eq!(task(&s, &["unlinked"]), json!([]));
+}
+
+#[test]
+fn forced_relink_corrects_a_typo_without_changing_the_graph_or_bypassing_claims() {
+    let s = fixture("");
+    task(&s, &["add", "first", "--swa", "SWA-1"]);
+    let mut expected = task(
+        &s,
+        &["add", "second", "--swa", "SWA-124", "--blocked-by", "1"],
+    );
+    command(&s)
+        .args(["link", "2", "--swa", "SWA-123"])
+        .assert()
+        .code(2);
+    command(&s)
+        .args(["link", "2", "--swa", "SWA-0", "--force"])
+        .assert()
+        .code(3);
+    expected["brief"]["swa"] = json!("SWA-123");
+    assert_eq!(
+        task(&s, &["link", "2", "--swa", "SWA-123", "--force"]),
+        expected
+    );
+    task(&s, &["claim", "1", "--owner", "worker"]);
+    command(&s)
+        .args(["link", "1", "--swa", "SWA-9", "--force"])
+        .assert()
+        .code(2);
+    assert_eq!(task(&s, &["show", "1"])["brief"]["swa"], "SWA-1");
 }

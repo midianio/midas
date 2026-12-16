@@ -12,13 +12,16 @@ use std::path::{Path, PathBuf};
 pub enum Command {
     /// Save an offline goal or a full JSON job brief.
     Add(Add),
-    /// Attach a missing or invalid Swarm label to an open, unclaimed task.
+    /// Set the Swarm label on an open, unclaimed task.
     Link {
         id: i64,
         #[arg(long)]
         swa: String,
+        /// Replace an existing valid label, retaining the task and its dependencies.
+        #[arg(long)]
+        force: bool,
     },
-    /// List legacy tasks that need a Swarm label, including blocked tasks.
+    /// List open, unclaimed tasks needing a Swarm label, including blocked tasks.
     Unlinked,
     /// List open tasks with no unresolved blockers or live claim, oldest first.
     Ready,
@@ -270,20 +273,12 @@ async fn execute(
         .await
         .map_err(CliError::tool)?;
         if let Some(job) = job {
-            if !store::valid_job_id(&job) {
-                return Err(CliError::expected("invalid stored job id"));
-            }
-            let dir = root.join("jobs").join(&job);
-            if dir.try_exists()? && store::owner(&dir)?.is_none() {
-                return Err(CliError::expected(format!(
-                    "task still has a live job {job}"
-                )));
-            }
+            ensure_idle(root, &job)?;
         }
     }
     let id = match &cmd {
         Command::Ready | Command::Unlinked => None,
-        Command::Link { id, swa } => {
+        Command::Link { id, swa, force } => {
             if !super::run::swa(swa) {
                 return Err(CliError::usage("expected --swa SWA-123"));
             }
@@ -299,8 +294,10 @@ async fn execute(
             .ok_or_else(|| CliError::expected("need an open unclaimed task in this project"))?;
             let mut brief: Brief = serde_json::from_str(&doc)
                 .map_err(|e| CliError::expected(format!("invalid task brief: {e}")))?;
-            if linked(&brief) {
-                return Err(CliError::expected("task already has a valid SWA link"));
+            if linked(&brief) && !force {
+                return Err(CliError::expected(
+                    "task already has a valid SWA link, pass --force to replace it",
+                ));
             }
             brief.swa = Some(swa.clone());
             brief.validate().map_err(expected)?;
@@ -406,9 +403,25 @@ async fn execute(
     };
     let unlinked = matches!(cmd, Command::Unlinked);
     let mut tasks = select(&mut tx, key, id, unlinked).await?;
-    if unlinked {
-        tasks.retain(|task| task.brief.as_ref().is_some_and(|b| !linked(b)));
-    }
+    tasks.retain_mut(|task| {
+        let unclaimed = task.status == "open" && task.expires_at.is_none();
+        let expired_job = if unclaimed {
+            task.job_id.take()
+        } else {
+            None
+        };
+        if task.brief.as_ref().is_none_or(linked) {
+            return !unlinked;
+        }
+        let editable = unclaimed
+            && expired_job
+                .as_deref()
+                .is_none_or(|job| ensure_idle(root, job).is_ok());
+        if !editable {
+            task.reason = Some("missing or invalid SWA link".into());
+        }
+        !unlinked || editable
+    });
     let output = match id {
         None => Output::List(tasks),
         Some(id) => Output::One(Box::new(
@@ -419,6 +432,19 @@ async fn execute(
     };
     tx.commit().await.map_err(CliError::tool)?;
     Ok(output)
+}
+
+fn ensure_idle(root: &Path, job: &str) -> Result<(), CliError> {
+    if !store::valid_job_id(job) {
+        return Err(CliError::expected("invalid stored job id"));
+    }
+    let dir = root.join("jobs").join(job);
+    if dir.try_exists()? && store::owner(&dir)?.is_none() {
+        return Err(CliError::expected(format!(
+            "task still has a live job {job}"
+        )));
+    }
+    Ok(())
 }
 
 fn linked(brief: &Brief) -> bool {
@@ -433,17 +459,19 @@ async fn select(
     db: &mut SqliteConnection,
     key: &str,
     id: Option<i64>,
-    all: bool,
+    unlinked: bool,
 ) -> Result<Vec<Task>> {
     let rows = sqlx::query(
         "SELECT t.*, t.expires_at>unixepoch() AS live,
             (SELECT json_group_array(blocker ORDER BY blocker) FROM task_edges WHERE task=t.id) AS blockers,
             (SELECT json_group_array(blocker ORDER BY blocker) FROM unresolved WHERE task=t.id) AS remaining
-        FROM tasks t WHERE project=? AND (? OR id=? OR (? IS NULL AND id IN (SELECT id FROM ready_tasks)))
+        FROM tasks t WHERE project=? AND (
+            (? AND status='open' AND (expires_at IS NULL OR expires_at<=unixepoch()))
+            OR id=? OR (? IS NULL AND id IN (SELECT id FROM ready_tasks)))
         ORDER BY t.id",
     )
     .bind(key)
-    .bind(all)
+    .bind(unlinked)
     .bind(id)
     .bind(id)
     .fetch_all(db)
@@ -479,9 +507,7 @@ async fn select(
                 lease_seconds: row
                     .try_get::<Option<i64>, _>("lease_seconds")?
                     .filter(|_| live),
-                job_id: row
-                    .try_get::<Option<String>, _>("job_id")?
-                    .filter(|_| live || status != "open"),
+                job_id: row.try_get("job_id")?,
                 status,
             })
         })

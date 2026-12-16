@@ -501,6 +501,10 @@ See the [task guide](../../cli/README.md#local-tasks-and-claims) for the CLI and
   Preserve older tasks and flag missing or invalid labels in `unlinked`, `show` and `ready`.
   Permit repair with `link` on open, unclaimed work so dependencies and IDs survive. Check
   the label before job setup and inside every claim transaction, including resume.
+- Answer review #2, #3 and #8. List actionable repairs in `unlinked`, including blocked
+  tasks. Omit live claims, busy supervisors, reviews and closed tasks. Keep the diagnostic
+  in `show` but omit the repair command while editing is unavailable. Require `link --force`
+  to correct an already valid label. Preserve the ID, dependencies and claim guards.
 - Use numeric IDs. Accept goal text or a strict JSON brief,
   with repeatable `--blocked-by` and a later `block-on`. Only change edges on open unclaimed
   tasks so the worker's prerequisites stay stable. Serialize recursive cycle checks and writes
