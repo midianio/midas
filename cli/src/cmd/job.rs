@@ -1,6 +1,7 @@
 //! Durable local jobs. Reading results never requires the original checkout.
 pub(crate) mod budget;
 pub(crate) mod context;
+mod project;
 mod queue;
 mod retention;
 mod run;
@@ -117,6 +118,8 @@ struct CallUsage {
 
 #[derive(Serialize, Deserialize)]
 struct Job {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_key: Option<String>,
     category: Option<crate::agent::classify::Task>,
     #[serde(default)]
     no_context: bool,

@@ -596,7 +596,12 @@ midas agent explain -p "Refactor the parser" --json
   present in the JSON brief. Warn per unavailable section and continue if saving
   `attempt-N/context.md` fails. Reviewers keep independent inputs.
 
-- `stats --by agent,category` reads machine-wide non-running jobs through a read-only
+- Matt, 2026-12-16. Scope outcomes to the task project key so linked checkouts share
+  evidence and unrelated repositories cannot change each other’s rankings. Save the key
+  on every new job, including backfill. Read legacy task keys first, then match keyless jobs
+  by primary checkout and relative project. Ignore unattributed rows. Report the project
+  path in stats and explain. Read-only lookups never register aliases.
+- `stats --by agent,category` reads this project’s retained non-running jobs through a read-only
   connection without migrations or recovery. Attribute each job to its final writer and
   original goal category, classifying legacy goals on read. Count verification failures and
   scope drift against each attempt’s writer, even when another writer finishes the job.
@@ -605,7 +610,11 @@ midas agent explain -p "Refactor the parser" --json
   average over acceptances. Do not add cache subcounts twice. Return null without a denominator
   or for token averages with any unmetered acceptance, and show metered coverage.
 
-- Review #3 and #4. Use 90 days of explicit verdicts so an idle writer can recover its prior.
+- Matt, 2026-12-16. Limit fit to 30 days of explicit verdicts, including for protected jobs,
+  so projects with long-lived tasks have the same learning window. Retain the smooth
+  weighting from review #3 and #4. Ten was the half-weight point. A hard minimum would
+  hide small per-project samples and introduce a jump. One decision can move fit by at
+  most 2.28 percentage points, limiting noise without discarding scarce observations.
   Exclude mixed writers and rejections with unknown revision from learning. Keep them in stats.
   Compare each writer’s acceptance rate with the pooled rate for that category. Add the
   difference times `0.25 × n / (n + 10)` to the prior and clamp to 0–1. Ten decisions give
@@ -674,8 +683,8 @@ Phase 2 covers exit codes, synthesis size, skill shadowing and bounded paralleli
 
 ## Open questions for Matt
 
-- After collecting real verdicts, should fit remain machine-wide or be split by repository
-  or model? Separate samples would give observed differences less weight.
+All three questions were resolved on 2026-12-16. The Phase 6 decisions cover required
+Swarm links. Phases 3 and 7 cover retention, and Phase 7 covers repository-scoped fit.
 
 ## Retiring air
 

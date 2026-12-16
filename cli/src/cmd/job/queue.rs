@@ -308,7 +308,7 @@ fn dispatch(ctx: &Ctx, env: &Env, store: &mut Store, entry: Entry, skipped: &[Sk
         &agent::candidates(settings, now),
         &route::Request {
             permission: item.permission,
-            outcomes: crate::cmd::job::stats::learning(ctx, env, classification.task),
+            outcomes: super::stats::learning(ctx, env, &prep.scope, classification.task),
             classification,
             strategy: settings.strategy(),
             soft_limit: routing.soft_limit,

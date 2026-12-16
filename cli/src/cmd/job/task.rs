@@ -1,8 +1,7 @@
 //! Project-local task graph. All eligibility checks and writes share a SQLite transaction.
-use super::{expected, store, workspace, Brief, Store};
+use super::{expected, store, Brief, Store};
 use crate::agent::{config::Env, exec};
 use crate::core::{exit::CliResult, CliError, Ctx};
-use crate::flow::instance::Repo;
 use anyhow::{ensure, Context, Result};
 use clap::{Args, Subcommand};
 use serde::Serialize;
@@ -166,107 +165,12 @@ impl Task {
     }
 }
 
-// Keep aliases in state, never in the checkout. On filesystems with birth times
-// the Git directory survives a same-filesystem rename without confusing reused inodes.
-fn identity(primary: &Path, rel: &Path) -> Result<String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = primary.join(".git").metadata()?;
-        if let Ok(birth) = meta.created() {
-            return Ok(format!(
-                "{}:{}:{}:{}",
-                meta.dev(),
-                meta.ino(),
-                birth.duration_since(std::time::UNIX_EPOCH)?.as_nanos(),
-                rel.display()
-            ));
-        }
-    }
-    Ok(primary.join(rel).display().to_string())
-}
-
 pub(super) fn project(ctx: &Ctx, env: &Env, root: &Path) -> Result<(Store, String), CliError> {
-    let cwd = crate::manifest::resolve_root(&ctx.global)?.canonicalize()?;
-    let repo = Repo::at(&cwd).map_err(expected)?;
-    let rel = cwd.strip_prefix(&repo.toplevel).map_err(CliError::tool)?;
-    let local = workspace::local(&repo, rel, env).map_err(expected)?;
-    let siblings = &local.config.jobs.sibling_clones;
-    let paths = if siblings
-        .iter()
-        .any(|p| p.canonicalize().ok().as_ref() == Some(&repo.main_worktree))
-    {
-        siblings.as_slice()
-    } else {
-        std::slice::from_ref(&repo.main_worktree)
-    };
-    let mut aliases = vec![];
-    for path in paths {
-        let primary = path
-            .canonicalize()
-            .with_context(|| format!("cannot resolve task checkout {}", path.display()))
-            .map_err(expected)?;
-        if root.starts_with(&primary) || root.starts_with(&repo.toplevel) {
-            return Err(CliError::usage("task state must be outside the worktree"));
-        }
-        let legacy = primary
-            .join(rel)
-            .into_os_string()
-            .into_string()
-            .map_err(|_| CliError::usage("task needs a UTF-8 project path"))?;
-        let alias = identity(&primary, rel)
-            .with_context(|| format!("identify task checkout {}", primary.display()))
-            .map_err(expected)?;
-        aliases.push((alias, legacy));
-    }
+    let project = super::project::Project::current(ctx, env, Some(root))?
+        .ok_or_else(|| CliError::expected("tasks require a Git repository"))?;
     let mut store = Store::open(root.to_owned())?;
-    let key = store
-        .rt
-        .block_on(resolve_project(&mut store.db, aliases))
-        .map_err(expected)?;
+    let key = project.register(&mut store).map_err(expected)?;
     Ok((store, key))
-}
-
-async fn resolve_project(
-    db: &mut SqliteConnection,
-    aliases: Vec<(String, String)>,
-) -> Result<String> {
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    let mut keys = std::collections::BTreeSet::<String>::new();
-    let mut previous = None;
-    for (alias, legacy) in &aliases {
-        // Recognize pre-alias v3 tasks. Never silently combine independent graphs.
-        let rows:Vec<String> = sqlx::query_scalar(
-            "SELECT project FROM task_projects WHERE identity=? AND project IN (SELECT project FROM tasks)
-             UNION SELECT project FROM tasks WHERE project=?")
-            .bind(alias).bind(legacy).fetch_all(&mut *tx).await?;
-        keys.extend(rows);
-        if previous.is_none() {
-            previous = sqlx::query_scalar("SELECT project FROM task_projects WHERE identity=?")
-                .bind(alias)
-                .fetch_optional(&mut *tx)
-                .await?;
-        }
-    }
-    ensure!(
-        keys.len() <= 1,
-        "sibling checkouts have distinct task projects {keys:?}, check sibling_clones"
-    );
-    let key = match keys.pop_first().or(previous) {
-        Some(key) => key,
-        None => {
-            sqlx::query_scalar("SELECT lower(hex(randomblob(16)))")
-                .fetch_one(&mut *tx)
-                .await?
-        }
-    };
-    for (alias, _) in aliases {
-        sqlx::query("INSERT INTO task_projects VALUES(?,?) ON CONFLICT(identity) DO UPDATE SET project=excluded.project
-            WHERE task_projects.project != excluded.project")
-            .bind(alias).bind(&key).execute(&mut *tx).await?;
-    }
-    tx.commit().await?;
-    Ok(key)
 }
 
 pub fn run(ctx: &Ctx, cmd: Command) -> CliResult {

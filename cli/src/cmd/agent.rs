@@ -186,6 +186,7 @@ struct Routed {
     prompt: String,
     permission: Permission,
     decision: Decision,
+    outcome_project: Option<PathBuf>,
 }
 
 fn route_prompt(ctx: &Ctx, args: &RouteArgs, allow_nested: bool) -> Result<Routed, CliError> {
@@ -235,11 +236,13 @@ fn route_prompt(ctx: &Ctx, args: &RouteArgs, allow_nested: bool) -> Result<Route
     let now = quota::now_epoch();
     let candidates = candidates(&settings, now);
     let classification = classify(prompt, &context);
+    let (outcome_project, outcomes) =
+        crate::cmd::job::stats::prompt_learning(ctx, &env, classification.task);
     let decision = route::route(
         &candidates,
         &Request {
             permission,
-            outcomes: crate::cmd::job::stats::learning(ctx, &env, classification.task),
+            outcomes,
             classification,
             strategy: args.strategy.unwrap_or_else(|| settings.strategy()),
             soft_limit: policy.routing.soft_limit,
@@ -259,6 +262,7 @@ fn route_prompt(ctx: &Ctx, args: &RouteArgs, allow_nested: bool) -> Result<Route
         prompt: full_prompt,
         permission,
         decision,
+        outcome_project,
     })
 }
 
@@ -332,11 +336,16 @@ fn explain(ctx: &Ctx, args: RouteArgs) -> CliResult {
         "policy_trusted": r.settings.shared.trusted,
         "classification": d.classification,
         "ranking": d.ranking,
+        "outcome_project": r.outcome_project,
         "command": { "program": inv.program, "args": inv.args, "prompt_via": prompt_via },
         "warnings": r.settings.warnings,
     });
     ctx.out.data(&value, |s| {
         let mut o = format!("{}\n", s.bold(&headline(&r)));
+        match &r.outcome_project {
+            Some(path) => o.push_str(&format!("  Outcome project · {} (last 30 days)\n", path.display())),
+            None => o.push_str("  No Git project for outcomes · static fit\n"),
+        }
         o.push_str(&format!(
             "  signals: {}\n",
             d.classification.signals.join(", ")

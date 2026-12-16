@@ -52,7 +52,7 @@ agent-runnable contract is enforced once, centrally, not re-implemented per comm
 | `midas agent run -p <prompt>` | `--stdin`, `--agent`, `--model`, `--effort`, `--strategy`, `--exclude`, `--second-opinion`, `--permission read-only\|workspace-write\|full`, `--no-fallback`, `--timeout`, `--allow-nested` | `{agent, model, permission, exit_code, output, attempts[], tree_changed, read_only_violation}` | 0 / 1 / 2 / 3 | **shipped** (routes across claude·codex·grok·agy on task fit + quota; permission profile enforced by each CLI's own flags; fallback only on a real rate-limit/auth signal with an unchanged work tree; process-group kill on timeout) |
 | `midas agent council [question]` | `--lenses`, `--skill`, `--stdin`, `--synthesizer`, `--no-synthesis`, `--dry-run` | [council report](#read-only-councils-and-reviews) | 0 / 1 / 2 / 3 / 130 | **built** |
 | `midas agent review` | `--base`, `--focus`, `--dry-run` | same report with `review{base, base_sha, head_sha, dirty}` | 0 / 1 / 2 / 3 / 130 | **built** |
-| `midas agent explain -p <prompt>` | same routing flags | `{selected, model, fallback_order, classification, ranking[], command, policy_source}` | 0 / 2 / 3 | **shipped** (launches nothing) |
+| `midas agent explain -p <prompt>` | same routing flags | `{selected, model, fallback_order, classification, ranking[], outcome_project, command, policy_source}` | 0 / 2 / 3 | **shipped** (launches nothing) |
 | `midas agent status` | `--refresh` | `{agents[]{installed, enabled, plan, windows[], stale…}}` | 0 / 3 | **shipped** |
 | `midas agent config check` | — | `{ok, errors[], warnings[], shared, local, detection, agents, effective}` | 0 / 2 | **shipped** (fail-closed validation of `midas.toml [agents]` and `midas.local.toml`) |
 | `midas budget` | `--json` | [plans and windows](#subscription-budget-and-backfill) | 0 / 1 / 2 / 3 | **built** |
@@ -60,7 +60,7 @@ agent-runnable contract is enforced once, centrally, not re-implemented per comm
 | `midas task <verb>` | add · link · unlinked · ready · show · block-on · unblock · remove · claim · heartbeat · release · close | [task or ready list](#local-tasks-and-claims) | 0 / 1 / 2 / 3 | **built** |
 | `midas job <verb>` | start · status · logs · report · resume · cancel · accept | [job manifest, list or log](#durable-local-jobs) | 0 / 1 / 2 / 3 / 130 | **built** |
 | `midas context <id>` | `--budget N`, `--goal TEXT` and repeatable `--allow GLOB` for SWA | [bounded brief](#context-and-outcome-learning) | 0 / 1 / 2 / 3 | **built** |
-| `midas stats` | `--by agent,category` | [grouped outcomes and costs](#context-and-outcome-learning) | 0 / 1 / 3 | **built** |
+| `midas stats` | `--by agent,category` | [project outcomes and costs](#context-and-outcome-learning) | 0 / 1 / 2 / 3 | **built** |
 | `midas setup` / `teardown` | `--no-db` / `--yes` | bootstrapped / torn down | 0 / 1 | later |
 | `midas gen types` | `--out` | written path | 0 / 1 | deferred |
 | `midas upgrade` | `--to <ver>`, `--dry-run` | applied codemods + residuals | 0 / 1 | deferred |
@@ -573,6 +573,7 @@ Avoid summing the cache fields into a cross-provider total.
 | `base_sha`, `policy_sha`, `result_tree`, `patch_sha256` | Starting commit, policy commit and nullable snapshot IDs |
 | `agent`, `model`, `permission`, `contributors`, `attempt`, `duration_ms` | Selected provider, optional model, permissions, providers used, attempt number and elapsed time |
 | `category`, `no_context` | Goal classification (nullable on legacy jobs) and whether the writer opted out of context |
+| `project_key` | Stable local task project identity recorded on new jobs, including backfill |
 | `task` | Present for task jobs with `id`, `generation` and the local `project` key |
 | `queue_id`, `usage`, `warnings` | Optional originating queue ID, per-call usage and cleanup warnings |
 | `limits`, `units` | Requested memory budgets in bytes and attempted scope names and ownership labels |
@@ -649,9 +650,14 @@ midas stats --by agent
 midas agent explain -p "Refactor the parser" --json
 ```
 
-Stats reads all non-running jobs in this local state directory without starting, recovering
-or migrating anything. Choose one or both dimensions in either order. The default is
-`agent,category`. JSON returns `{by, groups}` with an empty array when there is no history.
+Run `stats` inside a Git project or use `--root`. Stats reads retained, non-running jobs for
+that project without starting, recovering or migrating anything. Linked worktrees and configured
+sibling clones share the [task project identity](#local-tasks-and-claims). Independent clones
+and different project directories have separate histories. Older jobs use the saved task key
+or, for keyless jobs, an exact primary checkout and relative project match. Unattributed jobs
+are excluded. Choose one or both dimensions in either order. The default is `agent,category`.
+JSON returns `{project, by, groups}` with the primary project path and an empty array when
+there is no matching history.
 Each group has its requested dimensions and the following fields.
 
 | Fields | Interpretation |
@@ -666,12 +672,15 @@ complete usage. Cache subtotals are never added separately. Job counts, verdicts
 belong to the final writer and original goal category. An earlier writer can have failed
 attempts and zero final jobs. Older jobs use the current classifier on the saved goal.
 
-Learning uses human decisions from the last 90 days. It excludes jobs with multiple writers
+Learning uses only this project’s human decisions from the last 30 days, even if a task
+keeps an older job on disk. It excludes jobs with multiple writers
 and rejections with revision `unknown`. Stats still includes those outcomes. For an agent with
 `n` decisions in the category, the weight is `0.25 × n / (n + 10)`. Fit is the prior plus
 that weight times the difference between the agent’s acceptance rate and the pooled category
-rate, clamped to 0–1. A sole sampled writer and writers without samples keep their priors.
-`agent explain --json` includes `ranking[].affinity` with `prior`, nullable `observed` and
+rate, clamped to 0–1. There is no minimum sample count. A single decision gets 2.27% weight
+and ten get 12.5%, half the 25% ceiling. A sole sampled writer and writers without samples keep their priors.
+`agent explain --json` names the primary path in `outcome_project` (null when no project
+can be resolved, which leaves fit at the prior). It includes `ranking[].affinity` with `prior`, nullable `observed` and
 `pooled` rates, `samples`, `weight` and `effective`. Human output shows the same breakdown. Missing history
 uses priors. A read failure also warns. One-shot runs, job writers and backfill use this fit.
 The existing permission, eligibility, quota and explicit selection rules still apply. Reviews

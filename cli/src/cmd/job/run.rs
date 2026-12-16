@@ -1,4 +1,4 @@
-use super::{expected, store, task, workspace, Brief, Check, Job, Status, Store};
+use super::{expected, project::Project, store, task, workspace, Brief, Check, Job, Status, Store};
 use crate::agent::adapter::{self, Invocation, RunSpec};
 use crate::agent::classify::classify;
 use crate::agent::config::{Env, Settings, SharedAgents};
@@ -197,11 +197,13 @@ pub(super) fn start(ctx: &Ctx, env: &Env, root: PathBuf, args: Start) -> CliResu
         prep.permission,
         &prep.settings,
         options.agent,
+        Some(&prep.scope),
     )?;
     begin(ctx, env, &mut Store::open(root)?, prep, selection, None)
 }
 
 pub(super) struct Prepared {
+    pub scope: Project,
     pub no_context: bool,
     task: Option<task::Link>,
     pub brief: Brief,
@@ -227,6 +229,12 @@ pub(super) fn prepare(
         .map_err(CliError::tool)?
         .to_owned();
     let local = workspace::local(&repo, &project, env).map_err(expected)?;
+    let scope = Project::new(
+        &repo,
+        &project,
+        &local.config.jobs.sibling_clones,
+        Some(root),
+    )?;
     let name = match &brief.branch {
         Some(name) => name.clone(),
         None => workspace::branch(&repo.toplevel).map_err(expected)?,
@@ -250,6 +258,7 @@ pub(super) fn prepare(
     }
     let settings = workspace::settings(&repo, &project, env, shared).map_err(expected)?;
     Ok(Prepared {
+        scope,
         no_context: false,
         task: None,
         brief,
@@ -271,7 +280,9 @@ pub(super) fn begin(
     dispatch: Option<super::queue::Dispatch>,
 ) -> CliResult {
     store.maintain(ctx);
+    let project_key = prep.scope.register(store).map_err(expected)?;
     let Prepared {
+        scope: _,
         no_context,
         task,
         brief,
@@ -322,6 +333,7 @@ pub(super) fn begin(
         );
 
         let mut job = Job {
+            project_key: Some(project_key),
             category: Some(classify(&brief.goal, "").task),
             no_context,
             task,
@@ -417,6 +429,7 @@ fn route_job(
     permission: Permission,
     settings: &Settings,
     forced: Option<AgentId>,
+    scope: Option<&Project>,
 ) -> Result<Selection, CliError> {
     for w in &settings.warnings {
         ctx.out.warn(w);
@@ -429,7 +442,10 @@ fn route_job(
         &candidates,
         &route::Request {
             permission,
-            outcomes: crate::cmd::job::stats::learning(ctx, env, classification.task),
+            // Resume pins the writer. Never read outcomes from the caller’s cwd.
+            outcomes: scope
+                .map(|project| super::stats::learning(ctx, env, project, classification.task))
+                .unwrap_or_default(),
             classification,
             strategy: settings.strategy(),
             soft_limit: routing.soft_limit,
@@ -1029,6 +1045,7 @@ pub(super) fn resume(
         job.permission,
         &settings,
         Some(agent.unwrap_or(job.agent)),
+        None,
     )?;
     let previous = job.report();
     let handoff = super::context::handoff(&job);

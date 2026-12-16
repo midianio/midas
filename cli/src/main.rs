@@ -67,7 +67,7 @@ enum Commands {
     },
     /// Build a bounded offline brief for a task, job or Swarm ticket.
     Context(cmd::job::context::Args),
-    /// Summarize local jobs, human outcomes and verification costs.
+    /// Summarize this Git project’s jobs, human outcomes and verification costs.
     Stats(cmd::job::stats::Args),
     /// Inspect subscription windows, reserves and in-flight job estimates.
     Budget,
@@ -76,7 +76,7 @@ enum Commands {
         #[command(subcommand)]
         cmd: cmd::job::JobCmd,
     },
-    /// Coordinate agent sub-work, dependencies and leases for a Swarm ticket or job.
+    /// Coordinate agent sub-work, dependencies and leases for a Swarm ticket.
     Task {
         #[command(subcommand)]
         cmd: cmd::job::task::Command,

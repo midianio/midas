@@ -22,7 +22,7 @@ fn empty_stats_are_read_only_and_reject_duplicate_or_unknown_dimensions() {
     let s = fixture("");
     assert_eq!(
         stats(&s, "agent,category"),
-        json!({"by":["agent","category"],"groups":[]})
+        json!({"project":s.project,"by":["agent","category"],"groups":[]})
     );
     command(&s)
         .arg("stats")
@@ -166,8 +166,8 @@ fn explain(s: &Sandbox, goal: &str) -> Value {
 }
 
 #[test]
-fn learning_uses_only_human_decisions_in_this_category_for_explain_and_launch() {
-    let s = fixture("");
+fn learning_is_shared_by_linked_worktrees_but_never_an_independent_repo() {
+    let mut s = fixture("");
     let goal = "refactor parser";
     s.fake("claude", "echo done");
     assert_eq!(explain(&s, goal)["selected"], "claude");
@@ -255,11 +255,63 @@ fn learning_uses_only_human_decisions_in_this_category_for_explain_and_launch() 
         .success()
         .stdout(predicate::str::contains("\"agent\": \"codex\""));
 
+    assert_eq!(learned["outcome_project"], json!(s.project));
+    let primary = s.project.clone();
+    let linked = s.home.join("linked");
+    git(
+        &primary,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "feat/linked",
+            linked.to_str().unwrap(),
+        ],
+        None,
+    );
+    s.project = linked;
+    assert_eq!(explain(&s, goal)["selected"], "codex");
+    assert_eq!(stats(&s, "category")["project"], json!(primary));
+    assert_eq!(stats(&s, "category")["groups"][0]["rejected"], 9);
+    let other = s.home.join("other");
+    git(
+        &primary,
+        &["clone", "--local", "-q", ".", other.to_str().unwrap()],
+        None,
+    );
+    s.project = other;
+    s.local(&["claude", "codex"], &[]);
+    let isolated = explain(&s, goal);
+    assert_eq!(isolated["outcome_project"], json!(s.project));
+    assert_eq!(isolated["selected"], "claude");
+    assert!(isolated["ranking"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|score| score["affinity"]["samples"] == 0));
+    assert_eq!(stats(&s, "agent")["groups"], json!([]));
+    let other_job = result(
+        &s,
+        &[
+            "start",
+            "SWA-31",
+            "--goal",
+            goal,
+            "--permission",
+            "read-only",
+        ],
+        0,
+    );
+    assert_eq!(other_job["agent"], "claude");
+    result(&s, &["accept", other_job["id"].as_str().unwrap()], 0);
+    s.project = primary;
+    assert_eq!(explain(&s, goal)["ranking"], learned["ranking"]);
+
     // Discarded branches and old decisions remain in stats but leave the pool.
     state_sql(
         &s,
         "UPDATE outcomes SET revision='unknown' WHERE accepted=0;
-        UPDATE jobs SET updated=unixepoch('now','-91 days') WHERE rowid=1",
+        UPDATE jobs SET updated=unixepoch('now','-31 days') WHERE rowid=1",
     );
     let recovered = explain(&s, goal);
     assert_eq!(recovered["selected"], "claude");
@@ -350,9 +402,55 @@ fn backfill_uses_relative_fit_when_both_providers_are_due() {
     usage_snapshot(&s, "claude", 1800, 0.25);
     usage_snapshot(&s, "codex", 1800, 0.25);
     assert_eq!(explain(&s, goal)["selected"], "claude");
-    state_sql(&s, "WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM nums WHERE n<20)
+    state_sql(&s, &format!("WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM nums WHERE n<20)
         INSERT INTO jobs SELECT 'J'||n, unixepoch(), json_object('agent', CASE WHEN n<=10 THEN 'claude' ELSE 'codex' END,
-            'status', 'accepted', 'category', 'deep_code') FROM nums;
-        INSERT INTO outcomes SELECT id,'sha',rowid>10,'decision' FROM jobs;");
+            'status', 'accepted', 'category', 'deep_code', 'repository', '{}', 'project', '') FROM nums;
+        INSERT INTO outcomes SELECT id,'sha',rowid>10,'decision' FROM jobs;", s.project.display()));
     assert_eq!(result(&s, &["queue", "run-due"], 0)["agent"], "codex");
+}
+
+#[test]
+fn legacy_jobs_require_attribution_and_a_known_key_overrides_the_path() {
+    let s = fixture("");
+    let goal = "refactor parser";
+    task::task(&s, &["add", goal, "--swa", "SWA-42"]);
+    let job = result(&s, &["start", "--task", "1", "-a", "codex"], 0);
+    assert!(job["project_key"].is_string());
+    assert_eq!(job["project_key"], job["task"]["project"]);
+    result(&s, &["accept", job["id"].as_str().unwrap()], 0);
+    let samples = || {
+        explain(&s, goal)["ranking"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|score| score["affinity"]["samples"].as_u64().unwrap())
+            .sum::<u64>()
+    };
+    state_sql(
+        &s,
+        "UPDATE jobs SET document=json_remove(document,'$.project_key')",
+    );
+    assert_eq!(samples(), 1);
+    state_sql(
+        &s,
+        "UPDATE jobs SET document=json_set(document,'$.task.project','different')",
+    );
+    assert_eq!(samples(), 0);
+    assert_eq!(stats(&s, "agent")["groups"], json!([]));
+    state_sql(
+        &s,
+        "UPDATE jobs SET document=json_remove(document,'$.task')",
+    );
+    assert_eq!(samples(), 1);
+    state_sql(
+        &s,
+        "UPDATE jobs SET document=json_set(document,'$.project','subproject')",
+    );
+    assert_eq!(samples(), 0);
+    state_sql(
+        &s,
+        "UPDATE jobs SET document=json_remove(document,'$.project','$.repository')",
+    );
+    assert_eq!(samples(), 0);
+    assert_eq!(stats(&s, "agent")["groups"], json!([]));
 }

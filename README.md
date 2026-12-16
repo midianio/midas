@@ -68,7 +68,7 @@ midas context 1 --budget 1200   # preview the saved task using committed files
 midas context SWA-123 --goal "Check parser behavior" --budget 2500 --json
 midas job start --task 1        # include context by default, or pass --no-context
 midas context J123              # use the job ID from job status
-midas stats --by agent,category --json  # human outcomes, costs, failed checks and drift
+midas stats --by agent,category --json  # this project’s human outcomes, costs, failed checks and drift
 midas budget                    # plan windows, reservations and available headroom
 midas job queue list            # pending local backfill
 midas upgrade                   # carry the project to a newer standard version via codemods — deferred
@@ -82,7 +82,8 @@ The [task guide](cli/README.md#local-tasks-and-claims) covers dependencies and l
 The [job guide](cli/README.md#durable-local-jobs) covers verification, acceptance and 30-day
 cleanup of unreferenced decisions and cached symbols. Resumable jobs and pending reviews stay available.
 [Context and outcome learning](cli/README.md#context-and-outcome-learning) explains the offline
-brief, token estimate and how human decisions affect `agent explain`.
+brief, token estimate and how the last 30 days of this project’s decisions affect routing.
+Linked worktrees share learning. `agent explain` names the project used.
 
 Each project carries a `midas.toml` lockfile pinning its `midas` version (which governs the CLI, the
 embedded rules, **and** the shared-package versions — one git tag), declaring per-layer stack state,

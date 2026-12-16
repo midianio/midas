@@ -1,5 +1,5 @@
 //! Count jobs once. Attempts hold per-run timings, but usage in jobs is cumulative.
-use super::{CallUsage, Store};
+use super::{project::Project, retention::WINDOW, CallUsage, Store};
 use crate::agent::{
     classify::{classify, Task},
     config::Env,
@@ -127,27 +127,48 @@ impl Group {
     }
 }
 
-fn groups(store: &mut Store, by: &[Dimension]) -> Result<Vec<Group>> {
+// Prefer the durable project key, including the key on pre-v4 task jobs.
+// Only keyless legacy jobs may match by primary checkout AND relative project.
+// A missing repository never acts as a wildcard.
+const SCOPED: &str = "WITH scoped AS (
+    SELECT * FROM jobs WHERE CASE
+        WHEN coalesce(document->>'$.project_key',document->>'$.task.project') IS NOT NULL
+        THEN coalesce(document->>'$.project_key',document->>'$.task.project')=?
+        ELSE document->>'$.repository' IN (SELECT value FROM json_each(?))
+            AND coalesce(document->>'$.project','')=?
+    END
+)";
+
+fn scoped_query<'a>(
+    sql: &'a str,
+    store: &mut Store,
+    project: &'a Project,
+) -> Result<sqlx::query::Query<'a, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'a>>> {
+    Ok(sqlx::query(sql)
+        .bind(project.lookup(store)?)
+        .bind(serde_json::to_string(&project.repositories)?)
+        .bind(project.relative.to_str()))
+}
+
+fn groups(store: &mut Store, project: &Project, by: &[Dimension]) -> Result<Vec<Group>> {
     // Keep one row per contributing writer. Only the final writer receives
     // the verdict, cumulative usage and elapsed time across all attempts.
-    let rows = store.rt.block_on(
-        sqlx::query(
-            "WITH effort AS (
+    let sql = format!("{SCOPED}, effort AS (
                SELECT job, document->'$.agent' AS agent,
                  sum(sum(document->>'$.duration_ms')) OVER (PARTITION BY job) AS ms,
                  sum(EXISTS(SELECT 1 FROM json_each(document,'$.checks') WHERE value->>'$.exit_code' != 0)) AS failures,
                  sum(json_array_length(document,'$.scope_drift')>0) AS drift
-               FROM attempts GROUP BY job, agent
+               FROM attempts WHERE job IN (SELECT id FROM scoped) GROUP BY job, agent
              )
              SELECT e.agent, j.document->'$.category' AS category,
                j.document->>'$.brief.goal' AS goal, coalesce(j.document->'$.usage','[]') AS usage,
                e.agent = (j.document->'$.agent') AS final_writer,
                o.accepted, e.ms, e.failures, e.drift
-             FROM jobs j JOIN effort e ON e.job=j.id LEFT JOIN outcomes o ON o.job=j.id
+             FROM scoped j JOIN effort e ON e.job=j.id LEFT JOIN outcomes o ON o.job=j.id
              WHERE j.document->>'$.status'!='running'
-               AND (e.agent = (j.document->'$.agent') OR e.failures > 0 OR e.drift > 0)",
-        ).fetch_all(&mut store.db),
-    )?;
+               AND (e.agent = (j.document->'$.agent') OR e.failures > 0 OR e.drift > 0)");
+    let query = scoped_query(&sql, store, project)?;
+    let rows = store.rt.block_on(query.fetch_all(&mut store.db))?;
     let mut groups = BTreeMap::new();
     for row in rows {
         let (agent, category) = key(&row)?;
@@ -175,13 +196,17 @@ pub fn show(ctx: &Ctx, args: Args) -> CliResult {
     if by.len() > 2 || (by.len() == 2 && by[0] == by[1]) {
         return Err(CliError::usage("choose agent and/or category once each"));
     }
-    let groups = match Store::read_only(&Env::from_process())? {
-        Some(mut store) => groups(&mut store, &by)?,
+    let env = Env::from_process();
+    let project = Project::current(ctx, &env, None)?
+        .ok_or_else(|| CliError::usage("stats requires a Git project (use --root)"))?;
+    let groups = match Store::read_only(&env)? {
+        Some(mut store) => groups(&mut store, &project, &by)?,
         None => vec![],
     };
-    ctx.out
-        .data(&serde_json::json!({"by":by,"groups":groups}), |_| {
-            if groups.is_empty() {
+    ctx.out.data(
+        &serde_json::json!({"project":project.path,"by":by,"groups":groups}),
+        |_| {
+            let body = if groups.is_empty() {
                 "No finished jobs.".into()
             } else {
                 groups
@@ -189,19 +214,44 @@ pub fn show(ctx: &Ctx, args: Args) -> CliResult {
                     .map(|g| g.line(&by))
                     .collect::<Vec<_>>()
                     .join("\n")
-            }
-        });
+            };
+            format!("Project · {}\n{body}", project.path.display())
+        },
+    );
     Ok(())
+}
+
+pub(in crate::cmd) fn prompt_learning(
+    ctx: &Ctx,
+    env: &Env,
+    category: Task,
+) -> (
+    Option<std::path::PathBuf>,
+    BTreeMap<AgentId, crate::agent::route::Outcomes>,
+) {
+    match Project::current(ctx, env, None) {
+        Ok(Some(project)) => {
+            let data = learning(ctx, env, &project, category);
+            (Some(project.path), data)
+        }
+        Ok(None) => (None, BTreeMap::new()),
+        Err(e) => {
+            ctx.out
+                .warn(format!("project unavailable, using static affinities: {e}"));
+            (None, BTreeMap::new())
+        }
+    }
 }
 
 /// Prefer a short read-only query over collecting timing and usage for every route.
 /// Only explicit final decisions qualify, never preflight blocks or retries.
-pub(in crate::cmd) fn learning(
+pub(super) fn learning(
     ctx: &Ctx,
     env: &Env,
+    project: &Project,
     category: Task,
 ) -> BTreeMap<AgentId, crate::agent::route::Outcomes> {
-    match decisions(env, category) {
+    match decisions(env, project, category) {
         Ok(data) => data,
         Err(e) => {
             ctx.out.warn(format!(
@@ -214,6 +264,7 @@ pub(in crate::cmd) fn learning(
 
 fn decisions(
     env: &Env,
+    project: &Project,
     category: Task,
 ) -> Result<BTreeMap<AgentId, crate::agent::route::Outcomes>> {
     let mut data = BTreeMap::new();
@@ -221,17 +272,21 @@ fn decisions(
         return Ok(data);
     };
     // The outcome and final jobs.updated timestamp commit together.
-    let rows = store.rt.block_on(sqlx::query(
-        "SELECT j.document->'$.agent' AS agent,j.document->'$.category' AS category,
+    let sql = format!("{SCOPED}
+        SELECT j.document->'$.agent' AS agent,j.document->'$.category' AS category,
             CASE WHEN j.document->>'$.category' IS NULL THEN j.document->>'$.brief.goal' END AS goal,
             sum(o.accepted) AS accepted,count(*) AS decided
-         FROM outcomes o JOIN jobs j ON j.id=o.job
+         FROM outcomes o JOIN scoped j ON j.id=o.job
          WHERE coalesce(j.document->>'$.category',?)=?
-           AND j.updated >= unixepoch('now','-90 days')
+           AND j.updated >= unixepoch()-?
            AND (o.accepted OR o.revision != 'unknown')
            AND coalesce(json_array_length(j.document,'$.contributors'), 1) <= 1
-         GROUP BY 1,2,3")
-         .bind(category.as_str()).bind(category.as_str()).fetch_all(&mut store.db))?;
+         GROUP BY 1,2,3");
+    let query = scoped_query(&sql, &mut store, project)?
+        .bind(category.as_str())
+        .bind(category.as_str())
+        .bind(WINDOW);
+    let rows = store.rt.block_on(query.fetch_all(&mut store.db))?;
     for row in rows {
         let (agent, task) = key(&row)?;
         if task == category {
