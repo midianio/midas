@@ -96,7 +96,7 @@ pub(in crate::cmd) fn request(root: &Path, pid: u32) {
 
 pub struct Preview {
     dir: PathBuf,
-    _owner: File,
+    _owner: job::store::Owner,
     link: Option<PreviewLink>,
     timeout: Duration,
     last: Instant,

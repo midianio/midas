@@ -414,7 +414,7 @@ pub(super) fn begin(
     result
 }
 
-fn lock(state: &Path, path: &Path) -> Result<File, CliError> {
+fn lock(state: &Path, path: &Path) -> Result<store::Owner, CliError> {
     let hash = Sha256::digest(path.as_os_str().as_encoded_bytes());
     let dir = state.join("locks").join(format!("{hash:x}"));
     store::private_dir(&dir)?;

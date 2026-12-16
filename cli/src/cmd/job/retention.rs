@@ -13,7 +13,7 @@ pub(super) const WINDOW: i64 = 30 * 86_400;
 enum JobDir {
     Missing,
     Busy,
-    Locked(fs::File),
+    Locked(store::Owner),
 }
 
 // Inspect the entry itself so even a dangling symlink fails the owner check.

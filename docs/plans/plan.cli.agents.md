@@ -269,6 +269,9 @@ examples and recovery steps. All seven commands support `--json`.
 - SQLite is authoritative. A per-job OS lock protects each writer through export. Inspection
   repairs missing or torn JSONL from ordered SQL events. A running row without an owner becomes
   interrupted, so recovery works after a crash without probing or signalling saved PIDs.
+- Explicitly unlock `owner.lock` when the guard drops. A child forked on another thread can
+  keep the same `flock` alive until exec if the parent only closes its descriptor. Recovery,
+  preview and retention probes must stay nonblocking and respect live owners.
 - `status [ID]`, `logs ID` and `report ID` use machine-local history independent of the repo
   so a removed worktree never prevents inspection.
 - Start with strict JSON or `SWA-123 --brief FILE` / `SWA-123 --goal TEXT --allow GLOB`. The SWA

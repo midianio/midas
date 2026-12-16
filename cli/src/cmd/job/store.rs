@@ -56,21 +56,31 @@ pub(super) fn valid_job_id(id: &str) -> bool {
     id.starts_with('J') && id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
-pub(in crate::cmd) fn owner(dir: &Path) -> Result<Option<File>> {
+pub(in crate::cmd) struct Owner(File);
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        // A child forked on another thread can keep the open file description
+        // (and its flock) alive until exec. Release it before closing our copy.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(in crate::cmd) fn owner(dir: &Path) -> Result<Option<Owner>> {
     ensure!(dir.symlink_metadata()?.is_dir(), "invalid job directory");
     let file = File::options()
         .create(true)
         .append(true)
         .open(dir.join("owner.lock"))?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(Owner(file))),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
 
 /// A short inspection/export can overlap a human command. Bound the wait for a live job.
-pub(super) fn writer(dir: &Path) -> Result<File> {
+pub(super) fn writer(dir: &Path) -> Result<Owner> {
     for _ in 0..25 {
         if let Some(lock) = owner(dir)? {
             return Ok(lock);
@@ -457,6 +467,18 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropping_owner_releases_lock_even_with_an_inherited_descriptor() {
+        let temp = tempfile::tempdir().unwrap();
+        let lock = owner(temp.path()).unwrap().unwrap();
+        // Like a child between fork and exec, keep the same open file description alive.
+        let inherited = lock.0.try_clone().unwrap();
+        assert!(owner(temp.path()).unwrap().is_none());
+        drop(lock);
+        assert!(owner(temp.path()).unwrap().is_some());
+        drop(inherited);
+    }
 
     #[test]
     fn writer_waits_for_a_brief_inspection() {
