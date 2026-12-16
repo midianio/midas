@@ -346,6 +346,9 @@ examples and recovery steps. All seven commands support `--json`.
 - `--kill-ports` now asks a live matching preview to release its declared port. A port, cwd or
   executable alone cannot prove ownership. Refuse unregistered listeners. Keep process leaders
   unreaped through the final Unix group signal and forget them immediately after reaping.
+- Exercise SIGINT and abrupt death through a disposable midas-owned supervisor. The fake
+  verifies its direct parent before signalling. Fake user units and two overlapping jobs with
+  different pinned policies test cleanup and slice tightening without touching the user manager.
 
 ### Phase 5: subscription budget
 

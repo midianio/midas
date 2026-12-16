@@ -1255,3 +1255,113 @@ exit 8"#,
         .unwrap()
         .contains("changed since the checkpoint"));
 }
+
+// The outer midas supervisor starts the disposable job process. The fake checks
+// its direct parent against that exact child before sending the test signal.
+#[cfg(target_os = "linux")]
+#[test]
+fn interrupt_and_crash_recovery_keep_the_attempt_and_clean_registered_scopes() {
+    for signal in ["INT", "KILL"] {
+        let s = fixture(&format!(
+            r#"{VERIFY}
+[dev]
+processes=[{{name="supervisor",cmd="echo $$ >$HOME/supervisor; exec midas-test job start SWA-1 --goal edit --branch feat/work --allow src/ -a claude"}}]
+"#
+        ));
+        std::os::unix::fs::symlink(
+            assert_cmd::cargo::cargo_bin("midas"),
+            s.bin.join("midas-test"),
+        )
+        .unwrap();
+        fake_systemd(&s);
+        s.fake(
+            "claude",
+            &format!(
+                r#"
+mkdir src; echo interrupted >src/result
+test "$PPID" = "$(cat "$HOME/supervisor")" || exit 93
+kill -{signal} "$PPID"
+sleep 2"#
+            ),
+        );
+        let out = dev_command(&s, &s.project).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        if signal == "INT" {
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("supervisor exited (130)"),
+                "{out:?}"
+            );
+        }
+        let jobs = result(&s, &["status"], 0);
+        let v = &jobs[0];
+        assert_eq!(v["status"], "interrupted", "{out:?}");
+        assert_eq!(v["result_tree"].is_null(), signal == "KILL");
+        let first_unit = v["units"][0]["name"].as_str().unwrap();
+        assert!(fs::read_to_string(s.home.join("ctl"))
+            .unwrap()
+            .contains(&format!("--user stop {first_unit}")));
+        assert!(!s.home.join(first_unit).exists());
+        s.fake(
+            "claude",
+            "grep interrupted src/result && echo resumed >>src/result",
+        );
+        let next = result(&s, &["resume", v["id"].as_str().unwrap()], 0);
+        assert_eq!(next["attempt"], 2);
+        let d = dir(&s, v);
+        assert!(fs::read_to_string(d.join("attempt-1/changes.patch"))
+            .unwrap()
+            .contains("+interrupted"));
+        assert_eq!(
+            fs::read_to_string(d.join("events.jsonl"))
+                .unwrap()
+                .contains("\"recovered\""),
+            signal == "KILL"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn looser_policy_cannot_raise_the_slice_cap_under_a_running_job() {
+    let s = fixture(&format!(
+        "{VERIFY}\n[agents.resources]\nslice_memory_max='4G'"
+    ));
+    fake_systemd(&s);
+    s.fake(
+        "claude",
+        r#"
+mkdir src; touch src/result
+case "$PWD" in
+  *-first)
+    touch "$HOME/first"
+    for i in $(seq 1 160); do
+      test -e "$HOME/release" && exit 0
+      sleep 0.05
+    done
+    exit 9 ;;
+esac"#,
+    );
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| start_branch(&s, "feat/first"));
+        wait_for_file(&s.home.join("first"));
+        write(
+            &s.project,
+            "midas.toml",
+            &format!("[flow]\ntrunk='main'\n{VERIFY}\n[agents.resources]\nslice_memory_max='8G'"),
+        );
+        git(&s.project, &["commit", "-qam", "raise budget"], None);
+        let second = start_branch(&s, "feat/second");
+        assert_eq!(second["limits"]["slice_memory_max"], 8u64 << 30);
+        write(&s.home, "release", "");
+        first.join().unwrap();
+    });
+    start_branch(&s, "feat/third");
+    let ctl = fs::read_to_string(s.home.join("ctl")).unwrap();
+    let caps: Vec<_> = ctl
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("--user set-property --runtime midas.slice MemoryMax=")
+        })
+        .collect();
+    assert_eq!(caps, ["4294967296", "4294967296", "8589934592"]);
+}
