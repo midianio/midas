@@ -230,6 +230,7 @@ pub(super) fn prepare(
         .to_owned();
     let local = workspace::local(&repo, &project, env).map_err(expected)?;
     let scope = Project::new(
+        ctx,
         &repo,
         &project,
         &local.config.jobs.sibling_clones,

@@ -208,7 +208,7 @@ mod tests {
         let mut store = Store::open(tmp.path().into()).unwrap();
         sql(
             &mut store,
-            "DROP TABLE context_symbols_v2; DROP TABLE expired_job_dirs;
+            "DROP TABLE project_history; DROP TABLE context_symbols_v2; DROP TABLE expired_job_dirs;
             DROP INDEX jobs_updated; DROP INDEX tasks_job;
             CREATE TABLE context_symbols_v1(blob TEXT PRIMARY KEY,names TEXT NOT NULL);
             INSERT INTO context_symbols_v1 VALUES('legacy','[]'); PRAGMA user_version=3;",

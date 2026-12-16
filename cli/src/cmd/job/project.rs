@@ -7,6 +7,7 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use sqlx::{Connection, SqliteConnection};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 // Keep aliases in state, never in the checkout. On filesystems with birth times
@@ -44,10 +45,11 @@ impl Project {
         };
         let rel = cwd.strip_prefix(&repo.toplevel).map_err(CliError::tool)?;
         let local = workspace::local(&repo, rel, env).map_err(expected)?;
-        Self::new(&repo, rel, &local.config.jobs.sibling_clones, root).map(Some)
+        Self::new(ctx, &repo, rel, &local.config.jobs.sibling_clones, root).map(Some)
     }
 
     pub fn new(
+        ctx: &Ctx,
         repo: &Repo,
         rel: &Path,
         siblings: &[PathBuf],
@@ -64,10 +66,23 @@ impl Project {
         };
         let mut aliases = vec![];
         for path in paths {
-            let primary = path
-                .canonicalize()
-                .with_context(|| format!("cannot resolve project checkout {}", path.display()))
-                .map_err(expected)?;
+            let primary = path.canonicalize();
+            let current = primary.as_ref().ok() == Some(&repo.main_worktree);
+            let resolved = primary
+                .map_err(anyhow::Error::from)
+                .and_then(|primary| {
+                    let alias = identity(&primary, rel)?;
+                    Ok((primary, alias))
+                })
+                .with_context(|| format!("cannot resolve project checkout {}", path.display()));
+            let (primary, alias) = match resolved {
+                Ok(pair) => pair,
+                Err(e) if root.is_none() && !current => {
+                    ctx.out.warn(format!("skipping unavailable sibling: {e:#}"));
+                    continue;
+                }
+                Err(e) => return Err(expected(e)),
+            };
             if root.is_some_and(|p| p.starts_with(&primary) || p.starts_with(&repo.toplevel)) {
                 return Err(CliError::usage(
                     "job and task state must be outside the worktree",
@@ -78,9 +93,6 @@ impl Project {
                 .into_os_string()
                 .into_string()
                 .map_err(|_| CliError::usage("expected a UTF-8 project path"))?;
-            let alias = identity(&primary, rel)
-                .with_context(|| format!("identify project checkout {}", primary.display()))
-                .map_err(expected)?;
             repositories.push(primary);
             aliases.push((alias, legacy));
         }
@@ -98,62 +110,118 @@ impl Project {
     }
 
     /// Legacy databases may predate task aliases. Never migrate for stats or routing.
-    pub fn lookup(&self, store: &mut Store) -> Result<Option<String>> {
+    pub fn lookup(&self, store: &mut Store) -> Result<BTreeSet<String>> {
         store.rt.block_on(async {
             let mut tx = store.db.begin().await?;
             let tables: Vec<String> = sqlx::query_scalar(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('task_projects','tasks')"
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('project_history','task_projects','tasks')"
             ).fetch_all(&mut *tx).await?;
-            let key = match tables.len() {
-                2 => self.existing(&mut tx).await?,
-                1 => {
-                    // Before aliases, v3 task jobs used the full project path.
-                    let paths: Vec<_> = self.aliases.iter().map(|(_,path)|path).collect();
-                    sqlx::query_scalar("SELECT DISTINCT project FROM tasks
-                        WHERE project IN (SELECT value FROM json_each(?))")
-                        .bind(serde_json::to_string(&paths)?)
-                        .fetch_optional(&mut *tx).await?
-                }
-                _ => None,
+            let schema = Schema {
+                aliases: tables.iter().any(|t| t == "task_projects"),
+                history: tables.iter().any(|t| t == "project_history"),
             };
+            let mut keys = if !tables.iter().any(|t| t == "tasks") {
+                BTreeSet::new()
+            } else {
+                self.existing(&mut tx, schema).await?.keys
+            };
+            if schema.history {
+                let retired: Vec<String> = sqlx::query_scalar(
+                    "SELECT retired FROM project_history WHERE project IN (SELECT value FROM json_each(?))"
+                ).bind(serde_json::to_string(&keys)?).fetch_all(&mut *tx).await?;
+                keys.extend(retired);
+            }
             tx.commit().await?;
-            Ok(key)
+            Ok(keys)
         })
     }
 
-    async fn existing(&self, db: &mut SqliteConnection) -> Result<Option<String>> {
-        let mut keys = std::collections::BTreeSet::<String>::new();
-        let mut previous = None;
-        for (alias, legacy) in &self.aliases {
-            // Recognize pre-alias v3 tasks. Never silently combine independent graphs.
-            let rows: Vec<String> = sqlx::query_scalar(
-                "SELECT project FROM task_projects WHERE identity=? AND project IN (SELECT project FROM tasks)
-                 UNION SELECT project FROM tasks WHERE project=?",
+    async fn existing(&self, db: &mut SqliteConnection, schema: Schema) -> Result<Existing> {
+        let mut keys = BTreeSet::new();
+        for ((alias, legacy), repo) in self.aliases.iter().zip(&self.repositories) {
+            // Before aliases, v3 task jobs used the full project path.
+            if let Some(key) =
+                sqlx::query_scalar::<_, String>("SELECT project FROM tasks WHERE project=? LIMIT 1")
+                    .bind(legacy)
+                    .fetch_optional(&mut *db)
+                    .await?
+            {
+                keys.insert(key);
+            }
+            if !schema.aliases {
+                continue;
+            }
+            if let Some(key) = sqlx::query_scalar::<_, String>(
+                "SELECT project FROM task_projects WHERE identity=?",
             )
             .bind(alias)
-            .bind(legacy)
+            .fetch_optional(&mut *db)
+            .await?
+            {
+                keys.insert(key);
+                continue;
+            }
+            // On a re-clone the Git directory identity changes. Require both
+            // the original project path and local evidence of shared history.
+            let candidates: Vec<(String, String)> = sqlx::query_as(
+                "SELECT DISTINCT document->>'$.project_key', document->>'$.policy_sha'
+                 FROM jobs WHERE json_valid(document) AND document->>'$.repository'=?
+                 AND coalesce(document->>'$.project','')=?
+                 AND document->>'$.project_key' IS NOT NULL
+                 AND document->>'$.policy_sha' IS NOT NULL",
+            )
+            .bind(repo.to_str())
+            .bind(self.relative.to_str())
             .fetch_all(&mut *db)
             .await?;
-            keys.extend(rows);
-            if previous.is_none() {
-                previous = sqlx::query_scalar("SELECT project FROM task_projects WHERE identity=?")
-                    .bind(alias)
-                    .fetch_optional(&mut *db)
-                    .await?;
+            for (key, sha) in candidates {
+                if !keys.contains(&key)
+                    && matches!(sha.len(), 40 | 64)
+                    && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                    && workspace::git(repo, &["cat-file", "-e", &format!("{sha}^{{commit}}")])
+                        .is_ok()
+                {
+                    let current = if schema.history {
+                        sqlx::query_scalar("SELECT project FROM project_history WHERE retired=?")
+                            .bind(&key)
+                            .fetch_optional(&mut *db)
+                            .await?
+                    } else {
+                        None
+                    };
+                    keys.insert(current.unwrap_or(key));
+                }
             }
         }
+        let graphs: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT project FROM tasks WHERE project IN (SELECT value FROM json_each(?))",
+        )
+        .bind(serde_json::to_string(&keys)?)
+        .fetch_all(&mut *db)
+        .await?;
         ensure!(
-            keys.len() <= 1,
-            "sibling checkouts have distinct task projects {keys:?}, check sibling_clones"
+            graphs.len() <= 1,
+            "sibling checkouts have distinct task projects {graphs:?}, check sibling_clones"
         );
-
-        Ok(keys.pop_first().or(previous))
+        Ok(Existing {
+            graph: graphs.into_iter().next(),
+            keys,
+        })
     }
 
     pub fn register(&self, store: &mut Store) -> Result<String> {
         store.rt.block_on(async {
             let mut tx = store.db.begin_with("BEGIN IMMEDIATE").await?;
-            let key = match self.existing(&mut tx).await? {
+            let Existing { graph, keys } = self
+                .existing(
+                    &mut tx,
+                    Schema {
+                        aliases: true,
+                        history: true,
+                    },
+                )
+                .await?;
+            let key = match graph.or_else(|| keys.first().cloned()) {
                 Some(key) => key,
                 None => {
                     sqlx::query_scalar("SELECT lower(hex(randomblob(16)))")
@@ -161,11 +229,24 @@ impl Project {
                         .await?
                 }
             };
+            // Flatten prior merges. The old key remains valid even if a running
+            // writer later publishes another snapshot under that key.
+            for retired in keys.iter().filter(|k| **k != key) {
+                for sql in [
+                    "UPDATE task_projects SET project=? WHERE project=?",
+                    "UPDATE project_history SET project=? WHERE project=?",
+                    "INSERT INTO project_history(project,retired) VALUES(?,?)",
+                ] {
+                    sqlx::query(sql)
+                        .bind(&key)
+                        .bind(retired)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+            }
             for (alias, _) in &self.aliases {
                 sqlx::query(
-                    "INSERT INTO task_projects VALUES(?,?)
-                     ON CONFLICT(identity) DO UPDATE SET project=excluded.project
-                     WHERE task_projects.project != excluded.project",
+                    "INSERT INTO task_projects VALUES(?,?) ON CONFLICT(identity) DO NOTHING",
                 )
                 .bind(alias)
                 .bind(&key)
@@ -176,4 +257,15 @@ impl Project {
             Ok(key)
         })
     }
+}
+
+#[derive(Clone, Copy)]
+struct Schema {
+    aliases: bool,
+    history: bool,
+}
+
+struct Existing {
+    graph: Option<String>,
+    keys: BTreeSet<String>,
 }

@@ -108,7 +108,7 @@ impl Store {
         let version: i64 =
             rt.block_on(sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut db))?;
         ensure!(
-            (1..=4).contains(&version),
+            (1..=5).contains(&version),
             "unsupported job database version {version}, upgrade midas"
         );
         Ok(Some(Self { root, db, rt }))
@@ -141,7 +141,7 @@ impl Store {
                         .execute(&mut *tx)
                         .await?;
                 }
-                1..=4 => {}
+                1..=5 => {}
                 _ => bail!("unsupported job database version {version}, upgrade midas"),
             }
             if version < 2 {
@@ -156,6 +156,11 @@ impl Store {
             }
             if version < 4 {
                 sqlx::raw_sql(include_str!("retention.sql"))
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            if version < 5 {
+                sqlx::raw_sql(include_str!("history.sql"))
                     .execute(&mut *tx)
                     .await?;
             }
@@ -467,7 +472,7 @@ mod tests {
 
     #[test]
     fn read_only_sees_committed_history_without_migrating_legacy_stores() {
-        for version in [1, 2, 3] {
+        for version in [1, 2, 3, 4] {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path().join("midas");
             private_dir(&root).unwrap();
@@ -488,6 +493,7 @@ mod tests {
                     include_str!("schema.sql"),
                     include_str!("queue.sql"),
                     include_str!("tasks.sql"),
+                    include_str!("retention.sql"),
                 ];
                 for sql in &migrations[..version] {
                     sqlx::raw_sql(sql).execute(&mut db).await.unwrap();
@@ -529,14 +535,14 @@ mod tests {
         let mut store = Store::open(root.clone()).unwrap();
         store
             .rt
-            .block_on(sqlx::query("PRAGMA user_version=5").execute(&mut store.db))
+            .block_on(sqlx::query("PRAGMA user_version=6").execute(&mut store.db))
             .unwrap();
         drop(store);
         assert!(Store::open(root)
             .err()
             .unwrap()
             .to_string()
-            .contains("version 5, upgrade midas"));
+            .contains("version 6, upgrade midas"));
     }
 
     #[test]
@@ -545,7 +551,7 @@ mod tests {
         let mut store = Store::open(tmp.path().to_owned()).unwrap();
         let id = store.enqueue("project", "brief".into()).unwrap();
         store.rt.block_on(sqlx::raw_sql(
-            "DROP TABLE context_symbols_v2; DROP TABLE expired_job_dirs; DROP INDEX jobs_updated; DROP VIEW ready_tasks; DROP VIEW unresolved; DROP TABLE task_edges; DROP TABLE tasks; PRAGMA user_version=2;"
+            "DROP TABLE project_history; DROP TABLE context_symbols_v2; DROP TABLE expired_job_dirs; DROP INDEX jobs_updated; DROP VIEW ready_tasks; DROP VIEW unresolved; DROP TABLE task_edges; DROP TABLE tasks; PRAGMA user_version=2;"
         ).execute(&mut store.db)).unwrap();
         drop(store);
         let mut store = Store::open(tmp.path().to_owned()).unwrap();
@@ -573,7 +579,7 @@ mod tests {
         let root = temp.path().to_owned();
         let mut store = Store::open(root.clone()).unwrap();
         store.rt.block_on(sqlx::raw_sql(
-            "DROP TABLE context_symbols_v2; DROP TABLE expired_job_dirs; DROP INDEX jobs_updated; DROP VIEW ready_tasks; DROP VIEW unresolved; DROP TABLE task_edges; DROP TABLE tasks; DROP TABLE backfill; DROP TABLE last_call; INSERT INTO jobs VALUES('Jold',1,'{}'); PRAGMA user_version=1;"
+            "DROP TABLE project_history; DROP TABLE context_symbols_v2; DROP TABLE expired_job_dirs; DROP INDEX jobs_updated; DROP VIEW ready_tasks; DROP VIEW unresolved; DROP TABLE task_edges; DROP TABLE tasks; DROP TABLE backfill; DROP TABLE last_call; INSERT INTO jobs VALUES('Jold',1,'{}'); PRAGMA user_version=1;"
         ).execute(&mut store.db)).unwrap();
         drop(store);
         let mut store = Store::open(root).unwrap();

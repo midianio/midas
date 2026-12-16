@@ -133,7 +133,7 @@ impl Group {
 const SCOPED: &str = "WITH scoped AS (
     SELECT * FROM jobs WHERE CASE
         WHEN coalesce(document->>'$.project_key',document->>'$.task.project') IS NOT NULL
-        THEN coalesce(document->>'$.project_key',document->>'$.task.project')=?
+        THEN coalesce(document->>'$.project_key',document->>'$.task.project') IN (SELECT value FROM json_each(?))
         ELSE document->>'$.repository' IN (SELECT value FROM json_each(?))
             AND coalesce(document->>'$.project','')=?
     END
@@ -145,7 +145,7 @@ fn scoped_query<'a>(
     project: &'a Project,
 ) -> Result<sqlx::query::Query<'a, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'a>>> {
     Ok(sqlx::query(sql)
-        .bind(project.lookup(store)?)
+        .bind(serde_json::to_string(&project.lookup(store)?)?)
         .bind(serde_json::to_string(&project.repositories)?)
         .bind(project.relative.to_str()))
 }

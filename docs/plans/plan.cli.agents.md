@@ -604,6 +604,14 @@ midas agent explain -p "Refactor the parser" --json
   on every new job, including backfill. Read legacy task keys first, then match keyless jobs
   by primary checkout and relative project. Ignore unattributed rows. Report the project
   path in stats and explain. Read-only lookups never register aliases.
+- Answer review #1, #5, #8 and #9. Read all configured job keys before registration.
+  Schema v5 records retired keys in the same transaction as alias changes. Keep one
+  populated task graph and reject multiple graphs, including pre-alias databases.
+  Stats and learning follow retired keys even for jobs published after the merge.
+  When a checkout identity changes, recover a key only if the primary path and relative
+  project match a saved job and its policy commit exists locally. A new path with a new
+  identity has no such evidence. Warn and skip unavailable siblings on read-only lookups,
+  while registration still requires the configured checkouts.
 - `stats --by agent,category` reads this project’s retained non-running jobs through a read-only
   connection without migrations or recovery. Attribute each job to its final writer and
   original goal category, classifying legacy goals on read. Count verification failures and

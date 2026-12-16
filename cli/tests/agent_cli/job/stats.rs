@@ -454,3 +454,150 @@ fn legacy_jobs_require_attribution_and_a_known_key_overrides_the_path() {
     assert_eq!(samples(), 0);
     assert_eq!(stats(&s, "agent")["groups"], json!([]));
 }
+
+fn standalone_decision(s: &Sandbox) -> Value {
+    let job = result(
+        s,
+        &[
+            "start",
+            "SWA-1",
+            "--goal",
+            "refactor parser",
+            "--permission",
+            "read-only",
+            "-a",
+            "codex",
+        ],
+        0,
+    );
+    result(s, &["accept", job["id"].as_str().unwrap()], 0)
+}
+
+fn assert_decisions(s: &Sandbox, count: u64) {
+    assert_eq!(stats(s, "agent")["groups"][0]["accepted"], count);
+    let ranking = explain(s, "refactor parser");
+    let samples: u64 = ranking["ranking"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|score| score["affinity"]["samples"].as_u64().unwrap())
+        .sum();
+    assert_eq!(samples, count);
+}
+
+fn siblings(s: &Sandbox, other: &Path) {
+    let config = s.project.join("midas.local.toml");
+    let mut local = fs::read_to_string(&config).unwrap();
+    local.push_str(&format!(
+        "\n[jobs]\nsibling_clones=['{}','{}']\n",
+        s.project.display(),
+        other.display()
+    ));
+    fs::write(config, local).unwrap();
+}
+
+#[test]
+fn sibling_job_keys_survive_read_only_grouping_registration_and_recloning() {
+    let mut s = fixture("");
+    let first = standalone_decision(&s);
+    let primary = s.project.clone();
+    let other = s.home.join("other");
+    git(
+        &primary,
+        &["clone", "--local", "-q", ".", other.to_str().unwrap()],
+        None,
+    );
+    s.project = other.clone();
+    s.local(&["codex", "claude"], &[]);
+    let second = standalone_decision(&s);
+    assert_ne!(first["project_key"], second["project_key"]);
+    assert_decisions(&s, 1);
+    siblings(&s, &primary);
+    assert_decisions(&s, 2);
+    state_sql(&s, "CREATE TEMP TABLE verify(n CHECK(n=2)); INSERT INTO verify SELECT count(DISTINCT project) FROM task_projects");
+    task::task(&s, &["add", "shared", "--swa", "SWA-1"]);
+    s.local(&["codex", "claude"], &[]);
+    assert_decisions(&s, 2);
+    s.project = primary.clone();
+    assert_decisions(&s, 2);
+    // Replacing the Git directory changes its filesystem identity. The path
+    // and the committed policy still identify this clone's original history.
+    fs::rename(&primary, s.home.join("old-primary")).unwrap();
+    git(
+        &other,
+        &["clone", "--local", "-q", ".", primary.to_str().unwrap()],
+        None,
+    );
+    s.local(&["codex", "claude"], &[]);
+    assert_decisions(&s, 2);
+    assert_eq!(task::task(&s, &["show", "1"])["brief"]["goal"], "shared");
+    assert_decisions(&s, 2);
+}
+
+#[test]
+fn unavailable_siblings_warn_on_reads_and_still_block_registration() {
+    let s = fixture("");
+    standalone_decision(&s);
+    siblings(&s, &s.home.join("missing-checkout"));
+    command(&s)
+        .arg("stats")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("missing-checkout"));
+    assert_decisions(&s, 1);
+    command(&s)
+        .args(["task", "ready"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("missing-checkout"));
+}
+
+#[test]
+fn pre_alias_stats_refuse_two_populated_sibling_graphs_without_migrating() {
+    let s = fixture("");
+    let other = s.home.join("worker");
+    git(
+        &s.project,
+        &["clone", "--local", "-q", ".", other.to_str().unwrap()],
+        None,
+    );
+    task::task(&s, &["ready"]);
+    siblings(&s, &other);
+    state_sql(
+        &s,
+        &format!(
+            "DROP TABLE project_history; DROP TABLE task_projects;
+        PRAGMA user_version=3;
+        INSERT INTO tasks(project,brief) VALUES('{}','{{}}'),('{}','{{}}');",
+            s.project.join("").display(),
+            other.join("").display()
+        ),
+    );
+    command(&s)
+        .arg("stats")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("distinct task projects"));
+    state_sql(&s, "CREATE TEMP TABLE verify(n CHECK(n=3)); INSERT INTO verify SELECT user_version FROM pragma_user_version");
+}
+
+#[test]
+fn unrelated_replacement_at_the_same_path_does_not_inherit_keyed_jobs() {
+    let s = fixture("");
+    standalone_decision(&s);
+    if s.project
+        .join(".git")
+        .metadata()
+        .unwrap()
+        .created()
+        .is_err()
+    {
+        return;
+    }
+    fs::rename(&s.project, s.home.join("old-project")).unwrap();
+    fs::create_dir(&s.project).unwrap();
+    git(&s.project, &["init", "-q", "-b", "main"], None);
+    write(&s.project, "midas.toml", "[flow]\ntrunk='main'\n");
+    s.local(&["codex"], &[]);
+    assert_eq!(stats(&s, "agent")["groups"], json!([]));
+}

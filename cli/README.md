@@ -355,7 +355,7 @@ match. Missing, malformed or conflicting labels exit 3. No command fetches or up
 Standalone jobs, queue entries and context previews do not create tasks.
 
 Workers share one SQLite database under `$XDG_STATE_HOME/midas`. Even listing tasks migrates
-older job databases to v4. Upgrade midas on every client that uses this store before sharing it.
+older job databases to v5. Upgrade midas on every client that uses this store before sharing it.
 The released 0.10 CLI does not use this database. No downgrade is provided.
 
 Run in a Git project or pass `--root`. Linked worktrees share tasks. Group primary checkouts
@@ -363,7 +363,9 @@ with `[jobs] sibling_clones` including your own path. Order affects job lookup o
 remembers the grouping in SQLite even after reordering or removing the setting. It refuses
 to combine two populated graphs. On Unix filesystems with creation times, a same-filesystem
 rename preserves the Git directory identity. Elsewhere the key falls back to the checkout path.
-Keep sibling paths current. Moving to a different filesystem or recloning can lose the mapping.
+Keep sibling paths current. If the Git directory identity changes, midas can recover the
+mapping from a retained job at the same primary path and relative project when its policy
+commit exists in the new checkout. Changing both the identity and path can lose the mapping.
 
 **Build a dependency graph.** Use the numeric IDs printed by `add`. These examples assume 1,
 2 and 3. A brief is copied at add time and uses the [job schema](#durable-local-jobs).
@@ -653,7 +655,8 @@ midas agent explain -p "Refactor the parser" --json
 Run `stats` inside a Git project or use `--root`. Stats reads retained, non-running jobs for
 that project without starting, recovering or migrating anything. Linked worktrees and configured
 sibling clones share the [task project identity](#local-tasks-and-claims). Independent clones
-and different project directories have separate histories. Older jobs use the saved task key
+and different project directories have separate histories. Grouping siblings preserves prior
+job keys. Stats and learning warn and skip unavailable siblings. Older jobs use the saved task key
 or, for keyless jobs, an exact primary checkout and relative project match. Unattributed jobs
 are excluded. Choose one or both dimensions in either order. The default is `agent,category`.
 JSON returns `{project, by, groups}` with the primary project path and an empty array when
