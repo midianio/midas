@@ -354,9 +354,12 @@ fn explain(ctx: &Ctx, args: RouteArgs) -> CliResult {
                 sc.agent.as_str(), sc.total, sc.task, sc.quota, sc.pacing, sc.preference, sc.penalty
             ));
             let fit = sc.affinity;
-            let observed = fit.observed.map_or_else(||"unknown".into(),|rate|format!("{:.1}%",rate*100.0));
-            o.push_str(&format!("      prior {:.1}% · observed {observed} ({} decisions) · weight {:.0}% · fit {:.1}%\n",
-                fit.prior*100.0,fit.samples,fit.weight*100.0,fit.effective*100.0));
+            let rate = |value: Option<f64>| value.map_or_else(|| "unknown".into(), |r| format!("{:.1}%", r * 100.0));
+            o.push_str(&format!(
+                "      prior {:.1}% · observed {} ({} decisions) · pooled {} · weight {:.1}% · fit {:.1}%\n",
+                fit.prior * 100.0, rate(fit.observed), fit.samples, rate(fit.pooled),
+                fit.weight * 100.0, fit.effective * 100.0
+            ));
             for line in &sc.reasons {
                 o.push_str(&format!("      {}\n", s.dim(line)));
             }

@@ -633,18 +633,22 @@ Each group has its requested dimensions and the following fields.
 | Fields | Interpretation |
 | --- | --- |
 | `jobs`, `accepted`, `rejected` | Distinct jobs and explicit human outcomes. Unreviewed jobs count only in `jobs`. |
-| `test_failures`, `scope_drift` | Attempts across those jobs with a nonzero verification exit or any out-of-scope path, respectively. |
+| `test_failures`, `scope_drift` | Attempts with a nonzero verification exit or any out-of-scope path, charged to the writer of that attempt. |
 | `ms_per_accepted` | Mean recorded running time of accepted jobs, including retries. Excludes time awaiting the human decision. |
 | `tokens_per_accepted`, `metered_accepted` | Mean reported input plus output across all calls in accepted jobs, including retries and reviews, and the number with complete usage. |
 
 Both means are null without acceptances. Token means are also null if any accepted job lacks
-complete usage. Cache subtotals are never added separately. Each job belongs to the final
-writer and original goal category. Older jobs use the current classifier on the saved goal.
+complete usage. Cache subtotals are never added separately. Job counts, verdicts and costs
+belong to the final writer and original goal category. An earlier writer can have failed
+attempts and zero final jobs. Older jobs use the current classifier on the saved goal.
 
-Only human decisions feed learning. After **10 decisions per agent and category**, task fit
-uses 75% static prior and 25% observed acceptance rate. Smaller samples leave the prior
-unchanged. `agent explain --json` includes `ranking[].affinity` with `prior`, nullable `observed`,
-`samples`, `weight` and `effective`. Human output shows the same breakdown. Missing history
+Learning uses human decisions from the last 90 days. It excludes jobs with multiple writers
+and rejections with revision `unknown`. Stats still includes those outcomes. For an agent with
+`n` decisions in the category, the weight is `0.25 × n / (n + 10)`. Fit is the prior plus
+that weight times the difference between the agent’s acceptance rate and the pooled category
+rate, clamped to 0–1. A sole sampled writer and writers without samples keep their priors.
+`agent explain --json` includes `ranking[].affinity` with `prior`, nullable `observed` and
+`pooled` rates, `samples`, `weight` and `effective`. Human output shows the same breakdown. Missing history
 uses priors. A read failure also warns. One-shot runs, job writers and backfill use this fit.
 The existing permission, eligibility, quota and explicit selection rules still apply. Reviews
 and councils keep static fit because a job outcome rates the final work.

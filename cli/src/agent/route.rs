@@ -52,23 +52,31 @@ pub struct Outcomes {
 pub struct Affinity {
     pub prior: f64,
     pub observed: Option<f64>,
+    pub pooled: Option<f64>,
     pub samples: u64,
     pub weight: f64,
     pub effective: f64,
 }
 
 impl Outcomes {
-    fn blend(self, prior: f64) -> Affinity {
-        let observed = (self.decided > 0).then(|| self.accepted as f64 / self.decided as f64);
-        // Keep a static majority even for high-volume categories. Human verdicts
-        // are selected samples and measure the whole job, not just the last writer.
-        let weight = if self.decided >= 10 { 0.25 } else { 0.0 };
+    fn rate(self) -> Option<f64> {
+        (self.decided > 0).then(|| self.accepted as f64 / self.decided as f64)
+    }
+
+    fn blend(self, prior: f64, pooled: Option<f64>) -> Affinity {
+        let observed = self.rate();
+        // Compare like with like. A sole sampled writer is exactly at the pool rate.
+        // Ten decisions give half the maximum influence, with no threshold jump.
+        let n = self.decided as f64;
+        let weight = 0.25 * n / (n + 10.0);
+        let delta = observed.zip(pooled).map_or(0.0, |(rate, pool)| rate - pool);
         Affinity {
             prior,
             observed,
+            pooled,
             samples: self.decided,
             weight,
-            effective: prior * (1.0 - weight) + observed.unwrap_or(prior) * weight,
+            effective: (prior + weight * delta).clamp(0.0, 1.0),
         }
     }
 }
@@ -181,7 +189,13 @@ fn blocked_score(affinity: Affinity, agent: AgentId, blocked: Blocked, why: Stri
     }
 }
 
-fn score_agent(agent: AgentId, c: &Candidate, req: &Request, max_today_tokens: u64) -> Score {
+fn score_agent(
+    agent: AgentId,
+    c: &Candidate,
+    req: &Request,
+    max_today_tokens: u64,
+    pooled: Option<f64>,
+) -> Score {
     let prior = req
         .classification
         .affinities
@@ -193,7 +207,7 @@ fn score_agent(agent: AgentId, c: &Candidate, req: &Request, max_today_tokens: u
         .get(&agent)
         .copied()
         .unwrap_or_default()
-        .blend(prior);
+        .blend(prior, pooled);
     if agent == AgentId::Agy && req.permission == Permission::ReadOnly {
         return blocked_score(
             affinity,
@@ -411,9 +425,15 @@ pub fn rank(candidates: &BTreeMap<AgentId, Candidate>, req: &Request) -> Vec<Sco
         .map(|c| c.usage.today_tokens)
         .max()
         .unwrap_or(0);
+    let mut pool = Outcomes::default();
+    for sample in req.outcomes.values() {
+        pool.accepted += sample.accepted;
+        pool.decided += sample.decided;
+    }
+    let pooled = pool.rate();
     let mut ranking: Vec<Score> = candidates
         .iter()
-        .map(|(id, c)| score_agent(*id, c, req, max_today_tokens))
+        .map(|(id, c)| score_agent(*id, c, req, max_today_tokens, pooled))
         .collect();
     // Eligible first, then best score; the id order breaks ties deterministically.
     ranking.sort_by(|a, b| {
@@ -806,6 +826,30 @@ mod tests {
     }
 
     #[test]
+    fn relative_fit_ramps_smoothly_and_stays_in_range() {
+        let mut previous = 0.0;
+        for decided in 1..=100 {
+            let sample = Outcomes {
+                accepted: decided,
+                decided,
+            };
+            let fit = sample.blend(0.95, Some(0.1));
+            assert!(fit.weight > previous && fit.weight - previous < 0.025);
+            assert!(fit.weight < 0.25 && fit.effective <= 1.0);
+            previous = fit.weight;
+        }
+        assert_eq!(
+            Outcomes {
+                accepted: 0,
+                decided: 100
+            }
+            .blend(0.05, Some(0.9))
+            .effective,
+            0.0
+        );
+    }
+
+    #[test]
     fn learning_changes_only_fit_never_admission_or_explicit_selection() {
         let mut req = request("refactor parser");
         let mut candidates = all([0.1; 4]);
@@ -813,13 +857,17 @@ mod tests {
         req.outcomes.insert(
             AgentId::Claude,
             Outcomes {
-                accepted: 0,
-                decided: 9,
+                accepted: 7,
+                decided: 10,
             },
         );
-        let small = route(&candidates, &req).unwrap();
-        assert_eq!(small.ranking[0].total, prior.ranking[0].total);
-        assert_eq!(small.ranking[0].affinity.weight, 0.0);
+        let sole = route(&candidates, &req).unwrap();
+        assert_eq!(sole.selected, AgentId::Claude);
+        assert_eq!(sole.ranking[0].total, prior.ranking[0].total);
+        assert_eq!(sole.ranking[0].affinity.pooled, Some(0.7));
+        let unseen = sole.score(AgentId::Codex).unwrap().affinity;
+        assert_eq!(unseen.weight, 0.0);
+        assert_eq!(unseen.effective, unseen.prior);
         req.outcomes.insert(
             AgentId::Claude,
             Outcomes {
@@ -827,10 +875,19 @@ mod tests {
                 decided: 10,
             },
         );
+        req.outcomes.insert(
+            AgentId::Codex,
+            Outcomes {
+                accepted: 30,
+                decided: 30,
+            },
+        );
         let learned = route(&candidates, &req).unwrap();
         assert_eq!(learned.selected, AgentId::Codex);
         let fit = learned.score(AgentId::Claude).unwrap().affinity;
-        assert_eq!(fit.effective, fit.prior * 0.75);
+        assert_eq!(fit.pooled, Some(0.75));
+        assert_eq!(fit.weight, 0.125);
+        assert_eq!(fit.effective, fit.prior - 0.125 * 0.75);
         assert_eq!(fit.observed, Some(0.0));
         for id in AgentId::ALL {
             req.outcomes.insert(

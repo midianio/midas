@@ -192,7 +192,9 @@ fn learning_uses_only_human_decisions_in_this_category_for_explain_and_launch() 
         if n == 9 {
             let small = explain(&s, goal);
             assert_eq!(small["ranking"][0]["affinity"]["samples"], 9);
-            assert_eq!(small["ranking"][0]["affinity"]["weight"], 0.0);
+            let fit = &small["ranking"][0]["affinity"];
+            assert_eq!(fit["effective"], fit["prior"]);
+            assert!(fit["weight"].as_f64().unwrap() > 0.1);
         }
         let id = job["id"].as_str().unwrap();
         if n == 0 {
@@ -206,12 +208,31 @@ fn learning_uses_only_human_decisions_in_this_category_for_explain_and_launch() 
         &s,
         "UPDATE jobs SET document=json_remove(document,'$.category') WHERE rowid=1",
     );
+    assert_eq!(explain(&s, goal)["selected"], "claude");
+    for _ in 0..5 {
+        let job = result(
+            &s,
+            &[
+                "start",
+                "SWA-31",
+                "--goal",
+                goal,
+                "--permission",
+                "read-only",
+                "-a",
+                "codex",
+            ],
+            0,
+        );
+        result(&s, &["accept", job["id"].as_str().unwrap()], 0);
+    }
     let learned = explain(&s, goal);
     assert_eq!(learned["selected"], "codex", "{learned}");
     let fit = &learned["ranking"][1]["affinity"];
     assert_eq!(fit["samples"], 10);
     assert_eq!(fit["observed"], 0.1);
-    assert_eq!(fit["weight"], 0.25);
+    assert_eq!(fit["weight"], 0.125);
+    assert_eq!(fit["pooled"], 0.4);
     assert_eq!(
         fit["prior"],
         learned["classification"]["affinities"]["claude"]
@@ -226,13 +247,25 @@ fn learning_uses_only_human_decisions_in_this_category_for_explain_and_launch() 
         .assert()
         .success()
         .stdout(predicate::str::contains("observed 10.0% (10 decisions)"));
-    assert_eq!(s.log().lines().count(), 10);
+    assert_eq!(s.log().lines().count(), 15);
     assert_eq!(start()["agent"], "codex");
     command(&s)
         .args(["agent", "run", "-p", goal, "--json"])
         .assert()
         .success()
         .stdout(predicate::str::contains("\"agent\": \"codex\""));
+
+    // Discarded branches and old decisions remain in stats but leave the pool.
+    state_sql(
+        &s,
+        "UPDATE outcomes SET revision='unknown' WHERE accepted=0;
+        UPDATE jobs SET updated=unixepoch('now','-91 days') WHERE rowid=1",
+    );
+    let recovered = explain(&s, goal);
+    assert_eq!(recovered["selected"], "claude");
+    assert_eq!(recovered["ranking"][0]["affinity"]["samples"], 0);
+    assert_eq!(recovered["ranking"][1]["affinity"]["pooled"], 1.0);
+    assert_eq!(stats(&s, "category")["groups"][0]["rejected"], 9);
 }
 
 #[test]
@@ -251,4 +284,75 @@ fn unreadable_history_warns_and_falls_back_to_static_routing() {
     );
     command(&s).arg("stats").assert().code(1);
     assert!(s.log().is_empty());
+}
+
+#[test]
+fn mixed_writers_keep_attempt_faults_separate_and_do_not_train_routing() {
+    let s = fixture(
+        r#"[agents.verify.default]
+commands=['test -e "$HOME/pass"']"#,
+    );
+    s.fake("claude", "echo done");
+    let first = result(
+        &s,
+        &[
+            "start",
+            "SWA-31",
+            "--goal",
+            "refactor parser",
+            "--permission",
+            "read-only",
+            "-a",
+            "claude",
+        ],
+        2,
+    );
+    let id = first["id"].as_str().unwrap();
+    write(&s.home, "pass", "");
+    let last = result(&s, &["resume", id, "-a", "codex"], 0);
+    result(&s, &["accept", id], 0);
+    state_sql(
+        &s,
+        r#"UPDATE attempts SET document=json_set(document,'$.scope_drift',json('["outside"]')) WHERE number=1"#,
+    );
+    let report = stats(&s, "agent,category");
+    let earlier = &report["groups"][0];
+    assert_eq!(earlier["agent"], "claude");
+    assert_eq!(earlier["jobs"], 0);
+    assert_eq!(earlier["test_failures"], 1);
+    assert_eq!(earlier["scope_drift"], 1);
+    let final_writer = &report["groups"][1];
+    assert_eq!(final_writer["agent"], "codex");
+    assert_eq!(final_writer["jobs"], 1);
+    assert_eq!(final_writer["accepted"], 1);
+    assert_eq!(final_writer["test_failures"], 0);
+    assert_eq!(final_writer["scope_drift"], 0);
+    assert_eq!(
+        final_writer["ms_per_accepted"],
+        first["duration_ms"].as_f64().unwrap() + last["duration_ms"].as_f64().unwrap()
+    );
+    let total = stats(&s, "category");
+    assert_eq!(total["groups"][0]["jobs"], 1);
+    assert_eq!(total["groups"][0]["test_failures"], 1);
+    assert!(explain(&s, "refactor parser")["ranking"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|score| score["affinity"]["samples"] == 0));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn backfill_uses_relative_fit_when_both_providers_are_due() {
+    let s = fixture("");
+    let goal = "refactor parser";
+    result(&s, &["queue", "add", "SWA-31", "--goal", goal], 0);
+    usage_snapshot(&s, "claude", 1800, 0.25);
+    usage_snapshot(&s, "codex", 1800, 0.25);
+    assert_eq!(explain(&s, goal)["selected"], "claude");
+    state_sql(&s, "WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM nums WHERE n<20)
+        INSERT INTO jobs SELECT 'J'||n, unixepoch(), json_object('agent', CASE WHEN n<=10 THEN 'claude' ELSE 'codex' END,
+            'status', 'accepted', 'category', 'deep_code') FROM nums;
+        INSERT INTO outcomes SELECT id,'sha',rowid>10,'decision' FROM jobs;");
+    assert_eq!(result(&s, &["queue", "run-due"], 0)["agent"], "codex");
 }

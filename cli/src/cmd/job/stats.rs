@@ -79,9 +79,12 @@ fn total_tokens(calls: &[CallUsage]) -> Option<u128> {
 
 impl Group {
     fn add(&mut self, row: &SqliteRow) -> Result<()> {
-        self.jobs += 1;
         self.test_failures += row.try_get::<i64, _>("failures")? as u64;
         self.scope_drift += row.try_get::<i64, _>("drift")? as u64;
+        if !row.try_get::<bool, _>("final_writer")? {
+            return Ok(());
+        }
+        self.jobs += 1;
         match row.try_get::<Option<bool>, _>("accepted")? {
             Some(true) => {
                 self.accepted += 1;
@@ -125,18 +128,26 @@ impl Group {
 }
 
 fn groups(store: &mut Store, by: &[Dimension]) -> Result<Vec<Group>> {
-    let rows=store.rt.block_on(sqlx::query(
-        "WITH effort AS (
-           SELECT job, sum(document->>'$.duration_ms') AS ms,
-             sum(EXISTS(SELECT 1 FROM json_each(document,'$.checks') WHERE value->>'$.exit_code' != 0)) AS failures,
-             sum(json_array_length(document,'$.scope_drift')>0) AS drift
-           FROM attempts GROUP BY job
-         )
-         SELECT j.document->'$.agent' AS agent,j.document->'$.category' AS category,
-           j.document->>'$.brief.goal' AS goal,coalesce(j.document->'$.usage','[]') AS usage,
-           o.accepted,e.ms,e.failures,e.drift
-         FROM jobs j JOIN effort e ON e.job=j.id LEFT JOIN outcomes o ON o.job=j.id
-         WHERE j.document->>'$.status'!='running'").fetch_all(&mut store.db))?;
+    // Keep one row per contributing writer. Only the final writer receives
+    // the verdict, cumulative usage and elapsed time across all attempts.
+    let rows = store.rt.block_on(
+        sqlx::query(
+            "WITH effort AS (
+               SELECT job, document->'$.agent' AS agent,
+                 sum(sum(document->>'$.duration_ms')) OVER (PARTITION BY job) AS ms,
+                 sum(EXISTS(SELECT 1 FROM json_each(document,'$.checks') WHERE value->>'$.exit_code' != 0)) AS failures,
+                 sum(json_array_length(document,'$.scope_drift')>0) AS drift
+               FROM attempts GROUP BY job, agent
+             )
+             SELECT e.agent, j.document->'$.category' AS category,
+               j.document->>'$.brief.goal' AS goal, coalesce(j.document->'$.usage','[]') AS usage,
+               e.agent = (j.document->'$.agent') AS final_writer,
+               o.accepted, e.ms, e.failures, e.drift
+             FROM jobs j JOIN effort e ON e.job=j.id LEFT JOIN outcomes o ON o.job=j.id
+             WHERE j.document->>'$.status'!='running'
+               AND (e.agent = (j.document->'$.agent') OR e.failures > 0 OR e.drift > 0)",
+        ).fetch_all(&mut store.db),
+    )?;
     let mut groups = BTreeMap::new();
     for row in rows {
         let (agent, category) = key(&row)?;
@@ -209,12 +220,16 @@ fn decisions(
     let Some(mut store) = Store::read_only(env)? else {
         return Ok(data);
     };
-    let rows=store.rt.block_on(sqlx::query(
+    // The outcome and final jobs.updated timestamp commit together.
+    let rows = store.rt.block_on(sqlx::query(
         "SELECT j.document->'$.agent' AS agent,j.document->'$.category' AS category,
             CASE WHEN j.document->>'$.category' IS NULL THEN j.document->>'$.brief.goal' END AS goal,
             sum(o.accepted) AS accepted,count(*) AS decided
          FROM outcomes o JOIN jobs j ON j.id=o.job
          WHERE coalesce(j.document->>'$.category',?)=?
+           AND j.updated >= unixepoch('now','-90 days')
+           AND (o.accepted OR o.revision != 'unknown')
+           AND coalesce(json_array_length(j.document,'$.contributors'), 1) <= 1
          GROUP BY 1,2,3")
          .bind(category.as_str()).bind(category.as_str()).fetch_all(&mut store.db))?;
     for row in rows {

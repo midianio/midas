@@ -580,15 +580,16 @@ midas agent explain -p "Refactor the parser" --json
 - `stats --by agent,category` reads machine-wide non-running jobs through a read-only
   connection without migrations or recovery. Attribute each job to its final writer and
   original goal category, classifying legacy goals on read. Count verification failures and
-  scope drift by affected attempt across all those jobs. For accepted jobs sum recorded
+  scope drift against each attempt’s writer, even when another writer finishes the job. For accepted jobs sum recorded
   attempt durations and cumulative writer plus reviewer input/output once per job, then
   average over acceptances. Do not add cache subcounts twice. Return null without a denominator
   or for token averages with any unmetered acceptance, and show metered coverage.
 
-- Use only explicit acceptances and rejections for each agent and category. Below ten
-  decisions use the static prior unchanged. At ten or more use 75% prior and 25% observed
-  acceptance. Keep a static majority because these samples are selective and can include
-  multiple writers. Show prior, observed rate, count, weight and effective fit in explain.
+- Review #3 and #4. Use 90 days of explicit verdicts so an idle writer can recover its prior.
+  Exclude mixed writers and rejections with unknown revision from learning. Keep them in stats.
+  Compare each writer’s acceptance rate with the pooled rate for that category. Add the
+  difference times `0.25 × n / (n + 10)` to the prior and clamp to 0–1. Ten decisions give
+  half the maximum weight. A single sampled writer stays at its prior. Explain both rates.
   Use the same calculation in one-shot runs, job writer routing and backfill. Reviewers and
   councils retain static fit because job decisions do not rate their review quality.
   Leave eligibility, permission, forced selection, fallback and quota checks intact.
@@ -647,7 +648,7 @@ Phase 2 covers exit codes, synthesis size, skill shadowing and bounded paralleli
 - Should the job history and blob cache gain a retention period? Both currently persist
   locally, including rejected outcomes and the evidence needed for resume.
 - After collecting real verdicts, should fit remain machine-wide or be split by repository
-  or model? Separate samples would take longer to reach the ten-decision minimum.
+  or model? Separate samples would give observed differences less weight.
 
 ## Retiring air
 
@@ -681,5 +682,5 @@ is part of this build.
   misses some declarations and ignores working changes. A byte estimate cannot predict exact
   provider tokenization. No external index, remote fetch or provider call fills those gaps.
 - Timing covers recorded attempt work. Abrupt death can leave an incomplete duration.
-  Unreported tokens stay unknown. Learning reflects selected human decisions, including
-  contributions from earlier writers, and gives no causal estimate of model quality.
+  Unreported tokens stay unknown. Learning reflects selected single-writer decisions and
+  gives no causal estimate of model quality.
