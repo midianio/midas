@@ -152,7 +152,8 @@ impl Store {
             }
             // Additive extensions also apply to existing v3 databases.
             sqlx::raw_sql("CREATE INDEX IF NOT EXISTS task_blocker ON task_edges(blocker);
-                CREATE TABLE IF NOT EXISTS task_projects(identity TEXT PRIMARY KEY, project TEXT NOT NULL);")
+                CREATE TABLE IF NOT EXISTS task_projects(identity TEXT PRIMARY KEY, project TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS context_symbols_v1(blob TEXT PRIMARY KEY, names TEXT NOT NULL);")
                 .execute(&mut *tx).await?;
             tx.commit().await?;
             Ok::<_, anyhow::Error>(db)

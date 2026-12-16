@@ -558,9 +558,10 @@ midas agent explain -p "Refactor the parser" --json
   use its pinned policy SHA so deleting a linked checkout does not change the evidence.
   Use the embedded registry at the manifest pin and the check command’s applicability predicate.
   Rank eight titles by goal words and stack relevance.
-- Match repo-relative scope and goal words against paths, then declaration names in up to
-  64 source files of at most 64 KiB. Batch-read missing Git blobs locally. Cache only sorted
-  identifiers under blob IDs in SQLite, allowing safe reuse after renames. Show up to 12 paths
+- Review #5 and #6. Shortlist only paths matching scope or goal words. Show matching
+  declarations, splitting camelCase, in up to 64 source files of at most 64 KiB. Batch-read
+  missing Git blobs locally. Previews initialize the local store and may register task aliases.
+  Keep the latest 4,096 sets of sorted identifiers by blob ID on insertion. Show up to 12 paths
   with stable lexical ties. Omit symlinks, env and personal config, uncommitted changes and file
   bodies. This favors inexpensive offline hints over a language server.
 - Use eight recent finished attempts plus the most recent checks, attaching human decisions
@@ -645,8 +646,8 @@ Phase 2 covers exit codes, synthesis size, skill shadowing and bounded paralleli
 
 - Is optional `--swa` right for offline job breakdown, or should every local graph require a
   Swarm ticket? Swarm remains the only human backlog either way.
-- Should the job history and blob cache gain a retention period? Both currently persist
-  locally, including rejected outcomes and the evidence needed for resume.
+- Should job history gain a retention period? Rejected outcomes and the evidence needed
+  for resume persist locally. The blob cache has a separate entry cap.
 - After collecting real verdicts, should fit remain machine-wide or be split by repository
   or model? Separate samples would give observed differences less weight.
 

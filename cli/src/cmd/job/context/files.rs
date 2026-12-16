@@ -3,6 +3,7 @@
 use super::{workspace, Source, Store};
 use anyhow::{ensure, Context, Result};
 use regex::Regex;
+use sqlx::Connection;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
@@ -11,7 +12,17 @@ use std::process::Stdio;
 pub(super) type Terms = BTreeSet<String>;
 
 pub(super) fn terms(text: &str) -> Terms {
-    text.split(|c: char| !c.is_alphanumeric())
+    let mut words = String::with_capacity(text.len());
+    let mut lower = false;
+    for c in text.chars() {
+        if lower && c.is_uppercase() {
+            words.push(' ');
+        }
+        words.push(c);
+        lower = c.is_lowercase() || c.is_numeric();
+    }
+    words
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|word| word.len() >= 3)
         .map(str::to_lowercase)
         .filter(|word| {
@@ -65,6 +76,9 @@ pub(super) fn relevant(store: &mut Store, src: &Source<'_>, goal: &Terms) -> Res
             .and_then(|s| s.parse().ok())
             .unwrap_or(usize::MAX);
         let score = matches(path, goal) * 4 + usize::from(scope.is_match(path)) * 8;
+        if score == 0 {
+            continue;
+        }
         paths.push(File {
             path,
             oid,
@@ -75,7 +89,7 @@ pub(super) fn relevant(store: &mut Store, src: &Source<'_>, goal: &Terms) -> Res
     }
     paths.sort_by_key(|f| (std::cmp::Reverse(f.score), f.path));
     let candidates = paths
-        .iter()
+        .iter_mut()
         .filter(|f| {
             let ext = Path::new(f.path)
                 .extension()
@@ -89,14 +103,17 @@ pub(super) fn relevant(store: &mut Store, src: &Source<'_>, goal: &Terms) -> Res
                 .contains(&ext)
         })
         .take(64)
-        .map(|f| f.oid)
-        .collect::<BTreeSet<_>>();
-    let facts = cached(store, src.repo, &candidates)?;
-    for f in &mut paths {
+        .collect::<Vec<_>>();
+    let ids = candidates.iter().map(|f| f.oid).collect();
+    let facts = cached(store, src.repo, &ids)?;
+    for f in candidates {
         if let Some(names) = facts.get(f.oid) {
             let mut ranked: Vec<_> = names
                 .iter()
-                .map(|n| (std::cmp::Reverse(matches(n, goal)), n))
+                .filter_map(|n| {
+                    let score = matches(n, goal);
+                    (score > 0).then_some((std::cmp::Reverse(score), n))
+                })
                 .collect();
             ranked.sort();
             if let Some((score, _)) = ranked.first() {
@@ -107,7 +124,7 @@ pub(super) fn relevant(store: &mut Store, src: &Source<'_>, goal: &Terms) -> Res
     }
     paths.sort_by_key(|f| (std::cmp::Reverse(f.score), f.path));
     let mut text = format!("Relevant files · {}", src.sha);
-    for f in paths.iter().filter(|f| f.score > 0).take(12) {
+    for f in paths.iter().take(12) {
         text.push_str(&format!("\n- {}", f.path));
         if !f.symbols.is_empty() {
             text.push_str(&format!(" · {}", f.symbols.join(", ")));
@@ -126,12 +143,11 @@ fn cached(store: &mut Store, repo: &Path, ids: &BTreeSet<&str>) -> Result<Facts>
     if ids.is_empty() {
         return Ok(facts);
     }
-    let rows: Vec<(String,String)> = store.rt.block_on(async {
-        sqlx::query("CREATE TABLE IF NOT EXISTS context_symbols_v1(blob TEXT PRIMARY KEY,names TEXT NOT NULL)")
-            .execute(&mut store.db).await?;
+    let rows: Vec<(String, String)> = store.rt.block_on(
         sqlx::query_as("SELECT blob,names FROM context_symbols_v1 WHERE blob IN (SELECT value FROM json_each(?))")
-            .bind(serde_json::to_string(ids)?).fetch_all(&mut store.db).await.map_err(anyhow::Error::from)
-    })?;
+            .bind(serde_json::to_string(ids)?)
+            .fetch_all(&mut store.db),
+    )?;
     for (id, json) in rows {
         if let Ok(names) = serde_json::from_str(&json) {
             facts.insert(id, names);
@@ -144,13 +160,25 @@ fn cached(store: &mut Store, repo: &Path, ids: &BTreeSet<&str>) -> Result<Facts>
         .collect();
     if !missing.is_empty() {
         let fresh = extract(repo, &missing)?;
-        store.rt.block_on(
+        let json = serde_json::to_string(&fresh)?;
+        store.rt.block_on(async {
+            let mut tx = store.db.begin().await?;
             sqlx::query(
                 "INSERT OR REPLACE INTO context_symbols_v1 SELECT key,value FROM json_each(?)",
             )
-            .bind(serde_json::to_string(&fresh)?)
-            .execute(&mut store.db),
-        )?;
+            .bind(json)
+            .execute(&mut *tx)
+            .await?;
+            // FIFO by insertion, so cache hits never require a write.
+            sqlx::query(
+                "DELETE FROM context_symbols_v1 WHERE rowid IN (
+                SELECT rowid FROM context_symbols_v1 ORDER BY rowid DESC LIMIT -1 OFFSET 4096
+            )",
+            )
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await
+        })?;
         facts.extend(fresh);
     }
     Ok(facts)

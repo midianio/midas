@@ -248,7 +248,8 @@ async fn resolve_project(
         }
     };
     for (alias, _) in aliases {
-        sqlx::query("INSERT INTO task_projects VALUES(?,?) ON CONFLICT(identity) DO UPDATE SET project=excluded.project")
+        sqlx::query("INSERT INTO task_projects VALUES(?,?) ON CONFLICT(identity) DO UPDATE SET project=excluded.project
+            WHERE task_projects.project != excluded.project")
             .bind(alias).bind(&key).execute(&mut *tx).await?;
     }
     tx.commit().await?;

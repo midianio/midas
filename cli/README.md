@@ -585,10 +585,14 @@ latest recorded verification commands and exit codes. A missing check is shown a
 Task and Swarm previews read committed HEAD. Job context reads the saved base and policy
 commits from the primary repository. The manifest pin selects an embedded standard. Up to
 eight conventions are ranked by goal and stack relevance. Git supplies regular tracked paths.
-Scope matches and shared words rank paths, then declaration names refine that ranking.
-The scan considers up to 64 small source files (64 KiB each) and shows up to 12 paths.
-Identifiers are cached by Git blob hash in the state database. This offline heuristic can miss
-dynamic symbols and ignores uncommitted edits, symlinks, env files and personal config.
+Only paths matching scope or goal words enter the ranking. Matching declaration names
+refine the order, splitting camelCase into words. The scan considers up to 64 source files
+(64 KiB each) and shows up to 12 paths. This offline heuristic can miss dynamic symbols
+and ignores uncommitted edits, symlinks, env files and personal config.
+
+Previews initialize or upgrade the local job database and can record project aliases
+for task lookup. They cache declaration names by Git blob hash, keeping the newest 4,096
+entries on insertion. They never claim tasks, recover jobs or modify the checkout.
 
 A task uses its own job history. Otherwise a matching SWA label also links jobs in the same
 repository and project. The brief shows eight recent finished attempts plus the last verification

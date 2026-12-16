@@ -412,3 +412,69 @@ fn eight_attempts_keep_older_checks_and_malformed_checks_do_not_hide_history() {
     let text = preview["text"].as_str().unwrap();
     assert!(text.contains("Previous attempts · unavailable") && text.contains("Relevant files"));
 }
+
+#[test]
+fn only_matching_paths_refine_the_first_64_small_sources_and_show_12_paths() {
+    let s = fixture("");
+    for i in 0..65 {
+        let body = match i {
+            63 => "fn parseRecord() {}\nfn unrelated() {}".to_string(),
+            64 => "fn parseBeyond() {}".to_string(),
+            _ => format!("fn other_{i}() {{}}"),
+        };
+        write(&s.project, &format!("src/file{i:02}.rs"), &body);
+    }
+    for (path, name, size) in [
+        ("src/a.rs", "parseLarge", 65537),
+        ("src/file00.rs", "parseExact", 65536),
+    ] {
+        let body = format!("fn {name}() {{}}");
+        write(
+            &s.project,
+            path,
+            &format!("{body}{}", " ".repeat(size - body.len())),
+        );
+    }
+    git(&s.project, &["add", "src"], None);
+    git(&s.project, &["commit", "-qm", "bounded sources"], None);
+    let no_scope = context(&s, &["SWA-47", "--goal", "parse"]);
+    assert!(no_scope["text"].as_str().unwrap().contains("no matches"));
+    let preview = context(&s, &["SWA-47", "--goal", "parse", "--allow", "src/"]);
+    let text = preview["text"].as_str().unwrap();
+    assert_eq!(text.matches("- src/").count(), 12);
+    assert!(
+        text.contains("parseRecord") && text.contains("parseExact"),
+        "{text}"
+    );
+    for omitted in ["parseBeyond", "parseLarge", "unrelated", "other_"] {
+        assert!(!text.contains(omitted), "{text}");
+    }
+}
+
+#[test]
+fn context_initializes_bounded_cache_and_leaves_existing_task_aliases_alone() {
+    let s = fixture("");
+    assert!(!s.home.join("state/midas").exists());
+    context(&s, &["SWA-47", "--goal", "inspect"]);
+    // The table exists even if the first preview had no candidate blobs.
+    state_sql(
+        &s,
+        "WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM nums WHERE n<4096)
+        INSERT INTO context_symbols_v1 SELECT 'old'||n,'[]' FROM nums",
+    );
+    task(&s, &["add", "inspect", "--allow", "src/"]);
+    state_sql(
+        &s,
+        "CREATE TRIGGER alias_guard BEFORE UPDATE ON task_projects
+        BEGIN SELECT RAISE(ABORT,'rewrote known alias'); END;",
+    );
+    write(&s.project, "src/file.rs", "fn inspectCache() {}");
+    git(&s.project, &["add", "src"], None);
+    git(&s.project, &["commit", "-qm", "new blob"], None);
+    assert!(context(&s, &["1"])["text"]
+        .as_str()
+        .unwrap()
+        .contains("inspectCache"));
+    state_sql(&s, "CREATE TEMP TABLE verify(n INTEGER CHECK(n=4096), oldest INTEGER CHECK(oldest=0), fresh INTEGER CHECK(fresh=1));
+        INSERT INTO verify SELECT count(*),sum(blob='old1'),sum(names LIKE '%inspectCache%') FROM context_symbols_v1");
+}
