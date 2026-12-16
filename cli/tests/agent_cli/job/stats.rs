@@ -566,7 +566,7 @@ fn pre_alias_stats_refuse_two_populated_sibling_graphs_without_migrating() {
     state_sql(
         &s,
         &format!(
-            "DROP TABLE project_history; DROP TABLE task_projects;
+            "DROP INDEX jobs_by_project; DROP TABLE project_history; DROP TABLE task_projects;
         PRAGMA user_version=3;
         INSERT INTO tasks(project,brief) VALUES('{}','{{}}'),('{}','{{}}');",
             s.project.join("").display(),
@@ -600,4 +600,22 @@ fn unrelated_replacement_at_the_same_path_does_not_inherit_keyed_jobs() {
     write(&s.project, "midas.toml", "[flow]\ntrunk='main'\n");
     s.local(&["codex"], &[]);
     assert_eq!(stats(&s, "agent")["groups"], json!([]));
+}
+
+#[test]
+fn v4_orphaned_jobs_are_visible_before_and_after_upgrade() {
+    let s = fixture("");
+    let decision = standalone_decision(&s);
+    // A v4 sibling merge overwrote the alias and left the standalone job
+    // under a key that no checkout owns. The surviving graph must win.
+    state_sql(&s, "DROP INDEX jobs_by_project; DROP TABLE project_history; PRAGMA user_version=4;
+        UPDATE task_projects SET project='survivor';
+        INSERT INTO tasks(project,brief) VALUES('survivor','{\"goal\":\"keep\",\"swa\":\"SWA-2\"}')");
+    assert_decisions(&s, 1);
+    state_sql(&s, "CREATE TEMP TABLE verify(n CHECK(n=4)); INSERT INTO verify SELECT user_version FROM pragma_user_version");
+    assert_eq!(task::task(&s, &["show", "1"])["brief"]["goal"], "keep");
+    state_sql(&s, &format!("CREATE TEMP TABLE verify(n CHECK(n=1));
+        INSERT INTO verify SELECT count(*) FROM project_history WHERE project='survivor' AND retired='{}'",
+        decision["project_key"].as_str().unwrap()));
+    assert_decisions(&s, 1);
 }

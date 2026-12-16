@@ -551,7 +551,7 @@ mod tests {
         let mut store = Store::open(tmp.path().to_owned()).unwrap();
         let id = store.enqueue("project", "brief".into()).unwrap();
         store.rt.block_on(sqlx::raw_sql(
-            "DROP TABLE project_history; DROP TABLE context_symbols_v2; DROP TABLE expired_job_dirs; DROP INDEX jobs_updated; DROP VIEW ready_tasks; DROP VIEW unresolved; DROP TABLE task_edges; DROP TABLE tasks; PRAGMA user_version=2;"
+            "DROP INDEX jobs_by_project; DROP TABLE project_history; DROP TABLE context_symbols_v2; DROP TABLE expired_job_dirs; DROP INDEX jobs_updated; DROP VIEW ready_tasks; DROP VIEW unresolved; DROP TABLE task_edges; DROP TABLE tasks; PRAGMA user_version=2;"
         ).execute(&mut store.db)).unwrap();
         drop(store);
         let mut store = Store::open(tmp.path().to_owned()).unwrap();
@@ -579,7 +579,7 @@ mod tests {
         let root = temp.path().to_owned();
         let mut store = Store::open(root.clone()).unwrap();
         store.rt.block_on(sqlx::raw_sql(
-            "DROP TABLE project_history; DROP TABLE context_symbols_v2; DROP TABLE expired_job_dirs; DROP INDEX jobs_updated; DROP VIEW ready_tasks; DROP VIEW unresolved; DROP TABLE task_edges; DROP TABLE tasks; DROP TABLE backfill; DROP TABLE last_call; INSERT INTO jobs VALUES('Jold',1,'{}'); PRAGMA user_version=1;"
+            "DROP INDEX jobs_by_project; DROP TABLE project_history; DROP TABLE context_symbols_v2; DROP TABLE expired_job_dirs; DROP INDEX jobs_updated; DROP VIEW ready_tasks; DROP VIEW unresolved; DROP TABLE task_edges; DROP TABLE tasks; DROP TABLE backfill; DROP TABLE last_call; INSERT INTO jobs VALUES('Jold',1,'{}'); PRAGMA user_version=1;"
         ).execute(&mut store.db)).unwrap();
         drop(store);
         let mut store = Store::open(root).unwrap();

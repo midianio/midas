@@ -624,7 +624,10 @@ midas agent explain -p "Refactor the parser" --json
   Stats and learning follow retired keys even for jobs published after the merge.
   When a checkout identity changes, recover a key only if the primary path and relative
   project match a saved job and its policy commit exists locally. A new path with a new
-  identity has no such evidence. Warn and skip unavailable siblings on read-only lookups,
+  identity has no such evidence. Apply the same check to job-only keys already orphaned
+  by a v4 merge. Exclude keys still owned by another alias or graph. Reads can show the
+  recovered history before the next registration persists the mapping.
+  Warn and skip unavailable siblings on read-only lookups,
   while registration still requires the configured checkouts.
 - `stats --by agent,category` reads this project’s retained non-running jobs through a read-only
   connection without migrations or recovery. Attribute each job to its final writer and

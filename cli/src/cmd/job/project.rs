@@ -151,45 +151,52 @@ impl Project {
             if !schema.aliases {
                 continue;
             }
-            if let Some(key) = sqlx::query_scalar::<_, String>(
-                "SELECT project FROM task_projects WHERE identity=?",
-            )
-            .bind(alias)
-            .fetch_optional(&mut *db)
-            .await?
-            {
-                keys.insert(key);
-                continue;
-            }
-            // On a re-clone the Git directory identity changes. Require both
-            // the original project path and local evidence of shared history.
+            let registered: Option<String> =
+                sqlx::query_scalar("SELECT project FROM task_projects WHERE identity=?")
+                    .bind(alias)
+                    .fetch_optional(&mut *db)
+                    .await?;
+            let missing = registered.is_none();
+            keys.extend(registered);
+            // A re-clone loses its identity. A v4 merge could also overwrite
+            // the alias, leaving job-only keys with no remaining owner. Never
+            // override another registered project's key just because paths match.
             let candidates: Vec<(String, String)> = sqlx::query_as(
                 "SELECT DISTINCT document->>'$.project_key', document->>'$.policy_sha'
                  FROM jobs WHERE json_valid(document) AND document->>'$.repository'=?
                  AND coalesce(document->>'$.project','')=?
                  AND document->>'$.project_key' IS NOT NULL
-                 AND document->>'$.policy_sha' IS NOT NULL",
+                 AND document->>'$.policy_sha' IS NOT NULL
+                 AND (? OR (
+                     NOT EXISTS (SELECT 1 FROM task_projects WHERE project=jobs.document->>'$.project_key')
+                     AND NOT EXISTS (SELECT 1 FROM tasks WHERE project=jobs.document->>'$.project_key')
+                 ))",
             )
             .bind(repo.to_str())
             .bind(self.relative.to_str())
+            .bind(missing)
             .fetch_all(&mut *db)
             .await?;
             for (key, sha) in candidates {
+                let current = if schema.history {
+                    sqlx::query_scalar("SELECT project FROM project_history WHERE retired=?")
+                        .bind(&key)
+                        .fetch_optional(&mut *db)
+                        .await?
+                } else {
+                    None
+                };
+                if !missing && current.is_some() {
+                    continue;
+                }
+                let key = current.unwrap_or(key);
                 if !keys.contains(&key)
                     && matches!(sha.len(), 40 | 64)
                     && sha.bytes().all(|b| b.is_ascii_hexdigit())
                     && workspace::git(repo, &["cat-file", "-e", &format!("{sha}^{{commit}}")])
                         .is_ok()
                 {
-                    let current = if schema.history {
-                        sqlx::query_scalar("SELECT project FROM project_history WHERE retired=?")
-                            .bind(&key)
-                            .fetch_optional(&mut *db)
-                            .await?
-                    } else {
-                        None
-                    };
-                    keys.insert(current.unwrap_or(key));
+                    keys.insert(key);
                 }
             }
         }
