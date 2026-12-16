@@ -80,7 +80,7 @@ pub fn window_duration_secs(label: &str) -> Option<u64> {
             _ => 30 * 86_400,
         };
         if n > 0 {
-            return Some(n * unit);
+            return n.checked_mul(unit);
         }
     }
     let has = |w: &str| {
@@ -143,6 +143,7 @@ pub struct Usage {
     /// The limits are older than the freshness window, or the collector flagged them stale.
     pub stale: bool,
     pub retry_advised: bool,
+    pub complete_limits: bool,
     pub today_tokens: u64,
     /// Why there is no data, when `found` is false.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -161,6 +162,7 @@ impl Usage {
             age_secs: None,
             stale: false,
             retry_advised: false,
+            complete_limits: false,
             today_tokens: 0,
             note: Some(note.into()),
         }
@@ -252,6 +254,15 @@ pub fn parse_usage(agent: AgentId, text: &str, now: i64, stale_after_secs: u64) 
         ready: b("ready"),
         plan: s("tierLabel"),
         status_text: s("usageStatusText"),
+        complete_limits: fetched_ms > 0.0
+            && fetched_ms / 1000.0 < (now + 1) as f64
+            && v["limits"].as_array().is_some_and(|items| {
+                !items.is_empty()
+                    && items.len() == windows.len()
+                    && windows
+                        .iter()
+                        .all(|w| w.used >= 0.0 && w.resets_at.is_some())
+            }),
         windows,
         age_secs,
         stale,

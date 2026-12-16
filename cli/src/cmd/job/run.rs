@@ -39,10 +39,10 @@ pub struct Start {
     verify: Option<String>,
     /// Select an installed, enabled provider.
     #[arg(long, short = 'a', value_enum)]
-    agent: Option<AgentId>,
+    pub(super) agent: Option<AgentId>,
     /// Requested permission, subject to base policy and full-access confirmation.
     #[arg(long, value_enum)]
-    permission: Option<Permission>,
+    pub(super) permission: Option<Permission>,
 }
 
 fn swa(s: &str) -> bool {
@@ -51,7 +51,7 @@ fn swa(s: &str) -> bool {
 }
 
 impl Start {
-    fn load(&self) -> Result<Brief> {
+    pub(super) fn load(&self) -> Result<Brief> {
         let label = swa(&self.source);
         let mut brief: Brief = if let Some(goal) = &self.goal {
             ensure!(label, "--goal requires an SWA label");
@@ -141,7 +141,36 @@ fn authorize(
 }
 
 pub(super) fn start(ctx: &Ctx, env: &Env, root: PathBuf, args: Start) -> CliResult {
-    let mut brief = args.load().map_err(|e| CliError::usage(format!("{e:#}")))?;
+    let brief = args.load().map_err(|e| CliError::usage(format!("{e:#}")))?;
+    let prep = prepare(ctx, env, &root, brief, args.permission)?;
+    let selection = route_job(
+        ctx,
+        env,
+        &prep.brief,
+        prep.permission,
+        &prep.settings,
+        args.agent,
+    )?;
+    begin(ctx, env, &mut Store::open(root)?, prep, selection, None)
+}
+
+pub(super) struct Prepared {
+    pub brief: Brief,
+    pub permission: Permission,
+    pub settings: Settings,
+    repo: Repo,
+    existing: Option<PathBuf>,
+    project: PathBuf,
+    policy_sha: String,
+}
+
+pub(super) fn prepare(
+    ctx: &Ctx,
+    env: &Env,
+    root: &Path,
+    mut brief: Brief,
+    permission: Option<Permission>,
+) -> Result<Prepared, CliError> {
     let root_path = crate::manifest::resolve_root(&ctx.global)?.canonicalize()?;
     let repo = Repo::at(&root_path).map_err(expected)?;
     let project = root_path
@@ -157,7 +186,7 @@ pub(super) fn start(ctx: &Ctx, env: &Env, root: PathBuf, args: Start) -> CliResu
     let (repo, existing) =
         workspace::locate(repo, &name, &local.config.jobs.sibling_clones).map_err(expected)?;
     let (policy_sha, shared) = workspace::policy(&repo, &project).map_err(expected)?;
-    let permission = args.permission.unwrap_or(shared.config.permissions.default);
+    let permission = permission.unwrap_or(shared.config.permissions.default);
     if permission != Permission::ReadOnly && existing.as_ref() == Some(&repo.main_worktree) {
         return Err(CliError::expected(
             "refusing a writing job in the primary checkout; select --branch",
@@ -171,8 +200,36 @@ pub(super) fn start(ctx: &Ctx, env: &Env, root: PathBuf, args: Start) -> CliResu
         return Err(CliError::usage("job state must be outside the worktree"));
     }
     let settings = workspace::settings(&repo, &project, env, shared).map_err(expected)?;
-    let (agent, model, preflight) = route_job(ctx, env, &brief, permission, &settings, args.agent)?;
-    let mut store = Store::open(root)?;
+    Ok(Prepared {
+        brief,
+        permission,
+        settings,
+        repo,
+        existing,
+        project,
+        policy_sha,
+    })
+}
+
+pub(super) fn begin(
+    ctx: &Ctx,
+    env: &Env,
+    store: &mut Store,
+    prep: Prepared,
+    selection: Selection,
+    queue_id: Option<i64>,
+) -> CliResult {
+    let Prepared {
+        brief,
+        permission,
+        settings,
+        repo,
+        existing,
+        project,
+        policy_sha,
+    } = prep;
+    let name = brief.branch.clone().expect("prepared branch");
+    let (agent, model, preflight) = selection;
     let worktree = match existing {
         Some(path) => path,
         None => {
@@ -203,6 +260,7 @@ pub(super) fn start(ctx: &Ctx, env: &Env, root: PathBuf, args: Start) -> CliResu
 
     let mut job = Job {
         usage: vec![],
+        queue_id,
         id,
         brief,
         worktree,
@@ -238,7 +296,7 @@ pub(super) fn start(ctx: &Ctx, env: &Env, root: PathBuf, args: Start) -> CliResu
     let dir = store.dir(&job);
     store::private_dir(&dir)?;
     let _owner = store::owner(&dir)?.ok_or_else(|| CliError::expected("job already running"))?;
-    launch(ctx, env, &mut store, &mut job, &settings, preflight)
+    launch(ctx, env, store, &mut job, &settings, preflight)
 }
 
 fn lock(state: &Path, path: &Path) -> Result<File, CliError> {
@@ -313,9 +371,16 @@ fn launch(
         job.id, job.attempt, job.agent
     )?;
     let admission = store.admission()?;
-    let preflight = match preflight {
-        None => super::budget::check(ctx, store, settings, job.agent, job.model.as_deref())?,
-        blocked => blocked,
+    let preflight = if job.queue_id.is_some() && job.attempt == 1 {
+        if let Some(reason) = super::queue::defer(store, settings, job.agent, job.model.as_deref())?
+        {
+            return super::queue::skipped(ctx, reason);
+        }
+        None
+    } else if preflight.is_none() {
+        super::budget::check(ctx, store, settings, job.agent, job.model.as_deref())?
+    } else {
+        preflight
     };
     if preflight.is_none() && !job.contributors.contains(&job.agent) {
         job.contributors.push(job.agent);
@@ -692,6 +757,20 @@ impl Run<'_> {
             review.members[0].model.as_deref(),
         )? {
             return Ok((status, format!("reviewer {reason}")));
+        }
+        if job.queue_id.is_some()
+            && job.attempt == 1
+            && !super::queue::review_fits(
+                self.store,
+                self.settings,
+                reviewer,
+                review.members[0].model.as_deref(),
+            )?
+        {
+            return Ok((
+                Status::Limited,
+                format!("reviewer {reviewer} lacks fresh backfill headroom"),
+            ));
         }
         review.members[0].enable_usage();
         job.usage.push(super::CallUsage {

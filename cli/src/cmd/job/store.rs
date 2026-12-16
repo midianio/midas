@@ -103,13 +103,59 @@ impl Store {
                         .execute(&mut *tx)
                         .await?;
                 }
-                1 => {}
+                1 | 2 => {}
                 _ => bail!("unsupported job database version {version}"),
+            }
+            if version < 2 {
+                sqlx::raw_sql(include_str!("queue.sql"))
+                    .execute(&mut *tx)
+                    .await?;
             }
             tx.commit().await?;
             Ok::<_, anyhow::Error>(db)
         })?;
         Ok(Self { root, db, rt })
+    }
+
+    pub fn enqueue(&mut self, project: &str, document: String) -> Result<i64> {
+        Ok(self
+            .rt
+            .block_on(
+                sqlx::query("INSERT INTO backfill(project,document) VALUES(?,?)")
+                    .bind(project)
+                    .bind(document)
+                    .execute(&mut self.db),
+            )?
+            .last_insert_rowid())
+    }
+
+    pub fn queued(&mut self, project: &str) -> Result<Vec<(i64, String)>> {
+        Ok(self.rt.block_on(
+            sqlx::query_as("SELECT id,document FROM backfill WHERE project=? ORDER BY id")
+                .bind(project)
+                .fetch_all(&mut self.db),
+        )?)
+    }
+
+    pub fn remove(&mut self, project: &str, id: i64) -> Result<bool> {
+        Ok(self
+            .rt
+            .block_on(
+                sqlx::query("DELETE FROM backfill WHERE project=? AND id=?")
+                    .bind(project)
+                    .bind(id)
+                    .execute(&mut self.db),
+            )?
+            .rows_affected()
+            == 1)
+    }
+
+    pub fn last_call(&mut self, agent: crate::agent::AgentId) -> Result<Option<i64>> {
+        Ok(self.rt.block_on(
+            sqlx::query_scalar("SELECT finished FROM last_call WHERE agent=?")
+                .bind(agent.as_str())
+                .fetch_optional(&mut self.db),
+        )?)
     }
 
     /// Held from the quota/idle check through the SQL publication of the call.
@@ -246,6 +292,16 @@ impl Store {
             "agent":job.agent,"warnings":job.warnings,"status":job.status,"reason":job.reason,"patch_sha256":job.patch_sha256});
         self.rt.block_on(async {
             let mut tx = self.db.begin().await?;
+            if let Some(id) = job.queue_id.filter(|_| kind == "started" && job.attempt == 1) {
+                let removed = sqlx::query("DELETE FROM backfill WHERE id=?").bind(id).execute(&mut *tx).await?;
+                ensure!(removed.rows_affected()==1,"queue item already removed or started");
+            }
+            if matches!(kind, "finished" | "interrupted") {
+                for call in job.usage.iter().filter(|call| call.attempt == job.attempt) {
+                    sqlx::query("INSERT INTO last_call VALUES(?,?) ON CONFLICT(agent) DO UPDATE SET finished=max(finished, excluded.finished)")
+                        .bind(call.agent.as_str()).bind(now).execute(&mut *tx).await?;
+                }
+            }
             sqlx::query("INSERT INTO jobs VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET updated=excluded.updated, document=excluded.document")
                 .bind(&job.id).bind(now).bind(&doc).execute(&mut *tx).await?;
             if let Some(outcome) = &job.outcome {
@@ -259,7 +315,8 @@ impl Store {
                     .bind(format!("attempt-{}/{}",job.attempt,job.patch_file.as_deref().unwrap_or("changes.patch"))).bind(hash).execute(&mut *tx).await?;
             }
             sqlx::query("INSERT INTO events(job,body) VALUES(?,?)").bind(&job.id).bind(body.to_string()).execute(&mut *tx).await?;
-            tx.commit().await
+            tx.commit().await?;
+            Ok::<_,anyhow::Error>(())
         })?;
         self.export(job)
     }
@@ -335,14 +392,42 @@ mod tests {
         let mut store = Store::open(root.clone()).unwrap();
         store
             .rt
-            .block_on(sqlx::query("PRAGMA user_version=2").execute(&mut store.db))
+            .block_on(sqlx::query("PRAGMA user_version=3").execute(&mut store.db))
             .unwrap();
         drop(store);
         assert!(Store::open(root)
             .err()
             .unwrap()
             .to_string()
-            .contains("version 2"));
+            .contains("version 3"));
+    }
+
+    #[test]
+    fn version_one_history_survives_and_failed_publication_does_not_consume_an_item() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_owned();
+        let mut store = Store::open(root.clone()).unwrap();
+        store.rt.block_on(sqlx::raw_sql(
+            "DROP TABLE backfill; DROP TABLE last_call; INSERT INTO jobs VALUES('Jold',1,'{}'); PRAGMA user_version=1;"
+        ).execute(&mut store.db)).unwrap();
+        drop(store);
+        let mut store = Store::open(root).unwrap();
+        assert_eq!(store.ids().unwrap(), ["Jold"]);
+        let id = store.enqueue("repo", "{}".into()).unwrap();
+        let job: Job=serde_json::from_value(json!({
+            "id":"Jnew","brief":{"goal":"review"},"worktree":"/test","repository":"/test",
+            "contributors":[],"branch":"main","base_sha":"a","policy_sha":"b","permission":"read-only",
+            "agent":"codex","attempt":1,"status":"running","reason":"","duration_ms":0,
+            "changed_paths":[],"scope_drift":[],"checks":[],"queue_id":id
+        })).unwrap();
+        store.rt.block_on(sqlx::raw_sql(
+            "CREATE TRIGGER fail_before_publication BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'test rollback'); END;"
+        ).execute(&mut store.db)).unwrap();
+        assert!(store.save(&job, "started").is_err());
+        assert_eq!(store.queued("repo").unwrap().len(), 1);
+        assert_eq!(store.ids().unwrap(), ["Jold"]);
+        assert!(store.queued("other").unwrap().is_empty());
+        assert!(!store.remove("other", id).unwrap());
     }
 
     #[test]

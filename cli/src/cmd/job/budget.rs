@@ -33,6 +33,8 @@ pub(super) struct Plan {
     status: String,
     windows: Vec<Allowance>,
     cutoff: f64,
+    fetched_at: Option<i64>,
+    complete: bool,
 }
 
 fn applies(w: &Window, model: Option<&str>) -> bool {
@@ -96,6 +98,8 @@ impl Plan {
             status: usage.note.unwrap_or(usage.status_text),
             windows,
             cutoff,
+            fetched_at: usage.age_secs.map(|age| now - age),
+            complete: usage.complete_limits && !usage.retry_advised,
         }
     }
 
@@ -103,10 +107,51 @@ impl Plan {
         if self.auth_issue {
             return Some((Status::Auth, format!("{}: {}", self.agent, self.status)));
         }
-        self.windows.iter().filter(|a| applies(&a.window,model)).find(|a| a.available + 1e-10 < ESTIMATE).map(|a| {
-            (Status::Limited, format!("{} {} would cross the reserve or hard limit ({:.1}% used, {:.1}% in flight, {:.1}% estimate, {:.1}% reserve)",
-                self.agent,a.window.label,a.window.used*100.0,a.in_flight*100.0,ESTIMATE*100.0,self.reserve*100.0))
-        })
+        let a = self
+            .windows
+            .iter()
+            .filter(|a| applies(&a.window, model))
+            .find(|a| a.available + 1e-10 < ESTIMATE)?;
+        let reason = format!(
+            "{} {} would cross the reserve or hard limit ({:.1}% used, {:.1}% in flight, {:.1}% estimate, {:.1}% reserve)",
+            self.agent, a.window.label, a.window.used * 100.0, a.in_flight * 100.0,
+            ESTIMATE * 100.0, self.reserve * 100.0
+        );
+        Some((Status::Limited, reason))
+    }
+
+    /// A reviewer need not have an imminent reset, but must pass the same safety margin.
+    pub fn backfill(
+        &self,
+        model: Option<&str>,
+        now: i64,
+        last_call: Option<i64>,
+        require_due: bool,
+    ) -> bool {
+        if !self.ready
+            || !self.complete
+            || self.auth_issue
+            || self.stale
+            || self.fetched_at <= last_call
+        {
+            return false;
+        }
+        let mut eligible = false;
+        for a in self.windows.iter().filter(|a| applies(&a.window, model)) {
+            let Some(reset) = a.window.resets_at else {
+                return false;
+            };
+            // A past reset is not evidence of the next window's actual usage.
+            if reset <= now || a.available + 1e-10 < ESTIMATE + 0.05 {
+                return false;
+            }
+            if a.window.applies_to(model)
+                && (!require_due || (reset - now <= 6 * 3600 && a.unused >= 0.30))
+            {
+                eligible = true;
+            }
+        }
+        eligible
     }
 
     fn human(&self) -> String {
@@ -136,8 +181,10 @@ impl Plan {
                 .resets_at
                 .map(crate::date::utc_timestamp)
                 .unwrap_or_else(|| "unknown".into());
-            let _ = write!(text,"\n  {} ({scope}) · {:.1}% used · {:.1}% unused · {:.1}% in flight · {:.1}% available · resets {reset}",
-                a.window.label,a.window.used*100.0,a.unused*100.0,a.in_flight*100.0,a.available*100.0);
+            let _ = write!(text,
+                "\n  {} ({scope}) · {:.1}% used · {:.1}% unused · {:.1}% in flight · {:.1}% available · resets {reset}",
+                a.window.label, a.window.used * 100.0, a.unused * 100.0, a.in_flight * 100.0, a.available * 100.0
+            );
         }
         text
     }

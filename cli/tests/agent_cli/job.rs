@@ -1216,13 +1216,13 @@ exit 9"#,
 #[test]
 fn background_dev_inherits_the_attempt_and_survives_agent_group_cleanup_until_handoff() {
     for scoped in [false, cfg!(target_os = "linux")] {
-        let s = fixture(&format!(
+        let s = fixture(
             r#"[agents.verify.default]
 commands=['test ! -e "$HOME/units" || ls "$HOME"/*.scope']
 [dev]
-processes=[{{name="fake",cmd="touch $HOME/preview; sleep 8"}}]
-"#
-        ));
+processes=[{name="fake",cmd="touch $HOME/preview; sleep 8"}]
+"#,
+        );
         #[cfg(target_os = "linux")]
         if scoped {
             fake_systemd(&s);
@@ -1804,4 +1804,254 @@ fn model_specific_estimate_and_independent_reviewer_cannot_cross_reserve() {
     assert_eq!(v["status"], "limited");
     assert!(v["reason"].as_str().unwrap().contains("reviewer codex"));
     assert_eq!(s.log().lines().count(), 1);
+}
+
+#[test]
+fn queue_snapshots_a_validated_brief_and_rejects_unattended_full_access() {
+    let s = fixture("");
+    let path = s.home.join("brief.json");
+    write(&s.home, "brief.json", r#"{"goal":"inspect the parser"}"#);
+    let entry = result(&s, &["queue", "add", path.to_str().unwrap()], 0);
+    fs::remove_file(path).unwrap();
+    assert_eq!(entry["permission"], "read-only");
+    assert_eq!(entry["brief"]["branch"], "main");
+    assert_eq!(result(&s, &["queue", "list"], 0)[0], entry);
+    let id = entry["id"].to_string();
+    cmd(&s)
+        .args([
+            "queue",
+            "add",
+            "SWA-2",
+            "--goal",
+            "test",
+            "--permission",
+            "full",
+        ])
+        .assert()
+        .code(3);
+    cmd(&s)
+        .args([
+            "queue",
+            "add",
+            "SWA-2",
+            "--goal",
+            "test",
+            "--permission",
+            "workspace-write",
+        ])
+        .assert()
+        .code(2);
+    assert_eq!(result(&s, &["queue", "run-due"], 0)["ran"], false);
+    assert_eq!(
+        result(&s, &["queue", "remove", &id], 0)["removed"],
+        entry["id"]
+    );
+    cmd(&s).args(["queue", "remove", &id]).assert().code(2);
+    assert_eq!(result(&s, &["queue", "list"], 0), serde_json::json!([]));
+    assert!(s.log().is_empty());
+}
+
+#[cfg(target_os = "linux")]
+fn usage_snapshot(s: &Sandbox, agent: &str, offset: i64, used: f64) -> Value {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let date = std::process::Command::new("date")
+        .current_dir(&s.project)
+        .args([
+            "-u",
+            "-d",
+            &format!("@{}", now + offset),
+            "+%Y-%m-%dT%H:%M:%SZ",
+        ])
+        .output()
+        .unwrap();
+    assert!(date.status.success());
+    let reset = String::from_utf8(date.stdout).unwrap();
+    let v = serde_json::json!({"ready":true,"limitsFetchedAt":now*1000,"limits":[{"label":"Session","percent":used,"resetsAt":reset.trim()}]});
+    write(&s.usage, &format!("{agent}.json"), &v.to_string());
+    v
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn queue_refuses_unusable_snapshots_other_models_and_a_second_tight_window() {
+    let s = fixture("");
+    s.local(&["claude"], &[("claude", "model='opus'")]);
+    result(
+        &s,
+        &[
+            "queue",
+            "add",
+            "SWA-1",
+            "--goal",
+            "review",
+            "--branch",
+            "feat/later",
+        ],
+        0,
+    );
+    let run = || result(&s, &["queue", "run-due"], 0);
+    for (offset, used) in [(-10, 0.0), (7 * 3600, 0.1), (1200, 0.71)] {
+        usage_snapshot(&s, "claude", offset, used);
+        assert_eq!(run()["ran"], false);
+    }
+    let v = usage_snapshot(&s, "claude", 1800, 0.1);
+    for bad in [
+        "stale",
+        "missing",
+        "future",
+        "retry",
+        "not_ready",
+        "unknown",
+        "model",
+        "tight",
+        "invalid",
+        "expired",
+    ] {
+        let mut value = v.clone();
+        if matches!(bad, "tight" | "invalid" | "expired") {
+            value["limits"].as_array_mut().unwrap().push(Value::Null);
+        }
+        match bad {
+            "stale" => value["limitsStale"] = true.into(),
+            "missing" => value["limitsFetchedAt"] = Value::Null,
+            "future" => {
+                value["limitsFetchedAt"] =
+                    (v["limitsFetchedAt"].as_i64().unwrap() + 86400000).into()
+            }
+            "retry" => value["retryAdvised"] = true.into(),
+            "not_ready" => value["ready"] = false.into(),
+            "unknown" => value["limits"][0]["resetsAt"] = Value::Null,
+            "model" => value["limits"][0]["label"] = "Fable Weekly".into(),
+            "tight" => {
+                value["limits"][1] = serde_json::json!({"label":"Weekly","percent":0.79,"resetsAt":"2099-01-01T00:00:00Z"})
+            }
+            "expired" => {
+                value["limits"][1] = serde_json::json!({"label":"Weekly","percent":0.2,"resetsAt":"2020-01-01T00:00:00Z"})
+            }
+            _ => value["limits"][1] = serde_json::json!({"label":"Weekly","percent":"bad"}),
+        }
+        write(&s.usage, "claude.json", &value.to_string());
+        assert_eq!(run()["ran"], false, "{bad}");
+    }
+    assert_eq!(
+        result(&s, &["queue", "list"], 0).as_array().unwrap().len(),
+        1
+    );
+    assert!(!s.project.join(".git/refs/heads/feat/later").exists());
+    assert!(s.log().is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn queue_selects_only_a_due_provider_runs_once_and_waits_for_new_limits() {
+    let s = fixture("");
+    s.fake("codex", "cat >$HOME/prompt; sleep 0.4; echo opinion");
+    s.usage_file("claude", 0.01);
+    usage_snapshot(&s, "codex", 90 * 60, 0.42);
+    let first = result(
+        &s,
+        &["queue", "add", "SWA-1", "--goal", "first", "-a", "claude"],
+        0,
+    );
+    let second = result(
+        &s,
+        &["queue", "add", "SWA-2", "--goal", "second opinion"],
+        0,
+    );
+    result(&s, &["queue", "add", "SWA-3", "--goal", "later"], 0);
+    let run = || result(&s, &["queue", "run-due"], 0);
+    let v = std::thread::scope(|scope| {
+        let job = scope.spawn(run);
+        wait_for_file(&s.home.join("prompt"));
+        assert_eq!(run()["ran"], false);
+        job.join().unwrap()
+    });
+    assert_eq!(v["queue_id"], second["id"]);
+    assert_eq!(v["agent"], "codex");
+    assert_eq!(v["permission"], "read-only");
+    assert_eq!(v["status"], "ready-for-review");
+    assert_eq!(run()["ran"], false);
+    let pending = result(&s, &["queue", "list"], 0);
+    assert_eq!(pending[0], first);
+    assert_eq!(pending.as_array().unwrap().len(), 2);
+    assert_eq!(s.log().lines().count(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn queue_respects_live_foreground_work_across_branches() {
+    let s = fixture("");
+    usage_snapshot(&s, "codex", 1800, 0.25);
+    result(
+        &s,
+        &["queue", "add", "SWA-2", "--goal", "opinion", "-a", "codex"],
+        0,
+    );
+    s.fake("claude",r#"touch "$HOME/active"; for i in $(seq 1 150); do test -e "$HOME/release" && exit 0; sleep 0.05; done; exit 1"#);
+    std::thread::scope(|scope| {
+        let fg = scope.spawn(|| {
+            result(
+                &s,
+                &[
+                    "start",
+                    "SWA-1",
+                    "--goal",
+                    "review",
+                    "--branch",
+                    "feat/other",
+                    "-a",
+                    "claude",
+                    "--permission",
+                    "read-only",
+                ],
+                0,
+            )
+        });
+        wait_for_file(&s.home.join("active"));
+        let deferred = result(&s, &["queue", "run-due"], 0);
+        write(&s.home, "release", "");
+        fg.join().unwrap();
+        assert!(deferred["reason"].as_str().unwrap().contains("active"));
+    });
+    assert_eq!(s.log().lines().count(), 1);
+    assert_eq!(result(&s, &["queue", "run-due"], 0)["agent"], "codex");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn queued_writes_keep_verification_and_block_review_without_fresh_headroom() {
+    let s = fixture(&format!("{VERIFY}\n[agents.review]\nrequired=true"));
+    usage_snapshot(&s, "claude", 1000, 0.1);
+    let added = result(
+        &s,
+        &[
+            "queue",
+            "add",
+            "SWA-5",
+            "--goal",
+            "write tests",
+            "--branch",
+            "feat/test",
+            "--allow",
+            "src/",
+            "--permission",
+            "workspace-write",
+        ],
+        0,
+    );
+    assert!(!s.project.join(".git/refs/heads/feat/test").exists());
+    let job = result(&s, &["queue", "run-due"], 2);
+    assert_eq!(job["queue_id"], added["id"]);
+    assert_eq!(job["checks"][0]["exit_code"], 0);
+    assert_eq!(job["status"], "limited");
+    assert!(job["reason"]
+        .as_str()
+        .unwrap()
+        .contains("fresh backfill headroom"));
+    assert_eq!(s.log().lines().count(), 1);
+    assert_eq!(result(&s, &["queue", "list"], 0), serde_json::json!([]));
+    assert!(dir(&s, &job).join("handoff.md").is_file());
 }

@@ -1,5 +1,6 @@
 //! Durable local jobs. Reading results never requires the original checkout.
 pub(crate) mod budget;
+mod queue;
 mod run;
 pub(super) mod store;
 mod workspace;
@@ -15,6 +16,11 @@ use store::Store;
 pub enum JobCmd {
     /// Run a local JSON brief or an offline SWA label with --goal in the foreground.
     Start(run::Start),
+    /// Defer low-priority briefs until a subscription reset and an idle machine.
+    Queue {
+        #[command(subcommand)]
+        cmd: queue::Command,
+    },
     /// List local jobs, or inspect one job by ID.
     Status { id: Option<String> },
     /// Read a job's combined output log (including earlier attempts).
@@ -105,6 +111,7 @@ struct CallUsage {
 struct Job {
     #[serde(default)]
     usage: Vec<CallUsage>,
+    queue_id: Option<i64>,
     id: String,
     brief: Brief,
     worktree: PathBuf,
@@ -208,16 +215,23 @@ pub fn run(ctx: &Ctx, cmd: JobCmd) -> CliResult {
     let root = store::state_root(&env)?;
     if matches!(
         cmd,
-        JobCmd::Start(_) | JobCmd::Resume { .. } | JobCmd::Cancel { .. } | JobCmd::Accept { .. }
+        JobCmd::Queue { .. }
+            | JobCmd::Start(_)
+            | JobCmd::Resume { .. }
+            | JobCmd::Cancel { .. }
+            | JobCmd::Accept { .. }
     ) {
         crate::agent::exec::nested_guard(&env, false).map_err(CliError::expected)?;
+    }
+    if let JobCmd::Queue { cmd } = cmd {
+        return queue::run(ctx, &env, root, cmd);
     }
     if let JobCmd::Start(args) = cmd {
         return run::start(ctx, &env, root, args);
     }
     let mut store = Store::open(root)?;
     match cmd {
-        JobCmd::Start(_) => unreachable!(),
+        JobCmd::Start(_) | JobCmd::Queue { .. } => unreachable!(),
         JobCmd::Resume {
             id,
             agent,

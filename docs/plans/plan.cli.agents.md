@@ -13,7 +13,7 @@ Everything it does moves into midas, and the bugs a four-model review verified g
 way in. This plan also takes in the midas-native job, task, and context design from the Astra
 review.
 
-Phases 1 to 4 are built. Phases 5 to 7 are planned here.
+Phases 1 to 5 are built. Phases 6 and 7 are planned here.
 
 ## What midas owns after this
 
@@ -23,7 +23,7 @@ Phases 1 to 4 are built. Phases 5 to 7 are planned here.
 | Read-only councils and reviews | `midas agent council`, `midas agent review` | 2, built |
 | Durable jobs | `midas job start · status · logs · report · resume · cancel · accept` | 3, built |
 | Resources | jobs as systemd user units in `midas.slice`; heavy-step queue; idle previews | 4, built |
-| Subscription budget | `midas budget`, `midas job queue` (backfill) | 5 |
+| Subscription budget | `midas budget`, `midas job queue` (backfill) | 5, built |
 | Tasks and claims | `midas task add · ready · claim · show · close` | 6 |
 | Context and learning | `midas context`, `midas stats` | 7 |
 
@@ -150,7 +150,7 @@ the prompt, JSON manifest, per-call inputs, answers and stderr tails. From Phase
 
 ```text
 ~/.local/state/midas/
-  state.sqlite3            jobs, attempts, events, artifacts, outcomes (tasks and claims in Phase 6)
+  state.sqlite3            jobs, attempts, events, artifacts, outcomes, backfill and last provider call times
   jobs/<job-id>/
     manifest.json          agent, model, permission, base sha, worktree
     brief.json             goal, allowed paths, non-goals, acceptance, verification
@@ -380,10 +380,10 @@ examples and recovery steps. All seven commands support `--json`.
 - Review #16 and #17. Use explicit live-session flags to leave process names available.
   Distinguish tunnel shutdown from timeout so Ctrl-C never promises to start more processes.
 
-### Phase 5: subscription budget
+### Phase 5: subscription budget (built)
 
 - `midas budget`: per plan, each window's use, reset time, unused allowance, and reserve.
-- Admission: warn before an active job would cross a premium plan's reserve; count in-flight jobs
+- Admission: refuse a projected crossing of a premium reserve and count in-flight jobs
   so parallel work does not double-spend the same headroom.
 - Backfill: `midas job queue` holds low-priority work (reviews, test writing, second opinions).
   When a window will reset with a lot unused and the machine is idle, queued work runs on that
@@ -412,6 +412,24 @@ examples and recovery steps. All seven commands support `--json`.
   boundary is allowed. Missing or stale data warns for foreground work, with known limits still
   enforced. Display unused separately from available after policy and outstanding estimates,
   with epoch seconds in JSON and UTC timestamps in human output.
+
+- SQLite v2 stores pending briefs by primary checkout and project. Freeze the branch and brief
+  at enqueue, then resolve policy again at dispatch. Default to read-only, permit explicit scoped
+  writes and refuse full access because a timer cannot confirm. Keep the ordinary job gates.
+- `job queue run-due` runs the oldest eligible item on a strictly eligible provider. Require an
+  applicable reset in the next six hours with at least 30% unused. Reserve five more points beyond
+  the five-point estimate in every applicable window to buffer estimation error. Required reviewers
+  need the same margin and fresh limits but can be on a different reset schedule. Do not infer
+  a due model when the CLI default is unknown. Never use stale, incomplete or expired snapshots.
+- Require no running jobs and Linux MemAvailable of at least 2 GiB and 20% of RAM to leave
+  space for interactive work. Defer when memory is unknown. Recheck under the admission lock.
+  Run one item per invocation and serialize runners to avoid bursts. No daemon or installed timer.
+- Delete the queue item in the job-start transaction to prevent crash replay. Resume a stopped
+  item explicitly as foreground work. Require a limits fetch newer than that provider's last
+  completed job before further backfill so consecutive timer ticks cannot spend one snapshot twice.
+  See the [CLI guide](../../cli/README.md#subscription-budget-and-backfill) for the unit examples.
+- Keep account switching out of this phase because collector windows identify providers and
+  local plan labels do not reliably distinguish accounts.
 
 ### Phase 6: tasks and claims
 
@@ -445,7 +463,7 @@ examples and recovery steps. All seven commands support `--json`.
 | LLM-assisted routing | Dropped. It spent a model call to pick a model, and ran on `--explain` |
 | `extra_args` | Dropped. It carried bypass flags onto restricted runs |
 | "Short prompt means quick task" heuristic | Dropped. It misrouted short engineering prompts |
-| Omarchy default-agent tie-break, account switching | Dropped for now; revisit in Phase 5 |
+| Omarchy default-agent tie-break, account switching | Deferred until collectors identify accounts reliably |
 
 ## air bugs fixed in Phase 1
 

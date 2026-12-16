@@ -502,6 +502,7 @@ mod tests {
             age_secs: Some(30),
             stale: false,
             retry_advised: false,
+            complete_limits: true,
             today_tokens: 0,
             note: None,
         }
