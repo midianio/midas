@@ -148,7 +148,7 @@ fn memory_ok(meminfo: &str) -> bool {
 }
 
 fn busy(store: &mut Store) -> Result<Option<&'static str>> {
-    if !store.active()?.is_empty() {
+    if store.active()? {
         return Ok(Some("another midas job is active"));
     }
     if !std::fs::read_to_string("/proc/meminfo").is_ok_and(|s| memory_ok(&s)) {
@@ -167,15 +167,13 @@ pub(super) fn defer(
         return Ok(Some(reason));
     }
     let now = quota::now_epoch();
-    Ok(
-        (!Plan::read(settings, agent, &[], now).backfill(
-            model,
-            now,
-            store.last_call(agent)?,
-            true,
-        ))
-        .then_some("window no longer due"),
-    )
+    Ok((!Plan::read(settings, agent, None, now)?.backfill(
+        model,
+        now,
+        store.last_call(agent)?,
+        true,
+    ))
+    .then_some("window no longer due"))
 }
 
 pub(super) fn review_fits(
@@ -185,7 +183,7 @@ pub(super) fn review_fits(
     model: Option<&str>,
 ) -> Result<bool> {
     let now = quota::now_epoch();
-    Ok(Plan::read(settings, agent, &store.active()?, now).backfill(
+    Ok(Plan::read(settings, agent, Some(store), now)?.backfill(
         model,
         now,
         store.last_call(agent)?,
@@ -202,8 +200,11 @@ fn run_due(ctx: &Ctx, env: &Env, store: &mut Store, entries: Vec<Entry>) -> CliR
     let Some(_runner) = store::owner(&dir)? else {
         return skipped(ctx, "another queue runner is active");
     };
-    if let Some(reason) = busy(store)? {
-        return skipped(ctx, reason);
+    {
+        let _guard = store.admission()?;
+        if let Some(reason) = busy(store)? {
+            return skipped(ctx, reason);
+        }
     }
     for Entry { id, item } in entries {
         if item.permission == Permission::Full {
@@ -233,7 +234,7 @@ fn run_due(ctx: &Ctx, env: &Env, store: &mut Store, entries: Vec<Entry>) -> CliR
             .into_iter()
             .filter(|s| s.eligible && item.agent.is_none_or(|a| a == s.agent))
         {
-            if Plan::read(settings, score.agent, &[], now).backfill(
+            if Plan::read(settings, score.agent, None, now)?.backfill(
                 score.model.as_deref(),
                 now,
                 store.last_call(score.agent)?,

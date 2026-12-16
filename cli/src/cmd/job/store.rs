@@ -168,16 +168,41 @@ impl Store {
         Ok(lock)
     }
 
-    pub fn active(&mut self) -> Result<Vec<Job>> {
-        let rows: Vec<String> = self.rt.block_on(
+    /// Call with admission held. Never wait for an owner, which may itself need admission.
+    pub fn active(&mut self) -> Result<bool> {
+        let ids: Vec<String> = self.rt.block_on(
             sqlx::query_scalar(
-                "SELECT document FROM jobs WHERE json_extract(document,'$.status')='running'",
+                "SELECT id FROM jobs WHERE json_extract(document,'$.status')='running'",
             )
             .fetch_all(&mut self.db),
         )?;
-        rows.into_iter()
-            .map(|doc| Ok(serde_json::from_str(&doc)?))
-            .collect()
+        let mut active = false;
+        for id in ids {
+            active |= self.inspect(&id)?.status == Status::Running;
+        }
+        Ok(active)
+    }
+
+    /// Read live reservations and completions together so a concurrent finish cannot
+    /// be missed or double counted. Previous attempts remain in the latest job document.
+    pub fn estimates(
+        &mut self,
+        agent: crate::agent::AgentId,
+        fetched: Option<i64>,
+    ) -> Result<Vec<(Option<String>, bool)>> {
+        Ok(self.rt.block_on(
+            sqlx::query_as(
+                "SELECT c.value->>'$.model', c.value->>'$.finished_at' IS NULL
+             FROM jobs j, json_each(j.document,'$.usage') c
+             WHERE c.value->>'$.agent' = ? AND (
+               c.value->>'$.finished_at' >= ? OR
+               (c.value->>'$.finished_at' IS NULL AND j.document->>'$.status'='running'
+                AND c.value->>'$.attempt'=j.document->>'$.attempt'))",
+            )
+            .bind(agent.as_str())
+            .bind(fetched)
+            .fetch_all(&mut self.db),
+        )?)
     }
 
     /// A policy owns a child slice. Serialize setup and the last user's restoration.

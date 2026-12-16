@@ -100,6 +100,7 @@ struct Check {
 
 #[derive(Serialize, Deserialize)]
 struct CallUsage {
+    finished_at: Option<i64>,
     attempt: u32,
     agent: AgentId,
     model: Option<String>,

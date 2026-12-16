@@ -406,9 +406,9 @@ examples and recovery steps. All seven commands support `--json`.
 
 - Estimate five percentage points of each applicable window per provider call because
   subscriptions have no stable token conversion. Serialize the fresh check and SQLite publication
-  of starts, resumes and required reviewers. Count current-attempt calls until the job ends,
+  of starts, resumes and required reviewers. Count live calls and completions awaiting refresh,
   conservatively including every model window for an unknown default. Group by provider across
-  repos so a local plan nickname cannot hide concurrent use. Crash recovery releases the estimate.
+  repos so a local plan nickname cannot hide concurrent use. Crash recovery releases unfinished reservations.
 - Refuse projected crossings of a reserve or a lower policy hard limit for all jobs, including
   explicit provider choices, so terminal and unattended launches agree. Exactly reaching the
   boundary is allowed. Missing or stale data warns for foreground work, with known limits still
@@ -418,8 +418,8 @@ examples and recovery steps. All seven commands support `--json`.
 - SQLite v2 stores pending briefs by primary checkout and project. Freeze the branch and brief
   at enqueue, then resolve policy again at dispatch. Default to read-only, permit explicit scoped
   writes and refuse full access because a timer cannot confirm. Keep the ordinary job gates.
-- `job queue run-due` runs the oldest eligible item on a strictly eligible provider. Require an
-  applicable reset in the next six hours with at least 30% unused. Reserve five more points beyond
+- `job queue run-due` runs the oldest eligible item on a strictly eligible provider. Require the
+  longest applicable resets in the next six hours with at least 30% unused. Reserve five more points beyond
   the five-point estimate in every applicable window to buffer estimation error. Required reviewers
   need the same margin and fresh limits but can be on a different reset schedule. Do not infer
   a due model when the CLI default is unknown. Never use stale, incomplete or expired snapshots.
@@ -443,6 +443,16 @@ examples and recovery steps. All seven commands support `--json`.
   and allocate under the registry lock only after checkout, so a slow hook cannot block other
   branches and pruning cannot discard a pending slot. Roll back on registration conflicts.
   Remove stale per-PID temporary files under that same writer lock to tolerate PID reuse.
+
+- Review #1. Require every longest applicable window (including ties) and any window of unknown
+  duration to be due. A short session reset alone would spend weekly quota. Keep the margin on
+  all windows and the separate reviewer rule.
+- Review #3 and #4. Probe owner locks under admission before budgeting or checking idleness.
+  Recover abandoned attempts through the normal inspection path. Record each returned call's
+  finish time in the job document and count it as pending until a strictly newer dated fetch.
+  Equal-second timestamps cannot establish ordering. Read live and pending estimates in one SQL
+  query across attempts to avoid a gap or duplicate count during completion. Undated snapshots
+  cannot reconcile past calls and retain the foreground warning.
 
 ### Phase 6: tasks and claims
 

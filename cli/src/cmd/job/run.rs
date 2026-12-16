@@ -389,6 +389,7 @@ fn launch(
     }
     if preflight.is_none() {
         job.usage.push(super::CallUsage {
+            finished_at: None,
             attempt: job.attempt,
             agent: job.agent,
             model: job.model.clone(),
@@ -627,6 +628,7 @@ impl Run<'_> {
                 fs::write(path, data)?;
             }
             let out = self.process(job, &inv, true)?;
+            job.usage.last_mut().unwrap().finished_at = Some(quota::now_epoch());
             let (answer, tokens, failed) = crate::agent::usage::decode(job.agent, &inv, &out);
             job.usage.last_mut().unwrap().tokens = tokens;
             job.answer = answer.chars().take(16384).collect();
@@ -780,6 +782,7 @@ impl Run<'_> {
         }
         review.members[0].enable_usage()?;
         job.usage.push(super::CallUsage {
+            finished_at: None,
             attempt: job.attempt,
             agent: reviewer,
             model: review.members[0].model.clone(),
@@ -796,6 +799,7 @@ impl Run<'_> {
             self.interrupted.clone(),
             Some(&step),
         )?;
+        job.usage.last_mut().unwrap().finished_at = Some(quota::now_epoch());
         let member = &review.members[0];
         job.usage.last_mut().unwrap().tokens = member.tokens.clone();
         workspace::check_local(job)?;

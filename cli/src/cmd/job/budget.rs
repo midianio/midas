@@ -1,5 +1,5 @@
 //! Reserve a fraction of each applicable window, never convert account deltas to tokens.
-use super::{store, Job, Status, Store};
+use super::{store, Status, Store};
 use crate::agent::{
     config::{Env, Settings},
     quota::{self, Scope, Window},
@@ -18,6 +18,7 @@ struct Allowance {
     unused: f64,
     reserve: f64,
     in_flight: f64,
+    pending: f64,
     available: f64,
 }
 
@@ -43,7 +44,12 @@ fn applies(w: &Window, model: Option<&str>) -> bool {
 }
 
 impl Plan {
-    pub fn read(settings: &Settings, agent: AgentId, active: &[Job], now: i64) -> Self {
+    pub fn read(
+        settings: &Settings,
+        agent: AgentId,
+        store: Option<&mut Store>,
+        now: i64,
+    ) -> anyhow::Result<Self> {
         let s = settings.agent(agent);
         let usage = quota::read_usage(
             settings.detection.usage_dir.as_deref(),
@@ -58,34 +64,40 @@ impl Plan {
             .hard_limit
             .min(1.0 - s.reserve);
         let auth_issue = usage.auth_issue();
+        let fetched_at = usage.age_secs.map(|age| now - age);
+        let estimates = store
+            .map(|s| s.estimates(agent, fetched_at))
+            .transpose()?
+            .unwrap_or_default();
         let windows = usage
             .windows
             .into_iter()
             .map(|mut window| {
-                let calls = active
-                    .iter()
-                    .flat_map(|job| {
-                        job.usage.iter().filter(|call| {
-                            call.attempt == job.attempt
-                                && call.agent == agent
-                                && applies(&window, call.model.as_deref())
+                let count = |live: bool| {
+                    estimates
+                        .iter()
+                        .filter(|(model, running)| {
+                            *running == live && applies(&window, model.as_deref())
                         })
-                    })
-                    .count();
-                let in_flight = calls as f64 * ESTIMATE;
+                        .count() as f64
+                        * ESTIMATE
+                };
+                let in_flight = count(true);
+                let pending = count(false);
                 window.used = window.used_at(now);
                 let unused = (1.0 - window.used).max(0.0);
-                let available = (cutoff - window.used - in_flight).max(0.0);
+                let available = (cutoff - window.used - in_flight - pending).max(0.0);
                 Allowance {
                     window,
                     unused,
                     reserve: s.reserve,
                     in_flight,
+                    pending,
                     available,
                 }
             })
             .collect();
-        Self {
+        Ok(Self {
             agent,
             plan: s
                 .plan
@@ -98,9 +110,9 @@ impl Plan {
             status: usage.note.unwrap_or(usage.status_text),
             windows,
             cutoff,
-            fetched_at: usage.age_secs.map(|age| now - age),
+            fetched_at,
             complete: usage.complete_limits && !usage.retry_advised,
-        }
+        })
     }
 
     pub fn refusal(&self, model: Option<&str>) -> Option<(Status, String)> {
@@ -113,9 +125,9 @@ impl Plan {
             .filter(|a| applies(&a.window, model))
             .find(|a| a.available + 1e-10 < ESTIMATE)?;
         let reason = format!(
-            "{} {} would cross the reserve or hard limit ({:.1}% used, {:.1}% in flight, {:.1}% estimate, {:.1}% reserve)",
+            "{} {} would cross the reserve or hard limit ({:.1}% used, {:.1}% in flight, {:.1}% pending refresh, {:.1}% estimate, {:.1}% reserve)",
             self.agent, a.window.label, a.window.used * 100.0, a.in_flight * 100.0,
-            ESTIMATE * 100.0, self.reserve * 100.0
+            a.pending * 100.0, ESTIMATE * 100.0, self.reserve * 100.0
         );
         Some((Status::Limited, reason))
     }
@@ -136,8 +148,13 @@ impl Plan {
         {
             return false;
         }
+        let applicable = self.windows.iter().filter(|a| applies(&a.window, model));
+        let longest = applicable
+            .clone()
+            .filter_map(|a| a.window.duration_secs)
+            .max();
         let mut eligible = false;
-        for a in self.windows.iter().filter(|a| applies(&a.window, model)) {
+        for a in applicable {
             let Some(reset) = a.window.resets_at else {
                 return false;
             };
@@ -145,11 +162,16 @@ impl Plan {
             if reset <= now || a.available + 1e-10 < ESTIMATE + 0.05 {
                 return false;
             }
-            if a.window.applies_to(model)
-                && (!require_due || (reset - now <= 6 * 3600 && a.unused >= 0.30))
+            // Ties and unknown durations must also be due. A session alone cannot
+            // justify spending next week's allowance.
+            if require_due
+                && (a.window.duration_secs.is_none() || a.window.duration_secs == longest)
+                && (reset - now > 6 * 3600 || a.unused + 1e-10 < 0.30)
             {
-                eligible = true;
+                return false;
             }
+            eligible |=
+                a.window.applies_to(model) && (!require_due || a.window.duration_secs == longest);
         }
         eligible
     }
@@ -182,8 +204,8 @@ impl Plan {
                 .map(crate::date::utc_timestamp)
                 .unwrap_or_else(|| "unknown".into());
             let _ = write!(text,
-                "\n  {} ({scope}) · {:.1}% used · {:.1}% unused · {:.1}% in flight · {:.1}% available · resets {reset}",
-                a.window.label, a.window.used * 100.0, a.unused * 100.0, a.in_flight * 100.0, a.available * 100.0
+                "\n  {} ({scope}) · {:.1}% used · {:.1}% unused · {:.1}% in flight · {:.1}% pending refresh · {:.1}% available · resets {reset}",
+                a.window.label, a.window.used * 100.0, a.unused * 100.0, a.in_flight * 100.0, a.pending * 100.0, a.available * 100.0
             );
         }
         text
@@ -197,7 +219,8 @@ pub(super) fn check(
     agent: AgentId,
     model: Option<&str>,
 ) -> anyhow::Result<Option<(Status, String)>> {
-    let plan = Plan::read(settings, agent, &store.active()?, quota::now_epoch());
+    store.active()?;
+    let plan = Plan::read(settings, agent, Some(store), quota::now_epoch())?;
     if plan.stale || !plan.windows.iter().any(|a| applies(&a.window, model)) {
         ctx.out.warn(format!(
             "{agent} has stale or missing limits, reserve cannot be guaranteed"
@@ -214,21 +237,24 @@ pub(crate) fn show(ctx: &Ctx) -> CliResult {
     let env = Env::from_process();
     let settings = Settings::load(&crate::manifest::resolve_root(&ctx.global)?, &env)
         .map_err(super::expected)?;
-    let active = if env.state_home().is_some() {
+    let mut store = if env.state_home().is_some() {
         let root = store::state_root(&env)?;
-        if root.join("state.sqlite3").try_exists()? {
-            Store::open(root)?.active()?
-        } else {
-            vec![]
-        }
+        root.join("state.sqlite3")
+            .try_exists()?
+            .then(|| Store::open(root))
+            .transpose()?
     } else {
-        vec![]
+        None
     };
+    let _admission = store.as_ref().map(Store::admission).transpose()?;
+    if let Some(store) = &mut store {
+        store.active()?;
+    }
     let now = quota::now_epoch();
-    let plans: Vec<_> = AgentId::ALL
+    let plans = AgentId::ALL
         .into_iter()
-        .map(|id| Plan::read(&settings, id, &active, now))
-        .collect();
+        .map(|id| Plan::read(&settings, id, store.as_mut(), now))
+        .collect::<anyhow::Result<Vec<_>>>()?;
     ctx.out.data(
         &serde_json::json!({"as_of":now,"estimate":ESTIMATE,"plans":plans}),
         |_| plans.iter().map(Plan::human).collect::<Vec<_>>().join("\n"),

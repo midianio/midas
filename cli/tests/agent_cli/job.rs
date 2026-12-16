@@ -1321,6 +1321,36 @@ sleep 2"#
                 "{out:?}"
             );
         }
+        if signal == "KILL" {
+            if fail_stop {
+                result(
+                    &s,
+                    &["queue", "add", "SWA-2", "--goal", "later", "-a", "codex"],
+                    0,
+                );
+                let deferred = result(&s, &["queue", "run-due"], 0);
+                assert!(!deferred["reason"].as_str().unwrap().contains("active"));
+            } else {
+                s.usage_file("claude", 0.80);
+                let budget = json(
+                    &s.midas()
+                        .env("XDG_STATE_HOME", s.home.join("state"))
+                        .args(["budget", "--json"])
+                        .output()
+                        .unwrap(),
+                );
+                assert_eq!(budget["plans"][0]["windows"][0]["in_flight"], 0.0);
+            }
+            let jobdir = fs::read_dir(s.home.join("state/midas/jobs"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let manifest: Value =
+                serde_json::from_slice(&fs::read(jobdir.join("manifest.json")).unwrap()).unwrap();
+            assert_eq!(manifest["status"], "interrupted");
+        }
         let jobs = result(&s, &["status"], 0);
         let v = &jobs[0];
         assert_eq!(v["status"], "interrupted", "{out:?}");
@@ -1782,7 +1812,23 @@ for i in $(seq 1 160); do test -e "$HOME/release" && exit 0; sleep 0.05; done; e
         assert_eq!(result(&s, &["resume", id], 2)["status"], "limited");
         assert_eq!(s.log().lines().count(), 1);
         write(&s.home, "release", "");
-        a.join().unwrap();
+        let first = a.join().unwrap();
+        let blocked = result(&s, &["resume", id], 2);
+        assert!(blocked["reason"]
+            .as_str()
+            .unwrap()
+            .contains("5.0% pending refresh"));
+        assert_eq!(s.log().lines().count(), 1);
+        let finished = first["usage"][0]["finished_at"].as_u64().unwrap();
+        while std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            <= finished
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        s.usage_file("claude", 0.80);
         assert_eq!(result(&s, &["resume", id], 0)["status"], "ready-for-review");
     });
 }
@@ -1907,11 +1953,12 @@ fn queue_refuses_unusable_snapshots_other_models_and_a_second_tight_window() {
         "unknown",
         "model",
         "tight",
+        "long",
         "invalid",
         "expired",
     ] {
         let mut value = v.clone();
-        if matches!(bad, "tight" | "invalid" | "expired") {
+        if matches!(bad, "tight" | "long" | "invalid" | "expired") {
             value["limits"].as_array_mut().unwrap().push(Value::Null);
         }
         match bad {
@@ -1925,6 +1972,9 @@ fn queue_refuses_unusable_snapshots_other_models_and_a_second_tight_window() {
             "not_ready" => value["ready"] = false.into(),
             "unknown" => value["limits"][0]["resetsAt"] = Value::Null,
             "model" => value["limits"][0]["label"] = "Fable Weekly".into(),
+            "long" => {
+                value["limits"][1] = serde_json::json!({"label":"Weekly","percent":0.5,"resetsAt":"2099-01-01T00:00:00Z"})
+            }
             "tight" => {
                 value["limits"][1] = serde_json::json!({"label":"Weekly","percent":0.79,"resetsAt":"2099-01-01T00:00:00Z"})
             }

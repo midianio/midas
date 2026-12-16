@@ -157,12 +157,14 @@ owns the cache. The budget and job commands always use local snapshots.
 **Reading a budget.** JSON contains `as_of`, `estimate` and `plans[]`. Times are Unix seconds
 and proportions are fractions. Plans identify the provider, optional plan name, premium flag,
 reserve, readiness, staleness and `windows[]`. Each window includes its label, `used`, `unused`,
-`reserve`, `in_flight`, `available`, nullable `resets_at`, and `scope` with `kind` equal to
+`reserve`, `in_flight`, `pending`, `available`, nullable `resets_at`, and `scope` with `kind` equal to
 `plan` or `model` and a model name for the latter. A past reset displays zero used.
 Available headroom accounts for both the reserve and policy hard limit, then subtracts
 outstanding estimates. Providers can report different sets of windows.
 
-Each job call holds five percentage points in each applicable window until the attempt ends.
+Each call holds five percentage points in each applicable window while running. A completed
+call stays in `pending` until a dated snapshot is newer than its finish time. With no fetch
+timestamp, only live calls can be counted.
 The check includes calls on other branches and in other repositories sharing the state directory.
 Unknown default models count against all their provider's windows. Starts, resumes and required
 reviews that would cross a limit stop as `limited`, even with `--agent`. For example, 80% used
@@ -181,8 +183,8 @@ Run-due selects at most one eligible item per invocation, oldest first. It requi
 
 - No running midas job and at least 2 GiB and 20% of total RAM available according to Linux
   `MemAvailable`. Unknown memory defers the run.
-- Fresh, complete, ready limits fetched after the provider's last finished job. A matching
-  window must reset within six hours with at least 30% unused. An unknown model cannot
+- Fresh, complete, ready limits fetched after the provider's last finished job. All longest applicable windows and any of unknown duration
+  must reset within six hours with at least 30% unused. An unknown model cannot
   qualify on a model-only window.
 - At least ten percentage points left before the cutoff in every applicable window. This
   covers the estimate plus a five-point margin. Independent reviewers need the same fresh
@@ -190,8 +192,8 @@ Run-due selects at most one eligible item per invocation, oldest first. It requi
 
 Deferral exits 0 with `{ran: false, reason}`. A launch returns the ordinary job manifest with
 `queue_id` and uses ordinary job exit codes. The item leaves the queue atomically when its job
-starts. Use `job status` after a crash to recover interrupted supervisors, then inspect the
-handoff before an explicit foreground resume.
+starts. Budget, admission and queue checks also recover abandoned job owners after a crash.
+Inspect the handoff before an explicit foreground resume.
 
 ### Example systemd user timer
 
