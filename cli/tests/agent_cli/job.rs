@@ -32,7 +32,11 @@ fn fixture(policy: &str) -> Sandbox {
         "midas.toml",
         &format!("[flow]\ntrunk='main'\n{policy}"),
     );
-    write(&s.project, ".gitignore", "midas.local.toml\n");
+    write(
+        &s.project,
+        ".gitignore",
+        "midas.local.toml\n.env\n.env.local\n",
+    );
     write(&s.project, "old", "old\n");
     git(
         &s.project,
@@ -185,7 +189,7 @@ fn existing_checkout_is_reused_and_branch_policy_cannot_replace_base_checks() {
 
 #[test]
 fn private_index_includes_staged_deletions_binary_and_untracked_scope_drift() {
-    let s = fixture(VERIFY);
+    let s = fixture("[agents.verify.default]\ncommands=['touch ran']");
     s.fake(
         "claude",
         r#"git rm -q old; mkdir src; printf '\0\1' > src/result; echo extra > "stray file""#,
@@ -194,7 +198,8 @@ fn private_index_includes_staged_deletions_binary_and_untracked_scope_drift() {
     assert_eq!(v["scope_drift"], serde_json::json!(["old", "stray file"]));
     let patch = fs::read_to_string(dir(&s, &v).join("changes.patch")).unwrap();
     assert!(patch.contains("GIT binary patch") && patch.contains("deleted file"));
-    assert_eq!(v["checks"][0]["exit_code"], 0);
+    assert_eq!(v["checks"], serde_json::json!([]));
+    assert!(!checkout(&v).join("ran").exists());
     assert_eq!(v["status"], "failed");
 }
 
@@ -492,13 +497,11 @@ fn a_different_tree_is_never_accepted_and_rejection_preserves_the_patch() {
         .args(["accept", v["id"].as_str().unwrap()])
         .assert()
         .code(2);
-    let s = fixture(VERIFY);
-    let v = start(&s, 0);
     let id = v["id"].as_str().unwrap();
     let rejected = result(&s, &["accept", id, "--reject", "--reason", "incorrect"], 0);
     assert_eq!(rejected["status"], "rejected");
     assert_eq!(rejected["outcome"]["accepted"], false);
-    assert_eq!(rejected["outcome"]["revision"], v["base_sha"]);
+    assert_eq!(rejected["outcome"]["revision"], git_sha(&wt));
     assert!(checkout(&v).join("src/result").is_file());
 }
 
@@ -577,7 +580,11 @@ fn reviewer_and_verification_auth_evidence_blocks_readiness() {
     assert_eq!(s.log().lines().count(), 1);
     let s = fixture("[agents.verify.default]\ncommands=['echo login required >&2; exit 1']");
     let v = start(&s, 2);
-    assert_eq!(v["status"], "blocked: auth");
+    assert_eq!(v["status"], "failed");
+    assert!(v["reason"]
+        .as_str()
+        .unwrap()
+        .contains("possible auth issue: login required"));
     assert_eq!(v["checks"][0]["exit_code"], 1);
 }
 
@@ -598,6 +605,17 @@ fn known_local_worker_checkout_wins_without_creating_a_duplicate() {
     fs::copy(
         s.project.join("midas.local.toml"),
         worker.join("midas.local.toml"),
+    )
+    .unwrap();
+    let local = s.project.join("midas.local.toml");
+    fs::write(
+        &local,
+        format!(
+            "{}\n[jobs]\nsibling_clones = ['{}','{}']",
+            fs::read_to_string(&local).unwrap(),
+            worker.display(),
+            s.project.display()
+        ),
     )
     .unwrap();
     let wt = s.home.join("worker-checkout");
@@ -639,4 +657,82 @@ fn a_staged_edit_with_no_net_working_change_is_not_a_reviewable_patch() {
     s.fake("claude", "echo staging > old; git add old; echo old > old");
     let v = start(&s, 2);
     assert!(v["reason"].as_str().unwrap().contains("no changes"));
+}
+
+#[test]
+fn ignored_inputs_block_execution_and_resume_until_restored() {
+    for name in [".env", ".env.local", "midas.local.toml"] {
+        let s = fixture(VERIFY);
+        s.fake(
+            "claude",
+            &format!("mkdir src; touch src/result; echo bad > {name}"),
+        );
+        let v = start(&s, 2);
+        assert!(v["reason"].as_str().unwrap().contains("protected"));
+        assert_eq!(v["checks"], serde_json::json!([]));
+        let id = v["id"].as_str().unwrap();
+        cmd(&s)
+            .args(["resume", id])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("protected"));
+        fs::remove_file(checkout(&v).join(name)).unwrap();
+        s.fake("claude", "echo resumed");
+        assert_eq!(result(&s, &["resume", id], 0)["attempt"], 2);
+    }
+}
+
+#[test]
+fn ignored_checkout_config_never_routes_jobs_even_on_resume() {
+    let s = fixture(VERIFY);
+    let wt = s.home.join("existing");
+    git(
+        &s.project,
+        &["worktree", "add", "-qb", "feat/work", wt.to_str().unwrap()],
+        None,
+    );
+    write(&wt, "midas.local.toml", "[agents.claude]\nenabled=false");
+    s.fake("claude", "mkdir src; touch src/result; exit 1");
+    let v = start(&s, 2);
+    s.fake("claude", "echo resumed");
+    assert_eq!(
+        result(&s, &["resume", v["id"].as_str().unwrap()], 0)["attempt"],
+        2
+    );
+}
+
+#[test]
+fn routing_failure_creates_no_branch_or_slot() {
+    let s = fixture(VERIFY);
+    s.local(&[], &[]);
+    cmd(&s)
+        .args([
+            "start",
+            "SWA-1",
+            "--goal",
+            "edit",
+            "--allow",
+            "**",
+            "--branch",
+            "feat/work",
+        ])
+        .assert()
+        .code(2);
+    assert!(!s.project.join(".git/midas-instances.json").exists());
+    assert!(!s.project.join(".git/refs/heads/feat/work").exists());
+}
+
+#[test]
+fn nested_policy_is_pinned_and_reloaded_on_resume() {
+    let mut s = fixture(VERIFY);
+    fs::create_dir(s.project.join("sub")).unwrap();
+    git(&s.project, &["mv", "midas.toml", "sub/midas.toml"], None);
+    git(&s.project, &["commit", "-qm", "nested manifest"], None);
+    s.project = s.project.join("sub");
+    s.fake("claude", "mkdir src; touch src/result; exit 1");
+    let v = start(&s, 2);
+    s.fake("claude", "echo done");
+    let next = result(&s, &["resume", v["id"].as_str().unwrap()], 0);
+    assert_eq!(next["project"], "sub");
+    assert_eq!(next["checks"][0]["exit_code"], 0);
 }

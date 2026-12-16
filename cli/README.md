@@ -247,7 +247,9 @@ midas job start SWA-123 --goal "Fix empty values" --allow cli/src/ --branch fix/
 ```
 
 `--branch` overrides the brief branch, which defaults to the current branch. Jobs reuse the
-checkout Git lists for that branch. For Midian the local coding worker's clone is checked first.
+checkout Git lists for that branch. To check multiple clones, set `[jobs] sibling_clones`
+in primary or XDG local config to an ordered array of absolute primary paths including your own.
+For Midian, put the local coding worker first. Jobs ignore the linked checkout's personal config.
 Otherwise flow opens a local branch, uses an existing origin tracking ref, or creates a branch
 from the local policy revision. It registers a new instance without network or environment setup.
 Writing in the primary checkout is refused. `--permission` follows the [agent profiles](#agent-permission-profiles)
@@ -276,7 +278,9 @@ outside the agent sandbox. Use trusted repositories because a base command can r
 The patch covers the working copy against the starting HEAD, including nonignored new files.
 Scope checks include staged paths and both sides of renames. Patterns are repository-relative.
 `src/` includes descendants, `src/*` matches immediate entries and `**` crosses directories.
-Scope is checked after execution and cannot prevent writes. Drift, failed checks and changes to
+Scope is checked after the agent writes and before any verification commands.
+Changes to root or project `.env`, `.env.local` or `midas.local.toml` metadata stop the job.
+Restore these files before resuming. Auth phrases in failing tests are diagnostic hints. Drift, failed checks and changes to
 the snapshot block readiness. With `[agents.review] required = true`, an independent read-only
 provider reviews the brief, answer and exact patch (up to 1 MiB). The reviewer must finish with
 `MIDAS_REVIEW: PASS`. All contributing providers and a detected caller are excluded.
@@ -290,7 +294,7 @@ remaining edits before proceeding. No background daemon, resource queue or syste
 **Human decision.** The job stops at `ready-for-review`. Inspect the patch and commit it yourself
 in the job checkout. Acceptance checks the job branch tip against the verified tree and requires
 one commit directly on the recorded starting HEAD. To pin a specific tip, pass its full SHA.
-Read-only jobs use the original HEAD. Rejection also works before committing and preserves the edits.
+Read-only jobs use the original HEAD. Rejection records any current branch tip, including a tweaked commit, and preserves edits.
 
 ```sh
 midas job accept J123 --reason "Reviewed and tested"

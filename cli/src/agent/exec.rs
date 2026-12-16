@@ -131,23 +131,14 @@ pub(super) fn git_bytes(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
     out.status.success().then_some(out.stdout)
 }
 
-/// A backstop for concurrent changes in the work tree: HEAD, the index and
-/// status, tracked content, and each untracked file's size and mtime. `None` outside git.
-/// Also cover common ignored root config files without opening their contents or following links.
-pub fn tree_state(cwd: &Path) -> Option<String> {
-    let top = git_bytes(cwd, &["rev-parse", "--show-toplevel"])?;
-    let top = std::path::PathBuf::from(String::from_utf8_lossy(&top).trim());
-    let status = git_bytes(
-        cwd,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-    )?;
+/// Fingerprint ignored inputs separately so a writing job can guard them too.
+pub fn local_state(top: &Path) -> Option<String> {
     let mut h = Sha256::new();
-    h.update(git_bytes(cwd, &["rev-parse", "HEAD"]).unwrap_or_default());
-    h.update(&status);
     for file in [".env", ".env.local", "midas.local.toml"] {
         match top.join(file).symlink_metadata() {
             Ok(meta) => {
                 h.update(file);
+                h.update([meta.is_symlink() as u8, meta.is_file() as u8]);
                 h.update(meta.len().to_le_bytes());
                 h.update(
                     meta.modified()
@@ -162,6 +153,23 @@ pub fn tree_state(cwd: &Path) -> Option<String> {
             Err(_) => return None,
         }
     }
+    Some(format!("{:x}", h.finalize()))
+}
+
+/// A backstop for concurrent changes in the work tree: HEAD, the index and
+/// status, tracked content, and each untracked file's size and mtime. `None` outside git.
+/// Also cover common ignored root config files without opening their contents or following links.
+pub fn tree_state(cwd: &Path) -> Option<String> {
+    let top = git_bytes(cwd, &["rev-parse", "--show-toplevel"])?;
+    let top = std::path::PathBuf::from(String::from_utf8_lossy(&top).trim());
+    let status = git_bytes(
+        cwd,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    )?;
+    let mut h = Sha256::new();
+    h.update(git_bytes(cwd, &["rev-parse", "HEAD"]).unwrap_or_default());
+    h.update(&status);
+    h.update(local_state(&top)?);
     // Cover staged-only changes even if the working copy is already dirty or HEAD is unborn.
     h.update(git_bytes(cwd, &["ls-files", "--stage", "-z"])?);
     h.update(git_bytes(

@@ -248,6 +248,16 @@ pub struct LocalConfig {
     pub quota: QuotaCfg,
     #[serde(default)]
     pub resources: LocalResources,
+    #[serde(default)]
+    pub jobs: LocalJobs,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalJobs {
+    /// Ordered primary checkouts of the same repository, including this one.
+    #[serde(default)]
+    pub sibling_clones: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
@@ -332,6 +342,9 @@ impl LocalConfig {
             if let Some(e) = &a.effort {
                 check_token(&format!("{at} effort"), e)?;
             }
+        }
+        if self.jobs.sibling_clones.iter().any(|p| !p.is_absolute()) {
+            bail!("[jobs] sibling_clones must be absolute checkout paths");
         }
         if self.quota.stale_after_seconds == Some(0) {
             bail!("[quota] stale_after_seconds must be greater than 0");

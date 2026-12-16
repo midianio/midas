@@ -37,9 +37,13 @@ pub(super) fn branch(path: &Path) -> Result<String> {
 
 /// Resolve a real branch, then read its policy by immutable commit ID. Never use
 /// the job checkout's trunk declaration, even when that checkout already exists.
-pub(super) fn policy(repo: &Repo) -> Result<(String, config::LoadedShared)> {
+pub(super) fn policy(repo: &Repo, project: &Path) -> Result<(String, config::LoadedShared)> {
     let primary = &repo.main_worktree;
-    let mut shared = config::load_shared(primary)?;
+    let mut shared = config::load_shared(&primary.join(project))?;
+    let rel = project
+        .join("midas.toml")
+        .to_string_lossy()
+        .replace('\\', "/");
     let base = shared
         .base_ref
         .as_deref()
@@ -58,48 +62,105 @@ pub(super) fn policy(repo: &Repo) -> Result<(String, config::LoadedShared)> {
             &format!("{reference}^{{commit}}"),
         ],
     )?;
-    let text = git(primary, &["show", &format!("{sha}:midas.toml")])
+    let text = git(primary, &["show", &format!("{sha}:{rel}")])
         .context("base branch must contain midas.toml")?;
     shared.config = config::parse_shared(&text)?;
-    shared.source = format!("{reference}@{sha}:midas.toml");
+    shared.source = format!("{reference}@{sha}:{rel}");
     Ok((sha, shared))
 }
 
-pub(super) fn settings(path: &Path, env: &Env, shared: config::LoadedShared) -> Result<Settings> {
+pub(super) fn local(repo: &Repo, project: &Path, env: &Env) -> Result<config::LoadedLocal> {
+    let primary = repo.main_worktree.join(project);
+    ensure!(
+        primary.canonicalize()? == primary,
+        "invalid primary project path"
+    );
+    let candidates = config::local_candidates(&primary, env);
+    for file in &candidates {
+        if let Ok(rel) = file.strip_prefix(&repo.main_worktree) {
+            ensure!(
+                git(
+                    &repo.main_worktree,
+                    &[
+                        "ls-files",
+                        "--",
+                        rel.to_str().context("non-UTF8 config path")?
+                    ]
+                )?
+                .is_empty(),
+                "tracked midas.local.toml is not personal config"
+            );
+        }
+    }
+    config::load_local(&candidates)
+}
+
+pub(super) fn settings(
+    repo: &Repo,
+    project: &Path,
+    env: &Env,
+    shared: config::LoadedShared,
+) -> Result<Settings> {
+    let local = local(repo, project, env)?;
+    let detection = config::detect_machine(&local.config, env);
+    Ok(Settings::resolve(shared, local, detection))
+}
+
+pub(super) fn validate_config(root: &Path, project: &Path) -> Result<()> {
+    let path = root.join(project);
+    ensure!(path.canonicalize()? == path, "invalid job project path");
     // Validate the branch policy for syntax only. Its commands are never used.
     if path.join("midas.toml").try_exists()? {
         config::parse_shared(&fs::read_to_string(path.join("midas.toml"))?)?;
     }
     ensure!(
-        git(path, &["ls-files", "--", "midas.local.toml"])?.is_empty(),
+        git(&path, &["ls-files", "--", "midas.local.toml"])?.is_empty(),
         "tracked midas.local.toml is not personal config"
     );
-    let local = config::load_local(&config::local_candidates(path, env))?;
-    let detection = config::detect_machine(&local.config, env);
-    Ok(Settings::resolve(shared, local, detection))
+    Ok(())
 }
 
-pub(super) fn locate(mut repo: Repo, name: &str, env: &Env) -> Result<(Repo, Option<PathBuf>)> {
+pub(super) fn local_state(job: &Job) -> Result<String> {
+    let mut state =
+        crate::agent::exec::local_state(&job.worktree).context("cannot inspect local files")?;
+    if !job.project.as_os_str().is_empty() {
+        state.push_str(
+            &crate::agent::exec::local_state(&job.worktree.join(&job.project))
+                .context("cannot inspect project files")?,
+        );
+    }
+    Ok(state)
+}
+
+pub(super) fn check_local(job: &Job) -> Result<()> {
+    if let Some(before) = &job.local_state {
+        ensure!(
+            *before == local_state(job)?,
+            "protected .env, .env.local or midas.local.toml changed; restore before resuming"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn locate(
+    mut repo: Repo,
+    name: &str,
+    siblings: &[PathBuf],
+) -> Result<(Repo, Option<PathBuf>)> {
     ensure!(!name.starts_with('-') && !name.is_empty(), "invalid branch");
     git(
         &repo.toplevel,
         &["check-ref-format", &format!("refs/heads/{name}")],
     )?;
-    // The Linear worker has a separate common dir. Only consult the known pair
-    // when invoked from one of those Midian clones.
-    let mut roots = vec![repo.main_worktree.clone()];
-    if let Some(home) = env.get("HOME").map(Path::new) {
-        let pair = [
-            home.join(".linear/local-coding-worker/repositories/midianio/midian"),
-            home.join("Projects/midian"),
-        ];
-        if pair
-            .iter()
-            .any(|p| p.canonicalize().ok().as_ref() == Some(&repo.main_worktree))
-        {
-            roots = pair.into_iter().filter(|p| p.exists()).collect();
-        }
-    }
+    // A global config must never redirect unrelated projects to another clone.
+    let roots = if siblings
+        .iter()
+        .any(|p| p.canonicalize().ok().as_ref() == Some(&repo.main_worktree))
+    {
+        siblings.to_vec()
+    } else {
+        vec![repo.main_worktree.clone()]
+    };
     for root in roots {
         let other = Repo::at(&root)?;
         if let Some(path) = git::worktree_of_branch(&other.main_worktree, name) {
@@ -120,7 +181,13 @@ pub(super) fn locate(mut repo: Repo, name: &str, env: &Env) -> Result<(Repo, Opt
     Ok((repo, None))
 }
 
-pub(super) fn create(repo: &Repo, name: &str, base: &str, state: &Path) -> Result<PathBuf> {
+pub(super) fn create(
+    repo: &Repo,
+    name: &str,
+    base: &str,
+    state: &Path,
+    project: &Path,
+) -> Result<PathBuf> {
     let slug = flow::slugify(name).replace('_', "-");
     flow::validate_slug(&slug)?;
     let root = &repo.main_worktree;
@@ -145,7 +212,12 @@ pub(super) fn create(repo: &Repo, name: &str, base: &str, state: &Path) -> Resul
     } else {
         git::worktree_add(root, &path, name, base)?;
     }
-    repo.save(&reg)?;
+    // Roll back only a checkout we just made and only if Git considers it safe to remove.
+    if let Err(error) = validate_config(&path, project).and_then(|_| repo.save(&reg)) {
+        git::worktree_remove(root, &path)
+            .with_context(|| format!("{error:#}; could not remove {}", path.display()))?;
+        return Err(error);
+    }
     Ok(path.canonicalize()?)
 }
 

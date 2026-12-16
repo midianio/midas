@@ -94,6 +94,10 @@ struct Job {
     brief: Brief,
     worktree: PathBuf,
     repository: PathBuf,
+    #[serde(default)]
+    project: PathBuf,
+    #[serde(default)]
+    local_state: Option<String>,
     contributors: Vec<AgentId>,
     branch: String,
     base_sha: String,
@@ -292,7 +296,7 @@ fn accept(
         } else {
             parents == job.base_sha
         };
-    if !(matches || reject && original) {
+    if !reject && !matches {
         return Err(CliError::expected("commit does not match the verified tree and base; commit the reviewed changes yourself before accepting"));
     }
     let reason = reason.unwrap_or_else(|| "accepted by user".to_owned());

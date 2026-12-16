@@ -228,8 +228,8 @@ examples and recovery steps. All seven commands support `--json`.
 
 - `midas job start <brief|SWA-123>`: reuse or create the worktree through `midas flow`, refuse a
   writing job in the primary checkout, record the manifest and brief, stream the log.
-- On finish: snapshot the patch, run the verification profile, compare changed files to the
-  brief's allowed paths (scope drift), run the review gate, and stop at "ready for review".
+- On finish: snapshot the patch, compare changes to the allowed paths, run the verification
+  profile and review gate, and stop at "ready for review".
 - A missing auth prerequisite ends as `blocked: auth` with evidence, not a stall.
 - A limited writing job checkpoints and writes a handoff brief. It is resumed with `midas job
   resume`, not silently re-run elsewhere.
@@ -251,7 +251,7 @@ examples and recovery steps. All seven commands support `--json`.
   without a profile when no default exists. Globs are repo-relative, `*` stays in a component,
   `**` crosses directories and a trailing slash includes the subtree.
 - Default to the current branch unless the brief or `--branch` selects another. Check Git and flow
-  instances first, including both known Midian clones with the Linear checkout preferred.
+  instances first, including any configured sibling clones in preference order.
   Reuse a clean checkout or use flow's local worktree and slot primitives without fetching,
   creating data branches or pulling env. A worktree lock excludes competing jobs.
 - Run in the foreground with Phase 1 admission and sandbox flags, rechecking full confirmation.
@@ -275,13 +275,24 @@ examples and recovery steps. All seven commands support `--json`.
   its own child groups, so cancellation cannot hit a recycled PID or a later attempt.
 - Accept only once, against the full branch-tip SHA. For writes the human commit must have the
   verified tree and the original HEAD as its sole parent. Read-only acceptance uses original HEAD.
-  Rejection with a reason may also record the uncommitted patch against its base. Use the primary
+  Rejection with a reason records the current tip even after human edits. Use the primary
   repo's refs so recording the outcome still works after removing the linked worktree.
-- Treat missing verification or reviewer authentication as a job blocker too. Check the
+- Treat missing agent or reviewer authentication as a job blocker too. Check the
   reviewer’s local usage evidence before launching and preserve failure evidence from commands.
   A staged edit with no net patch cannot pass a writing job because there is no tree to accept.
 - Test fixtures pin their project roots or profiles so a temporary directory inside another
   checkout cannot inherit that checkout’s policy or redirect sync writes.
+
+- Review #1, #2 and #13. Pin the project-relative manifest on start and resume. Only primary
+  and XDG local config can route a job. Fingerprint ignored root and project env/config metadata
+  without reading secrets, refuse changes through resume, check scope before verification and
+  check for mutation between commands. Even in-scope builds run outside the agent sandbox.
+- Review #4, #5 and #9. Completed gates win a late stop race. A reasoned rejection can record
+  any current tip so human edits cannot strand the job. Auth-like test output is a failure hint,
+  since arbitrary tests cannot establish provider authentication state.
+- Review #6 and #10. Route before allocating a checkout. Auth and quota blocks remain durable
+  resumable attempts. Use absolute ordered local `[jobs] sibling_clones` including the invoking
+  primary so global config cannot redirect unrelated repositories. Put the worker first for Midian.
 
 ### Phase 4: resources only for active work
 

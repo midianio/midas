@@ -142,14 +142,21 @@ fn authorize(
 
 pub(super) fn start(ctx: &Ctx, env: &Env, root: PathBuf, args: Start) -> CliResult {
     let mut brief = args.load().map_err(|e| CliError::usage(format!("{e:#}")))?;
-    let repo = Repo::at(&crate::manifest::resolve_root(&ctx.global)?).map_err(expected)?;
+    let root_path = crate::manifest::resolve_root(&ctx.global)?.canonicalize()?;
+    let repo = Repo::at(&root_path).map_err(expected)?;
+    let project = root_path
+        .strip_prefix(&repo.toplevel)
+        .map_err(CliError::tool)?
+        .to_owned();
+    let local = workspace::local(&repo, &project, env).map_err(expected)?;
     let name = match &brief.branch {
         Some(name) => name.clone(),
         None => workspace::branch(&repo.toplevel).map_err(expected)?,
     };
     brief.branch = Some(name.clone());
-    let (repo, existing) = workspace::locate(repo, &name, env).map_err(expected)?;
-    let (policy_sha, shared) = workspace::policy(&repo).map_err(expected)?;
+    let (repo, existing) =
+        workspace::locate(repo, &name, &local.config.jobs.sibling_clones).map_err(expected)?;
+    let (policy_sha, shared) = workspace::policy(&repo, &project).map_err(expected)?;
     let permission = args.permission.unwrap_or(shared.config.permissions.default);
     if permission != Permission::ReadOnly && existing.as_ref() == Some(&repo.main_worktree) {
         return Err(CliError::expected(
@@ -163,16 +170,18 @@ pub(super) fn start(ctx: &Ctx, env: &Env, root: PathBuf, args: Start) -> CliResu
     {
         return Err(CliError::usage("job state must be outside the worktree"));
     }
+    let settings = workspace::settings(&repo, &project, env, shared).map_err(expected)?;
+    let (agent, model, preflight) = route_job(ctx, env, &brief, permission, &settings, args.agent)?;
     let mut store = Store::open(root)?;
     let worktree = match existing {
         Some(path) => path,
         None => {
             let _registration = lock(&store.root, &repo.common_dir)?;
-            workspace::create(&repo, &name, &policy_sha, &store.root).map_err(expected)?
+            workspace::create(&repo, &name, &policy_sha, &store.root, &project).map_err(expected)?
         }
     };
     let _checkout = lock(&store.root, &worktree)?;
-    let settings = workspace::settings(&worktree, env, shared).map_err(expected)?;
+    workspace::validate_config(&worktree, &project).map_err(expected)?;
     if !workspace::git(
         &worktree,
         &["status", "--porcelain", "-z", "--untracked-files=all"],
@@ -192,12 +201,14 @@ pub(super) fn start(ctx: &Ctx, env: &Env, root: PathBuf, args: Start) -> CliResu
             .as_nanos(),
         std::process::id()
     );
-    let (agent, model, preflight) = route_job(ctx, env, &brief, permission, &settings, args.agent)?;
+
     let mut job = Job {
         id,
         brief,
         worktree,
         repository: repo.main_worktree,
+        project,
+        local_state: None,
         contributors: vec![],
         branch: name,
         base_sha,
@@ -299,6 +310,7 @@ fn launch(
     if preflight.is_none() && !job.contributors.contains(&job.agent) {
         job.contributors.push(job.agent);
     }
+    job.local_state = Some(workspace::local_state(job)?);
     job.reason = "agent".into();
     store.save(job, "started")?;
     ctx.out.step(format!(
@@ -341,15 +353,12 @@ fn launch(
     });
     let (status, reason) = result.unwrap_or_else(|e| (Status::Failed, format!("{e:#}")));
     job.duration_ms = started.elapsed().as_millis() as u64;
-    job.status = status;
-    job.reason = reason;
-    if cancel.exists() {
-        job.status = Status::Cancelled;
-        job.reason = "cancelled by request".into();
-    } else if interrupted.load(Ordering::SeqCst) {
-        job.status = Status::Interrupted;
-        job.reason = "interrupted".into();
-    }
+    (job.status, job.reason) = final_status(
+        status,
+        reason,
+        cancel.exists(),
+        interrupted.load(Ordering::SeqCst),
+    );
     if job.status != Status::ReadyForReview {
         let handoff = format!("{}\n\nResume explicitly with `midas job resume {}`. Inspect the saved patch and previous edits before continuing.\n\n{}",job.report(),job.id,serde_json::to_string_pretty(&job.brief).map_err(CliError::tool)?);
         fs::write(run.attempt.join("handoff.md"), &handoff)?;
@@ -366,6 +375,23 @@ fn launch(
         Status::Interrupted => Err(CliError::Interrupted),
         _ => Err(CliError::expected(job.line())),
     }
+}
+
+fn final_status(
+    status: Status,
+    reason: String,
+    cancelled: bool,
+    interrupted: bool,
+) -> (Status, String) {
+    if status != Status::ReadyForReview {
+        if cancelled {
+            return (Status::Cancelled, "cancelled by request".into());
+        }
+        if interrupted {
+            return (Status::Interrupted, "interrupted".into());
+        }
+    }
+    (status, reason)
 }
 
 struct Run<'a> {
@@ -448,6 +474,7 @@ impl Run<'_> {
                 });
             }
         }
+        workspace::check_local(job)?;
         workspace::checkpoint(job, &self.attempt)?;
         self.store.save(job, "checkpoint")?;
         workspace::validate(job)?;
@@ -466,6 +493,11 @@ impl Run<'_> {
                 "writing job produced no changes"
             );
         }
+        ensure!(
+            job.scope_drift.is_empty(),
+            "scope drift: {}",
+            job.scope_drift.join(", ")
+        );
         let checkpoint = exec::tree_state(&job.worktree).context("cannot verify checkpoint")?;
         if let Some(profile) = &job.brief.verification {
             for cmd in &self.settings.shared.config.verify[profile].commands {
@@ -486,30 +518,21 @@ impl Run<'_> {
                     duration_ms: out.duration_ms,
                 });
                 self.store.save(job, "check")?;
-                if out.code() != 0 && !out.timed_out {
-                    if let Some(line) = exec::limit_signal(&out.stdout, &out.stderr)
-                        .filter(|s| exec::auth_signal(s))
-                    {
-                        return Ok((Status::Auth, format!("verification: {line}")));
-                    }
+                workspace::check_local(job)?;
+                if out.code() != 0 {
+                    let hint = exec::limit_signal(&out.stdout, &out.stderr)
+                        .filter(|s| !out.timed_out && exec::auth_signal(s))
+                        .map(|line| format!(" (possible auth issue: {line})"))
+                        .unwrap_or_default();
+                    bail!("verification failed ({}) — {cmd}{hint}", out.code());
                 }
                 ensure!(
-                    out.code() == 0,
-                    "verification failed ({}) — {cmd}",
-                    out.code()
+                    exec::tree_state(&job.worktree).as_ref() == Some(&checkpoint),
+                    "verification changed worktree or index"
                 );
             }
         }
         workspace::unchanged(job, &self.attempt)?;
-        ensure!(
-            exec::tree_state(&job.worktree).as_ref() == Some(&checkpoint),
-            "verification changed worktree or index"
-        );
-        ensure!(
-            job.scope_drift.is_empty(),
-            "scope drift: {}",
-            job.scope_drift.join(", ")
-        );
         if self.settings.shared.config.review.required {
             return self.review(job);
         }
@@ -547,6 +570,7 @@ impl Run<'_> {
             ));
         }
         review.execute(&workspace, self.env, &prompt, self.interrupted.clone())?;
+        workspace::check_local(job)?;
         let member = &review.members[0];
         job.review = Some(format!(
             "{} · {}\n{}",
@@ -595,10 +619,12 @@ pub(super) fn resume(
     }
     let _checkout = lock(&store.root, &job.worktree)?;
     workspace::validate(&job).map_err(expected)?;
+    workspace::check_local(&job).map_err(expected)?;
     let repo = Repo::at(&job.worktree).map_err(expected)?;
-    let (sha, shared) = workspace::policy(&repo).map_err(expected)?;
+    let (sha, shared) = workspace::policy(&repo, &job.project).map_err(expected)?;
     authorize(ctx, &mut job.brief, &shared.config, job.permission)?;
-    let settings = workspace::settings(&job.worktree, env, shared).map_err(expected)?;
+    workspace::validate_config(&job.worktree, &job.project).map_err(expected)?;
+    let settings = workspace::settings(&repo, &job.project, env, shared).map_err(expected)?;
     if job.result_tree.is_some() {
         workspace::unchanged(&job, &dir).map_err(expected)?;
     } else {
@@ -634,4 +660,24 @@ pub(super) fn resume(
     job.result_tree = None;
     job.patch_sha256 = None;
     launch(ctx, env, store, &mut job, &settings, preflight)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_stop_requests_do_not_discard_verified_results() {
+        for (cancel, interrupt) in [(true, true), (false, true), (true, false)] {
+            let ready = Status::ReadyForReview;
+            assert_eq!(
+                final_status(ready, "pass".into(), cancel, interrupt),
+                (ready, "pass".into())
+            );
+            assert_ne!(
+                final_status(Status::Failed, String::new(), cancel, interrupt).0,
+                ready
+            );
+        }
+    }
 }
