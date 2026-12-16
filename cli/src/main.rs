@@ -72,7 +72,7 @@ enum Commands {
         #[command(subcommand)]
         cmd: cmd::job::JobCmd,
     },
-    /// Coordinate offline tasks, dependencies and leased claims for this project.
+    /// Coordinate agent sub-work, dependencies and leases for a Swarm ticket or job.
     Task {
         #[command(subcommand)]
         cmd: cmd::job::task::Command,

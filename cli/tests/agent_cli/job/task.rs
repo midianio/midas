@@ -650,3 +650,97 @@ fn transient_renewal_error_retries_and_unreplaced_late_handoff_succeeds() {
         assert_eq!(task(&s, &["show", "1"])["status"], "review");
     });
 }
+
+#[test]
+fn invalid_briefs_are_visible_removable_and_never_claimed() {
+    let s = fixture("");
+    task(&s, &["add", "bad"]);
+    task(&s, &["add", "good"]);
+    task(&s, &["add", "depends", "--blocked-by", "1"]);
+    for doc in ["{", r#"{"goal":" "}"#] {
+        state_sql(&s, &format!("UPDATE tasks SET brief='{doc}' WHERE id=1"));
+        let list = task(&s, &["ready"]);
+        assert_eq!(list[0], task(&s, &["show", "1"]));
+        assert!(list[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("invalid task brief"));
+        assert!(list[0]["brief"].is_null());
+        assert_eq!(list[1]["brief"]["goal"], "good");
+        command(&s)
+            .args(["claim", "1", "--owner", "a"])
+            .assert()
+            .code(2);
+        command(&s).args(["remove", "1"]).assert().code(2);
+    }
+    assert_eq!(task(&s, &["unblock", "3", "1"])["unresolved"], json!([]));
+    assert_eq!(task(&s, &["remove", "1"])["removed"], 1);
+    assert_eq!(ready(&s), [2, 3]);
+    task(&s, &["claim", "3", "--owner", "a"]);
+    command(&s).args(["remove", "3"]).assert().code(2);
+    command(&s).args(["unblock", "3", "2"]).assert().code(2);
+    let job = result(&s, &["start", "--task", "2", "-a", "codex"], 0);
+    assert_eq!(job["status"], "ready-for-review");
+    command(&s).args(["remove", "2"]).assert().code(2);
+    task(&s, &["add", "abandon", "--blocked-by", "2"]);
+    assert_eq!(task(&s, &["remove", "4"])["removed"], 4);
+}
+
+#[test]
+fn grouping_and_reordering_clones_preserves_project_and_names_missing_paths() {
+    let mut s = fixture("");
+    let saved = task(&s, &["add", "keep"]);
+    let clone = s.home.join("worker");
+    git(
+        &s.project,
+        &["clone", "--local", "-q", ".", clone.to_str().unwrap()],
+        None,
+    );
+    for (first, second) in [(&clone, &s.project), (&s.project, &clone)] {
+        write(
+            &s.project,
+            "midas.local.toml",
+            &format!(
+                "[jobs]\nsibling_clones=['{}','{}']",
+                first.display(),
+                second.display()
+            ),
+        );
+        assert_eq!(task(&s, &["show", "1"]), saved);
+    }
+    write(
+        &s.project,
+        "midas.local.toml",
+        &format!(
+            "[jobs]\nsibling_clones=['/missing-worker','{}']",
+            s.project.display()
+        ),
+    );
+    command(&s)
+        .arg("ready")
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("/missing-worker"));
+    s.project = clone;
+    assert_eq!(task(&s, &["show", "1"]), saved);
+}
+
+#[cfg(unix)]
+#[test]
+fn same_filesystem_rename_retains_tasks_with_git_directory_birth_time() {
+    let mut s = fixture("");
+    if s.project
+        .join(".git")
+        .metadata()
+        .unwrap()
+        .created()
+        .is_err()
+    {
+        return;
+    }
+    task(&s, &["add", "move"]);
+    let moved = s._keep.path().join("renamed");
+    fs::rename(&s.project, &moved).unwrap();
+    s.project = moved;
+    assert_eq!(ready(&s), [1]);
+}

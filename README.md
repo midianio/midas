@@ -62,7 +62,7 @@ midas agent status              # installed agent CLIs, plans, quota windows    
 midas agent config check        # validate midas.toml [agents] + midas.local.toml          — shipped
 midas job start ../brief.json --branch fix/parser  # local foreground job, stops for human review
 midas job status --json         # inspect jobs across checkouts
-midas task add "Check parser behavior" --swa SWA-123  # save an offline task
+midas task add "Check parser behavior" --swa SWA-123  # coordinate agent sub-work for a Swarm ticket
 midas task ready --json         # list unblocked work without a live claim
 midas job start --task 1        # use the numeric ID returned by task add
 midas upgrade                   # carry the project to a newer standard version via codemods — deferred

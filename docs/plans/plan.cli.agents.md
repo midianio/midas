@@ -24,7 +24,7 @@ Phases 1 to 6 are built. Phase 7 is planned here.
 | Durable jobs | `midas job start · status · logs · report · resume · cancel · accept` | 3, built |
 | Resources | jobs as systemd user units in `midas.slice`; heavy-step queue; idle previews | 4, built |
 | Subscription budget | `midas budget`, `midas job queue` (backfill) | 5, built |
-| Tasks and claims | `midas task add · ready · show · block-on · claim · heartbeat · release · close` | 6, built |
+| Tasks and claims | `midas task add · ready · show · block-on · unblock · remove · claim · heartbeat · release · close` | 6, built |
 | Context and learning | `midas context`, `midas stats` | 7 |
 
 midas never pushes, opens a pull request, or merges for an agent. A run ends with changes left in
@@ -469,15 +469,14 @@ See the [task guide](../../cli/README.md#local-tasks-and-claims) for the CLI and
 - `midas task ready --json`: open tasks with no unresolved blocker and no live claim.
 - Claims are one SQLite transaction with a lease, a heartbeat, and a generation number, so a
   crashed worker's task comes back and a late result from a replaced worker is rejected.
-- Linear Swarm stays the human-facing tracker. Tasks can carry an offline `SWA-123` label.
+- Linear Swarm owns the human backlog. Local tasks coordinate agent sub-work for a ticket or job.
 
 #### Decisions
 
 - Store tasks, edges and claims only in the private SQLite database (v3). Keep the brief
   alongside the task so work can run offline. One transaction can coordinate claims and jobs
-  without touching the checkout or synchronizing a second backlog. Use the primary checkout
-  plus project path as the key, or the first configured sibling when the list includes this
-  checkout. Linked worktrees share tasks. Clones need matching ordered lists.
+  without touching the checkout or synchronizing a second backlog. Linked worktrees share one
+  project key per relative project directory.
 - Use numeric IDs and optional offline SWA labels. Accept goal text or a strict JSON brief,
   with repeatable `--blocked-by` and a later `block-on`. Only change edges on open unclaimed
   tasks so the worker's prerequisites stay stable. Serialize recursive cycle checks and writes
@@ -517,6 +516,19 @@ See the [task guide](../../cli/README.md#local-tasks-and-claims) for the CLI and
   commit, roll back the exclusive job directory, clean new checkout, exact registry entry
   and unchanged new ref on failure. Preserve reused branches and published work even if
   exporting the manifest fails. This keeps slow hooks out of the global lock.
+
+- Review #5, #7 and #11. Keep offline agent coordination with an optional SWA link so a
+  job can be subdivided without network access. Show invalid briefs with a reason, refuse
+  claims and allow removal. `unblock ID BLOCKER` removes one edge. `remove ID` abandons open
+  unclaimed work only after dependents are disconnected explicitly, so nothing becomes
+  complete by accident. Index blocker lookups for that guard.
+- Review #6. Persist project aliases in SQLite, recognizing legacy keys across all configured
+  siblings. Refuse conflicting populated graphs and name missing paths. Use Git directory
+  device, inode and birth time where available to survive renames without writing to Git.
+  Fall back to canonical paths elsewhere. Cross-filesystem moves require care.
+- Review #8. Apply the index and alias table additively on v3. Opening an older store migrates
+  forward even for listings. Advise upgrading midas on unsupported versions. Released 0.10
+  does not open this DB, and previously built development binaries cannot gain this diagnostic.
 
 ### Phase 7: context and outcome learning
 
@@ -567,6 +579,11 @@ See the [task guide](../../cli/README.md#local-tasks-and-claims) for the CLI and
 
 Phase 2 covers exit codes, synthesis size, skill shadowing and bounded parallelism in
 `cli/tests/agent_cli/council.rs`. Thin history is replaced in Phase 3.
+
+## Open questions for Matt
+
+- Is optional `--swa` right for offline job breakdown, or should every local graph require a
+  Swarm ticket? Swarm remains the only human backlog either way.
 
 ## Retiring air
 

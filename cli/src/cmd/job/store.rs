@@ -109,7 +109,7 @@ impl Store {
                         .await?;
                 }
                 1..=3 => {}
-                _ => bail!("unsupported job database version {version}"),
+                _ => bail!("unsupported job database version {version}, upgrade midas"),
             }
             if version < 2 {
                 sqlx::raw_sql(include_str!("queue.sql"))
@@ -121,6 +121,10 @@ impl Store {
                     .execute(&mut *tx)
                     .await?;
             }
+            // Additive extensions also apply to existing v3 databases.
+            sqlx::raw_sql("CREATE INDEX IF NOT EXISTS task_blocker ON task_edges(blocker);
+                CREATE TABLE IF NOT EXISTS task_projects(identity TEXT PRIMARY KEY, project TEXT NOT NULL);")
+                .execute(&mut *tx).await?;
             tx.commit().await?;
             Ok::<_, anyhow::Error>(db)
         })?;
@@ -447,7 +451,7 @@ mod tests {
             .err()
             .unwrap()
             .to_string()
-            .contains("version 4"));
+            .contains("version 4, upgrade midas"));
     }
 
     #[test]
@@ -468,6 +472,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 0);
+        let index: String = store
+            .rt
+            .block_on(
+                sqlx::query_scalar("SELECT name FROM pragma_index_info('task_blocker')")
+                    .fetch_one(&mut store.db),
+            )
+            .unwrap();
+        assert_eq!(index, "blocker");
     }
 
     #[test]

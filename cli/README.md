@@ -57,7 +57,7 @@ agent-runnable contract is enforced once, centrally, not re-implemented per comm
 | `midas agent config check` | — | `{ok, errors[], warnings[], shared, local, detection, agents, effective}` | 0 / 2 | **shipped** (fail-closed validation of `midas.toml [agents]` and `midas.local.toml`) |
 | `midas budget` | `--json` | [plans and windows](#subscription-budget-and-backfill) | 0 / 1 / 2 / 3 | **built** |
 | `midas job queue <verb>` | add · list · remove · run-due | [queue entries, deferral or job](#subscription-budget-and-backfill) | 0 / 1 / 2 / 3 / 130 | **built** |
-| `midas task <verb>` | add · ready · show · block-on · claim · heartbeat · release · close | [task or ready list](#local-tasks-and-claims) | 0 / 1 / 2 / 3 | **built** |
+| `midas task <verb>` | add · ready · show · block-on · unblock · remove · claim · heartbeat · release · close | [task or ready list](#local-tasks-and-claims) | 0 / 1 / 2 / 3 | **built** |
 | `midas job <verb>` | start · status · logs · report · resume · cancel · accept | [job manifest, list or log](#durable-local-jobs) | 0 / 1 / 2 / 3 / 130 | **built** |
 | `midas setup` / `teardown` | `--no-db` / `--yes` | bootstrapped / torn down | 0 / 1 | later |
 | `midas gen types` | `--out` | written path | 0 / 1 | deferred |
@@ -344,12 +344,20 @@ under `$XDG_STATE_HOME/midas/previews/` and only tear down their own child group
 
 ## Local tasks and claims
 
-Tasks coordinate workers sharing one SQLite database under `$XDG_STATE_HOME/midas`. Run in a
-Git project or pass `--root`. Linked worktrees share tasks. To share across clones, give each
-the same ordered `[jobs] sibling_clones` list including its own primary checkout. The first
-primary path and the relative project directory identify the group. Moving it or changing the
-first entry changes which tasks you see. Nothing is written to Git. `SWA-123` is an optional
-offline label. No command fetches or updates Linear.
+Linear Swarm is the human backlog. Local tasks coordinate agent sub-work and dependencies
+for a Swarm ticket or job. Use `--swa SWA-123` to carry the ticket ID offline. Workers can also
+break down a job without a ticket. No command fetches or updates Linear.
+
+Workers share one SQLite database under `$XDG_STATE_HOME/midas`. Even listing tasks migrates
+older job databases to v3. Upgrade midas on every client that uses this store before sharing it.
+The released 0.10 CLI does not use this database. No downgrade is provided.
+
+Run in a Git project or pass `--root`. Linked worktrees share tasks. Group primary checkouts
+with `[jobs] sibling_clones` including your own path. Order affects job lookup only. Midas
+remembers the grouping in SQLite even after reordering or removing the setting. It refuses
+to combine two populated graphs. On Unix filesystems with creation times, a same-filesystem
+rename preserves the Git directory identity. Elsewhere the key falls back to the checkout path.
+Keep sibling paths current. Moving to a different filesystem or recloning can lose the mapping.
 
 **Build a dependency graph.** Use the numeric IDs printed by `add`. These examples assume 1,
 2 and 3. A brief is copied at add time and uses the [job schema](#durable-local-jobs).
@@ -367,6 +375,10 @@ Repeat `--blocked-by ID` for multiple prerequisites. Use `block-on ID BLOCKER` w
 and unclaimed. Repeating an edge is safe. Cycles, missing blockers and cross-project edges fail
 without partial changes. A task becomes ready when it is open, all blockers are closed and no
 claim is live. Listing ready work does not reserve it.
+
+Use `midas task unblock 3 2` to remove that edge. To abandon open, unclaimed work, first
+remove any edges that depend on it, then run `midas task remove 3`. Removal drops its own
+prerequisites and preserves job history. It never marks the work completed.
 
 **Manual workers.** Use a consistent owner name and the generation returned by the successful
 claim. Here the worker renews once and closes the completed task.
@@ -409,7 +421,8 @@ or job recovery releases it earlier. Inspect leftover edits before resuming. Tas
 only workers sharing this local database. They cannot prevent edits from a disconnected worker.
 
 **Output and errors.** Each command supports `--json`. `ready` returns a task array in ID order.
-Other commands return one task. Fields are `id`, `brief` (including nullable `swa`), `status`
+An unreadable brief has `brief: null` and a diagnostic `reason`. It cannot be claimed.
+Use `remove` to discard it. Removal returns `{"removed": 3}`. Other commands return one task. Fields are `id`, `brief` (including nullable `swa`), `status`
 (`open`, `review` or `closed`), `blocked_by` (all direct blocker IDs), `unresolved` (still open
 or in review), `generation` and nullable `owner`, `lease_seconds`, `expires_at` (Unix seconds)
 and `job_id`. Expired lease fields are null. The job ID stays visible during review and after

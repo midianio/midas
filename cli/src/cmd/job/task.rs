@@ -19,6 +19,10 @@ pub enum Command {
     Show { id: i64 },
     /// Require BLOCKER to close before ID can be claimed.
     BlockOn { id: i64, blocker: i64 },
+    /// Remove a prerequisite from an open, unclaimed task.
+    Unblock { id: i64, blocker: i64 },
+    /// Remove open unclaimed sub-work with no dependents.
+    Remove { id: i64 },
     /// Claim a ready task and return a new generation.
     Claim {
         id: i64,
@@ -105,7 +109,9 @@ impl Add {
 struct Task {
     id: i64,
     status: String,
-    brief: Brief,
+    brief: Option<Brief>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
     blocked_by: Vec<i64>,
     unresolved: Vec<i64>,
     generation: i64,
@@ -117,8 +123,15 @@ struct Task {
 
 impl Task {
     fn line(&self) -> String {
-        let mut line = format!("{} · {} · {}", self.id, self.status, self.brief.goal);
-        if let Some(swa) = &self.brief.swa {
+        let Some(brief) = &self.brief else {
+            return format!(
+                "{} · {}",
+                self.id,
+                self.reason.as_deref().unwrap_or("invalid brief")
+            );
+        };
+        let mut line = format!("{} · {} · {}", self.id, self.status, brief.goal);
+        if let Some(swa) = &brief.swa {
             line.push_str(&format!(" · {swa}"));
         }
         if !self.blocked_by.is_empty() {
@@ -140,31 +153,106 @@ impl Task {
     }
 }
 
-// Normalize linked worktrees and explicitly grouped local clones to the same primary.
-fn project(ctx: &Ctx, env: &Env, root: &Path) -> Result<String, CliError> {
+// Keep aliases in state, never in the checkout. On filesystems with birth times
+// the Git directory survives a same-filesystem rename without confusing reused inodes.
+fn identity(primary: &Path, rel: &Path) -> Result<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = primary.join(".git").metadata()?;
+        if let Ok(birth) = meta.created() {
+            return Ok(format!(
+                "{}:{}:{}:{}",
+                meta.dev(),
+                meta.ino(),
+                birth.duration_since(std::time::UNIX_EPOCH)?.as_nanos(),
+                rel.display()
+            ));
+        }
+    }
+    Ok(primary.join(rel).display().to_string())
+}
+
+pub(super) fn project(ctx: &Ctx, env: &Env, root: &Path) -> Result<(Store, String), CliError> {
     let cwd = crate::manifest::resolve_root(&ctx.global)?.canonicalize()?;
     let repo = Repo::at(&cwd).map_err(expected)?;
     let rel = cwd.strip_prefix(&repo.toplevel).map_err(CliError::tool)?;
     let local = workspace::local(&repo, rel, env).map_err(expected)?;
     let siblings = &local.config.jobs.sibling_clones;
-    let mut primary = repo.main_worktree.clone();
-    if siblings
+    let paths = if siblings
         .iter()
-        .any(|p| p.canonicalize().ok().as_ref() == Some(&primary))
+        .any(|p| p.canonicalize().ok().as_ref() == Some(&repo.main_worktree))
     {
-        primary = siblings[0].canonicalize()?;
+        siblings.as_slice()
+    } else {
+        std::slice::from_ref(&repo.main_worktree)
+    };
+    let mut aliases = vec![];
+    for path in paths {
+        let primary = path
+            .canonicalize()
+            .with_context(|| format!("cannot resolve task checkout {}", path.display()))
+            .map_err(expected)?;
+        if root.starts_with(&primary) || root.starts_with(&repo.toplevel) {
+            return Err(CliError::usage("task state must be outside the worktree"));
+        }
+        let legacy = primary
+            .join(rel)
+            .into_os_string()
+            .into_string()
+            .map_err(|_| CliError::usage("task needs a UTF-8 project path"))?;
+        let alias = identity(&primary, rel)
+            .with_context(|| format!("identify task checkout {}", primary.display()))
+            .map_err(expected)?;
+        aliases.push((alias, legacy));
     }
-    if [&repo.main_worktree, &repo.toplevel, &primary]
-        .iter()
-        .any(|p| root.starts_with(p))
-    {
-        return Err(CliError::usage("task state must be outside the worktree"));
+    let mut store = Store::open(root.to_owned())?;
+    let key = store
+        .rt
+        .block_on(resolve_project(&mut store.db, aliases))
+        .map_err(expected)?;
+    Ok((store, key))
+}
+
+async fn resolve_project(
+    db: &mut SqliteConnection,
+    aliases: Vec<(String, String)>,
+) -> Result<String> {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut keys = std::collections::BTreeSet::<String>::new();
+    let mut previous = None;
+    for (alias, legacy) in &aliases {
+        // Recognize pre-alias v3 tasks. Never silently combine independent graphs.
+        let rows:Vec<String> = sqlx::query_scalar(
+            "SELECT project FROM task_projects WHERE identity=? AND project IN (SELECT project FROM tasks)
+             UNION SELECT project FROM tasks WHERE project=?")
+            .bind(alias).bind(legacy).fetch_all(&mut *tx).await?;
+        keys.extend(rows);
+        if previous.is_none() {
+            previous = sqlx::query_scalar("SELECT project FROM task_projects WHERE identity=?")
+                .bind(alias)
+                .fetch_optional(&mut *tx)
+                .await?;
+        }
     }
-    primary
-        .join(rel)
-        .into_os_string()
-        .into_string()
-        .map_err(|_| CliError::usage("task needs a UTF-8 project path"))
+    ensure!(
+        keys.len() <= 1,
+        "sibling checkouts have distinct task projects {keys:?}, check sibling_clones"
+    );
+    let key = match keys.pop_first().or(previous) {
+        Some(key) => key,
+        None => {
+            sqlx::query_scalar("SELECT lower(hex(randomblob(16)))")
+                .fetch_one(&mut *tx)
+                .await?
+        }
+    };
+    for (alias, _) in aliases {
+        sqlx::query("INSERT INTO task_projects VALUES(?,?) ON CONFLICT(identity) DO UPDATE SET project=excluded.project")
+            .bind(alias).bind(&key).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(key)
 }
 
 pub fn run(ctx: &Ctx, cmd: Command) -> CliResult {
@@ -173,11 +261,13 @@ pub fn run(ctx: &Ctx, cmd: Command) -> CliResult {
         exec::nested_guard(&env, false).map_err(CliError::expected)?;
     }
     let root = store::state_root(&env)?;
-    let key = project(ctx, &env, &root)?;
-    let mut store = Store::open(root)?;
+    let (mut store, key) = project(ctx, &env, &root)?;
     let detail = matches!(cmd, Command::Show { .. });
     let result = store.rt.block_on(execute(&mut store.db, &key, cmd))?;
     match result {
+        Output::Removed(id) => ctx.out.data(&serde_json::json!({"removed":id}), |_| {
+            format!("Removed task {id}")
+        }),
         Output::Ready(tasks) => ctx.out.data(&tasks, |_| {
             if tasks.is_empty() {
                 "No ready tasks.".into()
@@ -187,8 +277,7 @@ pub fn run(ctx: &Ctx, cmd: Command) -> CliResult {
         }),
         Output::One(task) => ctx.out.data(&task, |_| {
             let mut line = task.line();
-            if detail {
-                let brief = &task.brief;
+            if let Some(brief) = task.brief.as_ref().filter(|_| detail) {
                 for (label, values) in [
                     ("Branch", brief.branch.as_slice()),
                     ("Verification", brief.verification.as_slice()),
@@ -208,6 +297,7 @@ pub fn run(ctx: &Ctx, cmd: Command) -> CliResult {
 }
 
 enum Output {
+    Removed(i64),
     Ready(Vec<Task>),
     One(Box<Task>),
 }
@@ -237,12 +327,45 @@ async fn execute(db: &mut SqliteConnection, key: &str, cmd: Command) -> Result<O
                 .map_err(CliError::tool)?
                 .last_insert_rowid();
             for &blocker in &args.blocked_by {
-                edge(&mut tx, key, id, blocker).await?;
+                edge(&mut tx, key, id, blocker, false).await?;
             }
             Some(id)
         }
-        Command::BlockOn { id, blocker } => {
-            edge(&mut tx, key, *id, *blocker).await?;
+        Command::Remove { id } => {
+            // Roll back outgoing edge removal too if any prerequisite guard fails.
+            sqlx::query("DELETE FROM task_edges WHERE task=?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(CliError::tool)?;
+            let result = sqlx::query(
+                "DELETE FROM tasks WHERE project=? AND id=? AND status='open'
+                AND (expires_at IS NULL OR expires_at<=unixepoch())
+                AND NOT EXISTS(SELECT 1 FROM task_edges WHERE blocker=?)",
+            )
+            .bind(key)
+            .bind(id)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(CliError::tool)?;
+            if result.rows_affected() != 1 {
+                return Err(CliError::expected(
+                    "need an open unclaimed task with no dependents in this project",
+                ));
+            }
+            tx.commit().await.map_err(CliError::tool)?;
+            return Ok(Output::Removed(*id));
+        }
+        Command::BlockOn { id, blocker } | Command::Unblock { id, blocker } => {
+            edge(
+                &mut tx,
+                key,
+                *id,
+                *blocker,
+                matches!(cmd, Command::Unblock { .. }),
+            )
+            .await?;
             Some(*id)
         }
         Command::Claim {
@@ -283,6 +406,11 @@ async fn execute(db: &mut SqliteConnection, key: &str, cmd: Command) -> Result<O
         }
     };
     let mut tasks = select(&mut tx, key, id).await?;
+    if matches!(cmd, Command::Claim { .. }) {
+        if let Some(reason) = tasks.first().and_then(|t| t.reason.as_ref()) {
+            return Err(CliError::expected(reason));
+        }
+    }
     let output = match id {
         None => Output::Ready(tasks),
         Some(id) => Output::One(Box::new(
@@ -312,9 +440,19 @@ async fn select(db: &mut SqliteConnection, key: &str, id: Option<i64>) -> Result
         .map(|row| {
             let live = row.try_get::<Option<bool>, _>("live")?.unwrap_or(false);
             let status: String = row.try_get("status")?;
+            let parsed = (|| -> Result<Brief> {
+                let brief: Brief = serde_json::from_str(row.try_get("brief")?)?;
+                brief.validate()?;
+                Ok(brief)
+            })();
+            let (brief, reason) = match parsed {
+                Ok(brief) => (Some(brief), None),
+                Err(e) => (None, Some(format!("invalid task brief: {e:#}"))),
+            };
             Ok(Task {
                 id: row.try_get("id")?,
-                brief: serde_json::from_str(row.try_get("brief")?)?,
+                brief,
+                reason,
                 generation: row.try_get("generation")?,
                 blocked_by: serde_json::from_str(row.try_get("blockers")?)?,
                 unresolved: serde_json::from_str(row.try_get("remaining")?)?,
@@ -334,7 +472,13 @@ async fn select(db: &mut SqliteConnection, key: &str, id: Option<i64>) -> Result
         .collect()
 }
 
-async fn edge(db: &mut SqliteConnection, key: &str, id: i64, blocker: i64) -> Result<(), CliError> {
+async fn edge(
+    db: &mut SqliteConnection,
+    key: &str,
+    id: i64,
+    blocker: i64,
+    remove: bool,
+) -> Result<(), CliError> {
     let valid: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM tasks t JOIN tasks b ON t.project=b.project
         WHERE t.project=? AND t.id=? AND b.id=? AND t.status='open'
@@ -351,6 +495,23 @@ async fn edge(db: &mut SqliteConnection, key: &str, id: i64, blocker: i64) -> Re
             "need an open unclaimed task and a blocker in this project",
         ));
     }
+    // Editing prerequisites after expiry must fence the old worker just like replacement.
+    sqlx::query(
+        "UPDATE tasks SET owner=NULL,job_id=NULL,expires_at=NULL,lease_seconds=NULL WHERE id=?",
+    )
+    .bind(id)
+    .execute(&mut *db)
+    .await
+    .map_err(CliError::tool)?;
+    if remove {
+        sqlx::query("DELETE FROM task_edges WHERE task=? AND blocker=?")
+            .bind(id)
+            .bind(blocker)
+            .execute(&mut *db)
+            .await
+            .map_err(CliError::tool)?;
+        return Ok(());
+    }
     let cycle: bool = sqlx::query_scalar(
         "WITH RECURSIVE upstream(id) AS (
         SELECT ? UNION SELECT e.blocker FROM task_edges e JOIN upstream u ON u.id=e.task
@@ -364,14 +525,6 @@ async fn edge(db: &mut SqliteConnection, key: &str, id: i64, blocker: i64) -> Re
     if cycle {
         return Err(CliError::expected("dependency would create a cycle"));
     }
-    // Editing prerequisites after expiry must fence the old worker just like replacement.
-    sqlx::query(
-        "UPDATE tasks SET owner=NULL,job_id=NULL,expires_at=NULL,lease_seconds=NULL WHERE id=?",
-    )
-    .bind(id)
-    .execute(&mut *db)
-    .await
-    .map_err(CliError::tool)?;
     sqlx::query("INSERT INTO task_edges(task,blocker) VALUES(?,?) ON CONFLICT DO NOTHING")
         .bind(id)
         .bind(blocker)
@@ -421,12 +574,12 @@ pub(super) struct Link {
 }
 
 pub(super) fn load(ctx: &Ctx, env: &Env, root: &Path, id: i64) -> Result<(Brief, Link), CliError> {
+    let (mut store, project) = project(ctx, env, root)?;
     let link = Link {
         id,
         generation: 0,
-        project: project(ctx, env, root)?,
+        project,
     };
-    let mut store = Store::open(root.to_owned())?;
     let brief = link.ready(&mut store)?;
     Ok((brief, link))
 }
