@@ -1083,7 +1083,7 @@ fn dev_command(s: &Sandbox, root: &Path) -> std::process::Command {
     let mut c = std::process::Command::new(assert_cmd::cargo::cargo_bin("midas"));
     c.env_clear()
         .current_dir(root)
-        .env("PATH", format!("{}:/usr/bin:/bin", s.bin.display()))
+        .env("PATH", s.path())
         .env("HOME", &s.home)
         .env("XDG_STATE_HOME", s.home.join("state"))
         .env("XDG_CONFIG_HOME", s.home.join("config"))

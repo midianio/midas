@@ -6,8 +6,18 @@ use predicates::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+// Doctor, flow, migration and dev can probe services even without credentials.
+// Carry the same offline PATH into previews started by a fake writer.
+fn offline_path() -> std::ffi::OsString {
+    let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/offline-bin");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap()
+}
+
 fn midas() -> Command {
-    Command::cargo_bin("midas").unwrap()
+    let mut cmd = Command::cargo_bin("midas").unwrap();
+    cmd.env("PATH", offline_path());
+    cmd
 }
 
 /// Write a file, creating parent dirs.
@@ -895,7 +905,8 @@ fn new_app_scaffolds_backend_and_frontend() {
 
 fn dev_fixture(home: &tempfile::TempDir) -> std::process::Command {
     let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("midas"));
-    cmd.env("HOME", home.path())
+    cmd.env("PATH", offline_path())
+        .env("HOME", home.path())
         .env("XDG_CONFIG_HOME", home.path().join("config"))
         .env("XDG_STATE_HOME", home.path().join("state"))
         .env_remove("MIDAS_JOB_ID")
@@ -3924,12 +3935,17 @@ mod agent_cli {
             );
         }
 
+        fn path(&self) -> std::ffi::OsString {
+            std::env::join_paths(
+                std::iter::once(self.bin.clone()).chain(std::env::split_paths(&offline_path())),
+            )
+            .unwrap()
+        }
+
         fn midas(&self) -> Command {
             let mut c = midas();
-            let system_path = std::env::var("PATH").unwrap_or_default();
-            // git must stay reachable; the fake bin dir comes first so it shadows any real CLI.
             c.env_clear()
-                .env("PATH", format!("{}:{system_path}", self.bin.display()))
+                .env("PATH", self.path())
                 .env("HOME", &self.home)
                 .env("XDG_CONFIG_HOME", self.home.join(".config"))
                 .env("XDG_STATE_HOME", self.home.join(".local/state"))

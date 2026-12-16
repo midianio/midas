@@ -676,10 +676,7 @@ fn interrupt_stops_all_members_and_skips_synthesis() {
     let child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("midas"))
         .env_clear()
         .env("HOME", &s.home)
-        .env(
-            "PATH",
-            format!("{}:{}", s.bin.display(), std::env::var("PATH").unwrap()),
-        )
+        .env("PATH", s.path())
         .env("GIT_CEILING_DIRECTORIES", s._keep.path())
         .current_dir(&s.project)
         .args([

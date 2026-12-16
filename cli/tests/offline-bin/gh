@@ -1,0 +1,3 @@
+#!/bin/sh
+# CLI tests simulate an unauthenticated service, including in nested previews.
+exit 1
