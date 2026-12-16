@@ -131,6 +131,12 @@ impl Repo {
             let tmp = self
                 .common_dir
                 .join(format!("{REGISTRY_FILE}.{}.tmp", std::process::id()));
+            // Under the writer lock even a reused PID can only find an abandoned file.
+            match std::fs::remove_file(&tmp) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
             let mut file = File::create_new(&tmp)?;
             let result = (|| -> Result<()> {
                 serde_json::to_writer_pretty(&mut file, &reg)?;
@@ -383,6 +389,8 @@ mod tests {
             main_worktree: root.clone(),
             toplevel: root.clone(),
         };
+        let stale = root.join(format!("{REGISTRY_FILE}.{}.tmp", std::process::id()));
+        std::fs::write(&stale, "partial").unwrap();
         std::thread::scope(|scope| {
             for i in 0..8 {
                 let repo = &repo;
@@ -399,6 +407,7 @@ mod tests {
             .iter()
             .map(|i| i.slot)
             .collect();
+        assert!(!stale.exists());
         assert_eq!(slots, (1..=8).collect::<Vec<_>>());
     }
 

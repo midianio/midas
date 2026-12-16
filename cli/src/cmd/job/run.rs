@@ -230,13 +230,15 @@ pub(super) fn begin(
     } = prep;
     let name = brief.branch.clone().expect("prepared branch");
     let (agent, model, preflight) = selection;
-    let worktree = match existing {
-        Some(path) => path,
-        None => {
-            workspace::create(&repo, &name, &policy_sha, &store.root, &project).map_err(expected)?
-        }
+    let worktree = match &existing {
+        Some(path) => path.clone(),
+        None => workspace::new_path(&repo, &name).map_err(expected)?,
     };
     let _checkout = lock(&store.root, &worktree)?;
+    if existing.is_none() {
+        workspace::create(&repo, &name, &policy_sha, &store.root, &project, &worktree)
+            .map_err(expected)?;
+    }
     workspace::validate_config(&worktree, &project).map_err(expected)?;
     if !workspace::git(
         &worktree,

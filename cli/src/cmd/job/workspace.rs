@@ -185,13 +185,7 @@ pub(super) fn locate(
     Ok((repo, None))
 }
 
-pub(super) fn create(
-    repo: &Repo,
-    name: &str,
-    base: &str,
-    state: &Path,
-    project: &Path,
-) -> Result<PathBuf> {
+pub(super) fn new_path(repo: &Repo, name: &str) -> Result<PathBuf> {
     let slug = flow::slugify(name).replace('_', "-");
     flow::validate_slug(&slug)?;
     let root = &repo.main_worktree;
@@ -199,56 +193,66 @@ pub(super) fn create(
         .parent()
         .context("missing worktree parent")?
         .join(format!("{}-{slug}", repo.project()));
+    Ok(path)
+}
+
+/// The caller holds the per-path checkout lock, including during Git hooks.
+pub(super) fn create(
+    repo: &Repo,
+    name: &str,
+    base: &str,
+    state: &Path,
+    project: &Path,
+    path: &Path,
+) -> Result<()> {
+    let slug = flow::slugify(name).replace('_', "-");
+    let root = &repo.main_worktree;
     ensure!(
-        !path.try_exists()? && !state.starts_with(&path),
+        !path.try_exists()? && !state.starts_with(path),
         "worktree path is occupied or contains state: {}",
         path.display()
     );
-    let mut created = false;
+    repo.load()?.add(&slug, path, name)?;
     let mut new_tip = None;
     let reference = format!("refs/heads/{name}");
-    let result = repo.update(|reg| {
-        reg.add(&slug, &path, name)?;
-        let remote = format!("origin/{name}");
-        if git(root, &["show-ref", "--verify", "--quiet", &reference]).is_ok() {
-            git::worktree_add_existing(root, &path, name, None)?;
-        } else if let Ok(sha) = git(
-            root,
-            &[
-                "show-ref",
-                "--verify",
-                "--hash",
-                &format!("refs/remotes/{remote}"),
-            ],
-        ) {
-            git::worktree_add_existing(root, &path, name, Some(&remote))?;
-            new_tip = Some(sha);
-        } else {
-            git::worktree_add(root, &path, name, base)?;
-            new_tip = Some(base.to_owned());
-        }
-        created = true;
-        validate_config(&path, project)
-    });
+
+    let remote = format!("origin/{name}");
+    if git(root, &["show-ref", "--verify", "--quiet", &reference]).is_ok() {
+        git::worktree_add_existing(root, path, name, None)?;
+    } else if let Ok(sha) = git(
+        root,
+        &[
+            "show-ref",
+            "--verify",
+            "--hash",
+            &format!("refs/remotes/{remote}"),
+        ],
+    ) {
+        git::worktree_add_existing(root, path, name, Some(&remote))?;
+        new_tip = Some(sha);
+    } else {
+        git::worktree_add(root, path, name, base)?;
+        new_tip = Some(base.to_owned());
+    }
+    let result =
+        validate_config(path, project).and_then(|()| repo.update(|reg| reg.add(&slug, path, name)));
     if let Err(error) = result {
-        if created {
-            git::worktree_remove(root, &path)
-                .with_context(|| format!("{error:#}; could not remove {}", path.display()))?;
-            if let Some(tip) = new_tip {
-                // Compare-and-delete only our unchanged tip, never a reused branch.
-                let checkouts = git(root, &["worktree", "list", "--porcelain"])?;
-                if !checkouts
-                    .lines()
-                    .any(|l| l == format!("branch {reference}"))
-                {
-                    git(root, &["update-ref", "-d", &reference, &tip])
-                        .with_context(|| format!("{error:#}; could not roll back {name}"))?;
-                }
+        git::worktree_remove(root, path)
+            .with_context(|| format!("{error:#}; could not remove {}", path.display()))?;
+        if let Some(tip) = new_tip {
+            // Compare-and-delete only our unchanged tip, never a reused branch.
+            let checkouts = git(root, &["worktree", "list", "--porcelain"])?;
+            if !checkouts
+                .lines()
+                .any(|l| l == format!("branch {reference}"))
+            {
+                git(root, &["update-ref", "-d", &reference, &tip])
+                    .with_context(|| format!("{error:#}; could not roll back {name}"))?;
             }
         }
         return Err(error);
     }
-    Ok(path.canonicalize()?)
+    Ok(())
 }
 
 pub(super) fn validate(job: &Job) -> Result<()> {

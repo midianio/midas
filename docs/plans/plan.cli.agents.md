@@ -439,6 +439,11 @@ examples and recovery steps. All seven commands support `--json`.
   failures from the decoded message. A provider error stops both writers and reviewers even
   on exit zero, since an error payload can contain a misleading approval line.
 
+- Review #8 and #12. Lock the destination before Git starts. Check slot availability early
+  and allocate under the registry lock only after checkout, so a slow hook cannot block other
+  branches and pruning cannot discard a pending slot. Roll back on registration conflicts.
+  Remove stale per-PID temporary files under that same writer lock to tolerate PID reuse.
+
 ### Phase 6: tasks and claims
 
 - `midas task ready --json`: open tasks with no unresolved blocker and no live claim.

@@ -2208,3 +2208,34 @@ fn provider_error_cannot_approve_a_review_even_with_zero_exit() {
         .unwrap()
         .contains("review incomplete"));
 }
+
+#[test]
+fn slow_checkout_does_not_hold_the_registry_lock() {
+    let s = fixture(VERIFY);
+    let hook = s.project.join(".git/hooks/post-checkout");
+    fs::write(
+        &hook,
+        r#"#!/bin/sh
+case "$PWD" in
+  *-feat-slow)
+    touch "$HOME/slow"
+    for i in $(seq 1 160); do test -e "$HOME/go" && exit 0; sleep 0.05; done
+    exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    std::thread::scope(|scope| {
+        let slow = scope.spawn(|| start_branch(&s, "feat/slow"));
+        wait_for_file(&s.home.join("slow"));
+        start_branch(&s, "feat/fast");
+        write(&s.home, "go", "");
+        slow.join().unwrap();
+    });
+    let reg: Value =
+        serde_json::from_slice(&fs::read(s.project.join(".git/midas-instances.json")).unwrap())
+            .unwrap();
+    assert_eq!(reg["instances"][0]["branch"], "feat/fast");
+    assert_eq!(reg["instances"][1]["branch"], "feat/slow");
+}
