@@ -10,6 +10,13 @@ pub fn today_ymd() -> String {
     format_ymd(civil_from_days(unix_epoch_days()))
 }
 
+/// UTC time for human quota displays.
+pub fn utc_timestamp(seconds: i64) -> String {
+    let day = format_ymd(civil_from_days(seconds.div_euclid(86400)));
+    let t = seconds.rem_euclid(86400);
+    format!("{day} {:02}:{:02}:{:02} UTC", t / 3600, t / 60 % 60, t % 60)
+}
+
 /// Days between two `YYYY-MM-DD` strings (`b - a`), or `None` if either is not a date.
 pub fn days_between(a: &str, b: &str) -> Option<i64> {
     Some(ymd_to_days(b)? - ymd_to_days(a)?)

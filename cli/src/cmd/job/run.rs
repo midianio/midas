@@ -312,6 +312,11 @@ fn launch(
         "\n--- {} attempt {} · {} ---",
         job.id, job.attempt, job.agent
     )?;
+    let admission = store.admission()?;
+    let preflight = match preflight {
+        None => super::budget::check(ctx, store, settings, job.agent, job.model.as_deref())?,
+        blocked => blocked,
+    };
     if preflight.is_none() && !job.contributors.contains(&job.agent) {
         job.contributors.push(job.agent);
     }
@@ -331,6 +336,7 @@ fn launch(
     job.slice_active = preflight.is_none() && resources::available();
     job.reason = "agent".into();
     store.save(job, "started")?;
+    drop(admission);
     ctx.out.step(format!(
         "{} · {} · {}",
         job.id,
@@ -677,17 +683,15 @@ impl Run<'_> {
             },
         )?;
         let reviewer = review.members[0].agent;
-        let usage = quota::read_usage(
-            self.settings.detection.usage_dir.as_deref(),
+        let admission = self.store.admission()?;
+        if let Some((status, reason)) = super::budget::check(
+            self.ctx,
+            self.store,
+            self.settings,
             reviewer,
-            quota::now_epoch(),
-            self.settings.stale_after_secs(),
-        );
-        if usage.auth_issue() {
-            return Ok((
-                Status::Auth,
-                format!("reviewer {reviewer}: {}", usage.status_text),
-            ));
+            review.members[0].model.as_deref(),
+        )? {
+            return Ok((status, format!("reviewer {reason}")));
         }
         review.members[0].enable_usage();
         job.usage.push(super::CallUsage {
@@ -698,6 +702,7 @@ impl Run<'_> {
             tokens: Default::default(),
         });
         self.store.save(job, "review-admitted")?;
+        drop(admission);
         let step = self.step(job, true)?;
         review.execute(
             &workspace,

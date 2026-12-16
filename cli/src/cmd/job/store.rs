@@ -112,6 +112,28 @@ impl Store {
         Ok(Self { root, db, rt })
     }
 
+    /// Held from the quota/idle check through the SQL publication of the call.
+    pub fn admission(&self) -> Result<File> {
+        let lock = File::options()
+            .create(true)
+            .append(true)
+            .open(self.root.join("admission.lock"))?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
+    pub fn active(&mut self) -> Result<Vec<Job>> {
+        let rows: Vec<String> = self.rt.block_on(
+            sqlx::query_scalar(
+                "SELECT document FROM jobs WHERE json_extract(document,'$.status')='running'",
+            )
+            .fetch_all(&mut self.db),
+        )?;
+        rows.into_iter()
+            .map(|doc| Ok(serde_json::from_str(&doc)?))
+            .collect()
+    }
+
     /// A policy owns a child slice. Serialize setup and the last user's restoration.
     pub fn cap_slice(&mut self, bytes: u64, restore: bool) -> Result<()> {
         let lock = File::options()

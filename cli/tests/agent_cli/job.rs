@@ -1722,3 +1722,86 @@ echo '{"limits":[{"label":"Session","percent":0.2}]}'"#,
     assert!(v["warnings"].to_string().contains("codex failed"));
     assert_eq!(s.log().lines().count(), 2);
 }
+
+#[test]
+fn budget_reports_windows_scopes_resets_and_reserves_without_collecting() {
+    let s = fixture("");
+    s.local(&["claude"], &[("claude", "plan='Team'\nreserve=0.20")]);
+    write(
+        &s.usage,
+        "claude.json",
+        r#"{"limits":[{"label":"Fable Weekly","percent":0.75,"resetsAt":"2099-01-01T00:00:00Z"},{"label":"Session","percent":0.91,"resetsAt":"2020-01-01T00:00:00Z"}]}"#,
+    );
+    s.fake("omarchy-agent-usage-claude", "exit 99");
+    let out = s.midas().args(["budget", "--json"]).output().unwrap();
+    let v = json(&out);
+    let plan = &v["plans"][0];
+    assert_eq!(plan["plan"], "Team");
+    assert_eq!(plan["stale"], true);
+    let w = &plan["windows"][0];
+    assert_eq!(w["scope"]["model"], "fable");
+    assert_eq!(w["reserve"], 0.2);
+    assert_eq!(w["unused"], 0.25);
+    assert_eq!(w["resets_at"], 4070908800_i64);
+    assert_eq!(plan["windows"][1]["used"], 0.0);
+    assert_eq!(v["plans"][1]["reserve"], 0.15);
+    assert_eq!(v["plans"][2]["reserve"], 0.0);
+    s.midas()
+        .arg("budget")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("2099-01-01 00:00:00 UTC"))
+        .stdout(predicate::str::contains("25.0% unused"));
+    assert!(s.log().is_empty());
+}
+
+#[test]
+fn parallel_admission_holds_headroom_until_finish_and_resume_rechecks() {
+    let s = fixture(VERIFY);
+    s.usage_file("claude", 0.80);
+    s.fake(
+        "claude",
+        r#"mkdir -p src; touch src/result "$HOME/admitted"
+for i in $(seq 1 160); do test -e "$HOME/release" && exit 0; sleep 0.05; done; exit 1"#,
+    );
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| start_branch(&s, "feat/first"));
+        wait_for_file(&s.home.join("admitted"));
+        let v = json(
+            &s.midas()
+                .env("XDG_STATE_HOME", s.home.join("state"))
+                .args(["budget", "--json"])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(v["plans"][0]["windows"][0]["in_flight"], 0.05);
+        let b = start(&s, 2);
+        assert_eq!(b["status"], "limited");
+        assert!(b["reason"].as_str().unwrap().contains("5.0% in flight"));
+        let id = b["id"].as_str().unwrap();
+        assert_eq!(result(&s, &["resume", id], 2)["status"], "limited");
+        assert_eq!(s.log().lines().count(), 1);
+        write(&s.home, "release", "");
+        a.join().unwrap();
+        assert_eq!(result(&s, &["resume", id], 0)["status"], "ready-for-review");
+    });
+}
+
+#[test]
+fn model_specific_estimate_and_independent_reviewer_cannot_cross_reserve() {
+    let s = fixture(&format!("{VERIFY}\n[agents.review]\nrequired=true"));
+    write(
+        &s.usage,
+        "claude.json",
+        r#"{"limits":[{"label":"Fable Weekly","percent":0.82}]}"#,
+    );
+    s.local(&["claude", "codex"], &[("claude", "model='fable'")]);
+    assert_eq!(start(&s, 2)["status"], "limited");
+    assert!(s.log().is_empty());
+    s.local(&["claude", "codex"], &[("claude", "model='opus'")]);
+    s.usage_file("codex", 0.81);
+    let v = start(&s, 2);
+    assert_eq!(v["status"], "limited");
+    assert!(v["reason"].as_str().unwrap().contains("reviewer codex"));
+    assert_eq!(s.log().lines().count(), 1);
+}

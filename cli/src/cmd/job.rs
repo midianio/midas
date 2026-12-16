@@ -1,4 +1,5 @@
 //! Durable local jobs. Reading results never requires the original checkout.
+pub(crate) mod budget;
 mod run;
 pub(super) mod store;
 mod workspace;

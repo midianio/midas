@@ -1,0 +1,190 @@
+//! Reserve a fraction of each applicable window, never convert account deltas to tokens.
+use super::{store, Job, Status, Store};
+use crate::agent::{
+    config::{Env, Settings},
+    quota::{self, Scope, Window},
+    AgentId,
+};
+use crate::core::{exit::CliResult, Ctx};
+use serde::Serialize;
+use std::fmt::Write;
+
+const ESTIMATE: f64 = 0.05;
+
+#[derive(Serialize)]
+struct Allowance {
+    #[serde(flatten)]
+    window: Window,
+    unused: f64,
+    reserve: f64,
+    in_flight: f64,
+    available: f64,
+}
+
+#[derive(Serialize)]
+pub(super) struct Plan {
+    agent: AgentId,
+    plan: Option<String>,
+    premium: bool,
+    reserve: f64,
+    ready: bool,
+    stale: bool,
+    auth_issue: bool,
+    status: String,
+    windows: Vec<Allowance>,
+    cutoff: f64,
+}
+
+fn applies(w: &Window, model: Option<&str>) -> bool {
+    // A CLI-selected default could belong to any reported family.
+    model.is_none() || w.applies_to(model)
+}
+
+impl Plan {
+    pub fn read(settings: &Settings, agent: AgentId, active: &[Job], now: i64) -> Self {
+        let s = settings.agent(agent);
+        let usage = quota::read_usage(
+            settings.detection.usage_dir.as_deref(),
+            agent,
+            now,
+            settings.stale_after_secs(),
+        );
+        let cutoff = settings
+            .shared
+            .config
+            .routing
+            .hard_limit
+            .min(1.0 - s.reserve);
+        let auth_issue = usage.auth_issue();
+        let windows = usage
+            .windows
+            .into_iter()
+            .map(|mut window| {
+                let calls = active
+                    .iter()
+                    .flat_map(|job| {
+                        job.usage.iter().filter(|call| {
+                            call.attempt == job.attempt
+                                && call.agent == agent
+                                && applies(&window, call.model.as_deref())
+                        })
+                    })
+                    .count();
+                let in_flight = calls as f64 * ESTIMATE;
+                window.used = window.used_at(now);
+                let unused = (1.0 - window.used).max(0.0);
+                let available = (cutoff - window.used - in_flight).max(0.0);
+                Allowance {
+                    window,
+                    unused,
+                    reserve: s.reserve,
+                    in_flight,
+                    available,
+                }
+            })
+            .collect();
+        Self {
+            agent,
+            plan: s
+                .plan
+                .or_else(|| (!usage.plan.is_empty()).then_some(usage.plan)),
+            premium: s.premium,
+            reserve: s.reserve,
+            ready: usage.ready,
+            stale: usage.stale,
+            auth_issue,
+            status: usage.note.unwrap_or(usage.status_text),
+            windows,
+            cutoff,
+        }
+    }
+
+    pub fn refusal(&self, model: Option<&str>) -> Option<(Status, String)> {
+        if self.auth_issue {
+            return Some((Status::Auth, format!("{}: {}", self.agent, self.status)));
+        }
+        self.windows.iter().filter(|a| applies(&a.window,model)).find(|a| a.available + 1e-10 < ESTIMATE).map(|a| {
+            (Status::Limited, format!("{} {} would cross the reserve or hard limit ({:.1}% used, {:.1}% in flight, {:.1}% estimate, {:.1}% reserve)",
+                self.agent,a.window.label,a.window.used*100.0,a.in_flight*100.0,ESTIMATE*100.0,self.reserve*100.0))
+        })
+    }
+
+    fn human(&self) -> String {
+        let mut text = format!(
+            "{} · {} · {}{:.0}% reserve",
+            self.agent,
+            self.plan.as_deref().unwrap_or("plan unknown"),
+            if self.premium { "premium · " } else { "" },
+            self.reserve * 100.0
+        );
+        if self.stale {
+            text.push_str(" · stale");
+        }
+        if self.auth_issue {
+            text.push_str(" · needs sign-in");
+        }
+        if self.windows.is_empty() {
+            text.push_str(" · no limits reported");
+        }
+        for a in &self.windows {
+            let scope = match &a.window.scope {
+                Scope::Plan => "plan".into(),
+                Scope::Model(m) => format!("model {m}"),
+            };
+            let reset = a
+                .window
+                .resets_at
+                .map(crate::date::utc_timestamp)
+                .unwrap_or_else(|| "unknown".into());
+            let _ = write!(text,"\n  {} ({scope}) · {:.1}% used · {:.1}% unused · {:.1}% in flight · {:.1}% available · resets {reset}",
+                a.window.label,a.window.used*100.0,a.unused*100.0,a.in_flight*100.0,a.available*100.0);
+        }
+        text
+    }
+}
+
+pub(super) fn check(
+    ctx: &Ctx,
+    store: &mut Store,
+    settings: &Settings,
+    agent: AgentId,
+    model: Option<&str>,
+) -> anyhow::Result<Option<(Status, String)>> {
+    let plan = Plan::read(settings, agent, &store.active()?, quota::now_epoch());
+    if plan.stale || !plan.windows.iter().any(|a| applies(&a.window, model)) {
+        ctx.out.warn(format!(
+            "{agent} has stale or missing limits, reserve cannot be guaranteed"
+        ));
+    }
+    let refusal = plan.refusal(model);
+    if let Some((_, reason)) = &refusal {
+        ctx.out.warn(reason);
+    }
+    Ok(refusal)
+}
+
+pub(crate) fn show(ctx: &Ctx) -> CliResult {
+    let env = Env::from_process();
+    let settings = Settings::load(&crate::manifest::resolve_root(&ctx.global)?, &env)
+        .map_err(super::expected)?;
+    let active = if env.state_home().is_some() {
+        let root = store::state_root(&env)?;
+        if root.join("state.sqlite3").try_exists()? {
+            Store::open(root)?.active()?
+        } else {
+            vec![]
+        }
+    } else {
+        vec![]
+    };
+    let now = quota::now_epoch();
+    let plans: Vec<_> = AgentId::ALL
+        .into_iter()
+        .map(|id| Plan::read(&settings, id, &active, now))
+        .collect();
+    ctx.out.data(
+        &serde_json::json!({"as_of":now,"estimate":ESTIMATE,"plans":plans}),
+        |_| plans.iter().map(Plan::human).collect::<Vec<_>>().join("\n"),
+    );
+    Ok(())
+}

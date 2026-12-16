@@ -65,6 +65,8 @@ enum Commands {
         #[command(subcommand)]
         cmd: AgentCmd,
     },
+    /// Inspect subscription windows, reserves and in-flight job estimates.
+    Budget,
     /// Run and inspect durable local agent jobs.
     Job {
         #[command(subcommand)]
@@ -181,6 +183,7 @@ fn main() {
             cmd::migrate::run(&ctx, cmd.unwrap_or(MigrateCmd::Apply { force: false }))
         }
         Commands::Agent { cmd } => cmd::agent::run(&ctx, cmd),
+        Commands::Budget => cmd::job::budget::show(&ctx),
         Commands::Job { cmd } => cmd::job::run(&ctx, cmd),
         Commands::Check { changed, base } => cmd::check::run(&ctx, changed, base),
         Commands::Drift {

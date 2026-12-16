@@ -402,6 +402,17 @@ examples and recovery steps. All seven commands support `--json`.
   a six-second deadline each. Use returned data for that display, warn on failure and fall back
   to the cache. Let Omarchy own its files so inspection never rewrites account data.
 
+- Estimate five percentage points of each applicable window per provider call because
+  subscriptions have no stable token conversion. Serialize the fresh check and SQLite publication
+  of starts, resumes and required reviewers. Count current-attempt calls until the job ends,
+  conservatively including every model window for an unknown default. Group by provider across
+  repos so a local plan nickname cannot hide concurrent use. Crash recovery releases the estimate.
+- Refuse projected crossings of a reserve or a lower policy hard limit for all jobs, including
+  explicit provider choices, so terminal and unattended launches agree. Exactly reaching the
+  boundary is allowed. Missing or stale data warns for foreground work, with known limits still
+  enforced. Display unused separately from available after policy and outstanding estimates,
+  with epoch seconds in JSON and UTC timestamps in human output.
+
 ### Phase 6: tasks and claims
 
 - `midas task ready --json`: open tasks with no unresolved blocker and no live claim.
