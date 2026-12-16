@@ -1,6 +1,6 @@
 //! Durable local jobs. Reading results never requires the original checkout.
 mod run;
-mod store;
+pub(super) mod store;
 mod workspace;
 
 use crate::agent::{config::Env, AgentId, Permission};
@@ -326,4 +326,74 @@ fn accept(
     store.save(&job, if reject { "rejected" } else { "accepted" })?;
     ctx.out.data(&job, |_| job.line());
     Ok(())
+}
+
+/// An attached dev supervisor holds a shared lease until its own children have
+/// been reaped. The job only closes admission and waits, never signals a PID.
+pub(super) struct PreviewLink {
+    dir: PathBuf,
+    _lease: std::fs::File,
+    owner: std::fs::File,
+}
+
+impl PreviewLink {
+    pub(super) fn attach(
+        root: &std::path::Path,
+        id: &str,
+        inherited: Option<u32>,
+    ) -> anyhow::Result<Self> {
+        let mut store = Store::open(store::state_root(&Env::from_process())?)?;
+        let job = store.load(id)?;
+        anyhow::ensure!(
+            job.status == Status::Running && inherited.is_none_or(|n| job.attempt == n),
+            "job attempt is not running"
+        );
+        anyhow::ensure!(
+            crate::flow::instance::Repo::at(root)?.toplevel == job.worktree,
+            "job belongs to another checkout"
+        );
+        let dir = store.dir(&job).join(format!("attempt-{}", job.attempt));
+        let lease = preview_lease(&dir)?;
+        lease.lock_shared()?;
+        let owner = std::fs::File::open(store.dir(&job).join("owner.lock"))?;
+        let link = Self {
+            dir,
+            _lease: lease,
+            owner,
+        };
+        anyhow::ensure!(!link.finished(), "job attempt has finished");
+        Ok(link)
+    }
+
+    pub(super) fn finished(&self) -> bool {
+        self.dir.join("stop-previews").exists()
+            || !matches!(
+                self.owner.try_lock_shared(),
+                Err(std::fs::TryLockError::WouldBlock)
+            )
+    }
+}
+
+fn preview_lease(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join("previews.lock"))
+}
+
+fn stop_previews(attempt: &std::path::Path) -> anyhow::Result<()> {
+    std::fs::write(attempt.join("stop-previews"), b"")?;
+    let lease = preview_lease(attempt)?;
+    let start = std::time::Instant::now();
+    loop {
+        match lease.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) if start.elapsed().as_secs() < 5 => {
+                std::thread::sleep(std::time::Duration::from_millis(50))
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
 }

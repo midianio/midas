@@ -149,9 +149,9 @@ pub struct DevProcess {
     pub watch: Vec<String>,
     /// The port this process listens on. Declared ports are preflighted before anything spawns:
     /// a busy port fails the run fast (naming the holder) instead of a mid-startup bind panic or
-    /// a dev server silently drifting to another port. `midas dev --kill-ports` reclaims them.
+    /// a dev server silently drifting to another port. `--kill-ports` requests release from a live preview.
     /// Omitting `port` is allowed; leftovers whose cwd or executable lives under the project
-    /// are still preflighted (and reclaimed with `--kill-ports`).
+    /// are still preflighted and reported.
     #[serde(default)]
     pub port: Option<u16>,
     /// Env vars for this process only, layered over `[dev] env` (same templates).

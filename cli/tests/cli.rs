@@ -893,8 +893,19 @@ fn new_app_scaffolds_backend_and_frontend() {
         .success();
 }
 
+fn dev_fixture(home: &tempfile::TempDir) -> std::process::Command {
+    let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("midas"));
+    cmd.env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join("config"))
+        .env("XDG_STATE_HOME", home.path().join("state"))
+        .env_remove("MIDAS_JOB_ID")
+        .env_remove("MIDAS_JOB_ATTEMPT");
+    cmd
+}
+
 #[test]
 fn dev_runs_processes_with_prefixed_output() {
+    let dev_home = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
     fs::write(
         dir.path().join("midas.toml"),
@@ -903,7 +914,7 @@ fn dev_runs_processes_with_prefixed_output() {
          { name = \"web\", cmd = \"echo hi-from-web\" },\n]\n",
     )
     .unwrap();
-    let out = midas()
+    let out = dev_fixture(&dev_home)
         .args(["--no-color", "dev"])
         .current_dir(dir.path())
         .output()
@@ -923,6 +934,7 @@ fn dev_runs_processes_with_prefixed_output() {
 
 #[test]
 fn dev_fails_fast_when_a_declared_port_is_busy() {
+    let dev_home = tempfile::tempdir().unwrap();
     // Hold a port in-process; `midas dev` must refuse to start (exit 2, the clean "answer is no")
     // before spawning anything, and name the port + process in the message.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -937,7 +949,7 @@ fn dev_fails_fast_when_a_declared_port_is_busy() {
         ),
     )
     .unwrap();
-    let out = midas()
+    let out = dev_fixture(&dev_home)
         .args(["--no-color", "dev"])
         .current_dir(dir.path())
         .output()
@@ -964,7 +976,7 @@ fn dev_fails_fast_when_a_declared_port_is_busy() {
 }
 
 /// Bind a TCP port from a child whose cwd (and binary) live under `dir`, so leftover
-/// detection treats it as this project's. Compiles a 5-line holder with `rustc`.
+/// detection treats it as this project's. Closing stdin releases it without a signal.
 fn spawn_port_holder(dir: &Path) -> (u16, std::process::Child) {
     let src = dir.join("_hold.rs");
     let bindir = dir.join("target").join("debug");
@@ -976,9 +988,7 @@ fn spawn_port_holder(dir: &Path) -> (u16, std::process::Child) {
 fn main() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     println!("{}", listener.local_addr().unwrap().port());
-    loop {
-        let _ = listener.accept();
-    }
+    let _ = std::io::stdin().read_line(&mut String::new());
 }
 "#,
     )
@@ -992,6 +1002,7 @@ fn main() {
     assert!(status.success(), "rustc failed to build the port holder");
     let mut child = std::process::Command::new(&bin)
         .current_dir(dir)
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -1008,6 +1019,7 @@ fn main() {
 
 #[test]
 fn dev_fails_fast_when_a_project_leftover_holds_a_port() {
+    let dev_home = tempfile::tempdir().unwrap();
     // No `port` in midas.toml — the same shape midian ships. A leftover listener whose
     // cwd is the project must still fail the run and point at --kill-ports.
     let dir = tempfile::tempdir().unwrap();
@@ -1018,12 +1030,11 @@ fn dev_fails_fast_when_a_project_leftover_holds_a_port() {
          { name = \"api\", cmd = \"echo should-not-run\" },\n]\n",
     )
     .unwrap();
-    let out = midas()
+    let out = dev_fixture(&dev_home)
         .args(["--no-color", "dev"])
         .current_dir(dir.path())
         .output()
         .unwrap();
-    let _ = holder.kill();
     let _ = holder.wait();
     assert_eq!(
         out.status.code(),
@@ -1047,7 +1058,8 @@ fn dev_fails_fast_when_a_project_leftover_holds_a_port() {
 }
 
 #[test]
-fn dev_kill_ports_reclaims_a_project_leftover() {
+fn dev_kill_ports_refuses_unowned_project_leftover() {
+    let dev_home = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let (_port, mut holder) = spawn_port_holder(dir.path());
     fs::write(
@@ -1056,28 +1068,24 @@ fn dev_kill_ports_reclaims_a_project_leftover() {
          { name = \"api\", cmd = \"echo hi-from-api\" },\n]\n",
     )
     .unwrap();
-    let out = midas()
+    let out = dev_fixture(&dev_home)
         .args(["--no-color", "dev", "--kill-ports"])
         .current_dir(dir.path())
         .output()
         .unwrap();
+    assert!(
+        holder.try_wait().unwrap().is_none(),
+        "a foreign holder must survive"
+    );
     let _ = holder.wait();
-    assert!(
-        out.status.success(),
-        "kill-ports reclaims a project leftover: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("api │ hi-from-api"), "{stdout}");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("freeing"),
-        "announces the reclaim: {stderr}"
-    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("refusing to signal"));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("hi-from-api"));
 }
 
 #[test]
-fn dev_kill_ports_reclaims_a_declared_port() {
+fn dev_kill_ports_refuses_unowned_declared_port() {
+    let dev_home = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let (port, mut holder) = spawn_port_holder(dir.path());
     fs::write(
@@ -1088,23 +1096,24 @@ fn dev_kill_ports_reclaims_a_declared_port() {
         ),
     )
     .unwrap();
-    let out = midas()
+    let out = dev_fixture(&dev_home)
         .args(["--no-color", "dev", "--kill-ports"])
         .current_dir(dir.path())
         .output()
         .unwrap();
-    let _ = holder.wait();
     assert!(
-        out.status.success(),
-        "kill-ports reclaims a declared port: {}",
-        String::from_utf8_lossy(&out.stderr)
+        holder.try_wait().unwrap().is_none(),
+        "a foreign holder must survive"
     );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("api │ hi-from-api"), "{stdout}");
+    let _ = holder.wait();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("refusing to signal"));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("hi-from-api"));
 }
 
 #[test]
 fn dev_ignores_unrelated_listener_at_project_root() {
+    let dev_home = tempfile::tempdir().unwrap();
     // A random binary sitting in the project root (prettierd, an editor helper) must not
     // be treated as a leftover — only rust `target/` orphans and known [dev] servers.
     let dir = tempfile::tempdir().unwrap();
@@ -1120,9 +1129,7 @@ fn dev_ignores_unrelated_listener_at_project_root() {
 fn main() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     println!("{}", listener.local_addr().unwrap().port());
-    loop {
-        let _ = listener.accept();
-    }
+    let _ = std::io::stdin().read_line(&mut String::new());
 }
 "#,
     )
@@ -1136,6 +1143,7 @@ fn main() {
         .success());
     let mut holder = std::process::Command::new(&bin)
         .current_dir(dir.path())
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -1154,12 +1162,11 @@ fn main() {
          { name = \"api\", cmd = \"echo hi-from-api\" },\n]\n",
     )
     .unwrap();
-    let out = midas()
+    let out = dev_fixture(&dev_home)
         .args(["--no-color", "dev"])
         .current_dir(dir.path())
         .output()
         .unwrap();
-    let _ = holder.kill();
     let _ = holder.wait();
     assert!(
         out.status.success(),
@@ -1175,6 +1182,7 @@ fn main() {
 
 #[test]
 fn dev_with_free_declared_port_runs_normally() {
+    let dev_home = tempfile::tempdir().unwrap();
     // Bind-then-drop to get a port that is actually free right now.
     let port = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1189,7 +1197,7 @@ fn dev_with_free_declared_port_runs_normally() {
         ),
     )
     .unwrap();
-    let out = midas()
+    let out = dev_fixture(&dev_home)
         .args(["--no-color", "dev"])
         .current_dir(dir.path())
         .output()
@@ -1201,18 +1209,19 @@ fn dev_with_free_declared_port_runs_normally() {
 
 #[test]
 fn dev_without_config_is_usage_error() {
+    let dev_home = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
     fs::write(
         dir.path().join("midas.toml"),
         "[standard]\nversion = \"0.1.0\"\n",
     )
     .unwrap();
-    midas()
-        .args(["dev"])
+    let out = dev_fixture(&dev_home)
+        .arg("dev")
         .current_dir(dir.path())
-        .assert()
-        .failure()
-        .code(3); // no [dev] processes → usage error
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3)); // no [dev] processes → usage error
 }
 
 #[test]
@@ -1671,6 +1680,7 @@ fn flow_rebase_replaces_sync_and_keeps_the_alias() {
 #[cfg(unix)]
 #[test]
 fn dev_watch_restarts_process_on_change() {
+    let dev_home = tempfile::tempdir().unwrap();
     use std::io::Read as _;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -1683,7 +1693,7 @@ fn dev_watch_restarts_process_on_change() {
         "[standard]\nversion = \"0.3.0\"\n\n[dev]\nprocesses = [\n  { name = \"echoer\", cmd = \"cat data.txt\", watch = [\"data.txt\"] },\n]\n",
     );
 
-    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("midas"))
+    let mut child = dev_fixture(&dev_home)
         .arg("dev")
         .current_dir(dir.path())
         .stdout(std::process::Stdio::piped())
@@ -3621,6 +3631,7 @@ fn flow_open_puts_an_existing_branch_in_a_worktree_instance() {
 
 #[test]
 fn dev_in_worktree_shifts_ports_and_renders_env() {
+    let dev_home = tempfile::tempdir().unwrap();
     let (web, api) = (free_port(), free_port());
     let (echo, idle) = if cfg!(windows) {
         ("echo PORT=%PORT% API=%API_URL% SLOT=%MIDAS_SLOT%", "rem")
@@ -3635,7 +3646,7 @@ fn dev_in_worktree_shifts_ports_and_renders_env() {
     ));
     let home = tmp.path().join("home");
     let dev = |dir: &Path| {
-        midas()
+        dev_fixture(&dev_home)
             .args(["--no-color", "dev"])
             .current_dir(dir)
             .env("MIDAS_HOME", &home)
@@ -3689,6 +3700,7 @@ fn dev_in_worktree_shifts_ports_and_renders_env() {
 
 #[test]
 fn dev_rejects_unknown_env_placeholder() {
+    let dev_home = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
     write(
         dir.path(),
@@ -3697,7 +3709,7 @@ fn dev_rejects_unknown_env_placeholder() {
          processes = [{ name = \"api\", cmd = \"echo should-not-run\" }]\n\
          [dev.env]\nX = \"{prot.api}\"\n",
     );
-    let out = midas()
+    let out = dev_fixture(&dev_home)
         .args(["--no-color", "dev"])
         .current_dir(dir.path())
         .output()
@@ -3789,6 +3801,7 @@ fn proxy_routes_by_host_header() {
 #[cfg(unix)]
 #[test]
 fn dev_tears_down_children_on_sighup() {
+    let dev_home = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let pidfile = dir.path().join("child.pid");
     write(
@@ -3800,7 +3813,7 @@ fn dev_tears_down_children_on_sighup() {
             pidfile.display()
         ),
     );
-    let mut dev = std::process::Command::new(assert_cmd::cargo::cargo_bin("midas"))
+    let mut dev = dev_fixture(&dev_home)
         .args(["--no-color", "dev"])
         .current_dir(dir.path())
         .stdout(std::process::Stdio::null())

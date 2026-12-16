@@ -287,12 +287,16 @@ async fn serve(mut client: tokio::net::TcpStream) {
         return;
     }
     let routes = routes();
-    let Some(port) = host.as_deref().and_then(|h| lookup(&routes, h)) else {
+    let Some(route) = host.as_deref().and_then(|h| lookup(&routes, h)) else {
         let _ = client
             .write_all(&response(404, &not_found(host.as_deref(), &routes)))
             .await;
         return;
     };
+    let port = route.port;
+    if !route.root.as_os_str().is_empty() {
+        super::dev::preview::request(&route.root, route.pid);
+    }
     let Ok(mut upstream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else {
         let body = format!(
             "{} is registered on :{port} but nothing is listening — is its dev server still starting?\n",
@@ -338,15 +342,14 @@ fn strip_port(host: &str) -> &str {
 
 /// Exact host match, else the longest registered host the request host ends with — so
 /// `api.maps.midian.localhost` still reaches the `maps` instance.
-fn lookup(routes: &[Route], host: &str) -> Option<u16> {
+fn lookup<'a>(routes: &'a [Route], host: &str) -> Option<&'a Route> {
     if let Some(r) = routes.iter().find(|r| r.host == host) {
-        return Some(r.port);
+        return Some(r);
     }
     routes
         .iter()
         .filter(|r| host.ends_with(&format!(".{}", r.host)))
         .max_by_key(|r| r.host.len())
-        .map(|r| r.port)
 }
 
 fn response(status: u16, body: &str) -> Vec<u8> {
@@ -417,9 +420,18 @@ mod tests {
             route("midian.localhost", 5173),
             route("maps.midian.localhost", 5183),
         ];
-        assert_eq!(lookup(&routes, "midian.localhost"), Some(5173));
-        assert_eq!(lookup(&routes, "maps.midian.localhost"), Some(5183));
-        assert_eq!(lookup(&routes, "api.maps.midian.localhost"), Some(5183));
+        assert_eq!(
+            lookup(&routes, "midian.localhost").map(|r| r.port),
+            Some(5173)
+        );
+        assert_eq!(
+            lookup(&routes, "maps.midian.localhost").map(|r| r.port),
+            Some(5183)
+        );
+        assert_eq!(
+            lookup(&routes, "api.maps.midian.localhost").map(|r| r.port),
+            Some(5183)
+        );
         assert_eq!(lookup(&routes, "other.localhost"), None);
         assert_eq!(lookup(&routes, "xmidian.localhost"), None);
     }

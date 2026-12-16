@@ -56,7 +56,7 @@ One-time, one path. `midas setup` will own this end-to-end (today it's three man
   by `10 × slot`, the tunnel included; see OPS-0001). `midas dev
   db` is the tunnel-only invocation; the tunnel always comes up whichever subset you name. A held port
   (declared on the process, or a leftover listener from this project) fails and names the holder
-  unless you pass `--kill-ports`. (`app/api/package.json` still carries a
+  unless `--kill-ports` can ask a live midas preview in this project to release its declared port. (`app/api/package.json` still carries a
   `dev` script that blocks on port 3309 before `cargo run`, but `midas dev` invokes `cargo run`
   directly per `midas.toml` and does not use it.)
 - **OPS-0006 [check]** — `midas flow` **owns** the connection string. `flow start`/`flow end` write

@@ -165,7 +165,7 @@ fn dev_block(profile: Profile) -> String {
 # `watch` restarts a process when those paths change (for anything that doesn't hot-reload itself,\n\
 # i.e. cargo run — Vite/Bun reload on their own); disable per run with `midas dev --no-watch`.\n\
 # `port` is what the process listens on: a stale listener fails the run up front, naming its\n\
-# holder, instead of a mid-startup bind panic (`midas dev --kill-ports` reclaims the ports).\n\
+# holder, instead of a mid-startup bind panic (`--kill-ports` can replace a live midas preview).\n\
 [dev]\n\
 tunnel = false\n\
 processes = [\n{processes}]\n"

@@ -15,8 +15,7 @@
 //! after a killed `midas` is the usual case, and it will not have been declared if the process
 //! omitted `port`. A stale listener would otherwise surface as a mid-startup `AddrInUse` panic,
 //! or worse, a dev server silently hopping to another port while everything configured against
-//! the real one breaks. A busy port fails the run naming its holder; `--kill-ports` kills the
-//! holders and proceeds.
+//! the real one breaks. Only a live preview in this project can honor a port reclaim request.
 //!
 //! Each git worktree is its own instance (`flow::instance`): a linked worktree's slot shifts every
 //! declared port and the tunnel's, each process gets `PORT` plus the rendered `[dev] env`, and with
@@ -47,7 +46,31 @@ const COLORS: &[&str] = &["34", "36", "35", "32", "33", "31"]; // blue cyan mage
 /// format-on-save, `git checkout`) restarts once, not once per file.
 const DEBOUNCE: Duration = Duration::from_millis(300);
 
-pub fn run(ctx: &Ctx, only: Vec<String>, no_watch: bool, kill_ports: bool) -> CliResult {
+pub(super) mod preview;
+
+#[derive(clap::Args)]
+pub struct Options {
+    /// Run named processes, or use pin/unpin to control this project's live previews.
+    only: Vec<String>,
+    /// Disable watch and restart.
+    #[arg(long)]
+    no_watch: bool,
+    /// Ask this project's midas previews to release their declared ports.
+    #[arg(long)]
+    kill_ports: bool,
+    /// Exempt this preview from idle shutdown.
+    #[arg(long)]
+    pin: bool,
+    /// Stop after this much inactivity, unless pinned.
+    #[arg(long,default_value_t=1800,value_parser=clap::value_parser!(u64).range(1..))]
+    idle_seconds: u64,
+    /// Attach to a running job in this checkout. Handoff stops even pinned previews.
+    #[arg(long)]
+    job: Option<String>,
+}
+
+pub fn run(ctx: &Ctx, opts: Options) -> CliResult {
+    let only = &opts.only;
     let start = crate::manifest::resolve_root(&ctx.global).map_err(CliError::tool)?;
     let (manifest, root) = match Manifest::find(&start).map_err(CliError::tool)? {
         Some((m, r)) => (m, r),
@@ -58,6 +81,23 @@ pub fn run(ctx: &Ctx, only: Vec<String>, no_watch: bool, kill_ports: bool) -> Cl
         }
     };
 
+    if let [action] = only.as_slice() {
+        if matches!(action.as_str(), "pin" | "unpin") {
+            let pinned = action == "pin";
+            let count =
+                preview::pin(&root, pinned).map_err(|e| CliError::expected(e.to_string()))?;
+            ctx.out.data(
+                &serde_json::json!({"pinned":pinned,"previews":count}),
+                |_| {
+                    format!(
+                        "{count} preview(s) {}pinned",
+                        if pinned { "" } else { "un" }
+                    )
+                },
+            );
+            return Ok(());
+        }
+    }
     let branch = crate::proc::capture(
         "git",
         &["-C", &root.to_string_lossy(), "branch", "--show-current"],
@@ -114,7 +154,7 @@ pub fn run(ctx: &Ctx, only: Vec<String>, no_watch: bool, kill_ports: bool) -> Cl
         })?),
         None => None,
     };
-    if no_watch {
+    if opts.no_watch {
         for p in &mut procs {
             p.watch.clear();
         }
@@ -132,11 +172,14 @@ pub fn run(ctx: &Ctx, only: Vec<String>, no_watch: bool, kill_ports: bool) -> Cl
 
     // Preflight: every declared port — and leftover listeners from this project — must be
     // free before anything spawns. Fail (or, with --kill-ports, reclaim) while nothing has
-    // started yet. Project leftovers are how an undeclared `port` still gets reclaimed:
+    // started yet. The project scan still reports undeclared ports:
     // midian-style manifests list `api` without `port = 8080`, and a previous `midas`
     // that died hard leaves `target/debug/server` orphaned on 8080.
     let others = other_worktrees(&root);
-    ensure_ports_free(ctx, &procs, kill_ports, &root, &others)?;
+    ensure_ports_free(ctx, &procs, opts.kill_ports, &root, &others)?;
+    let mut preview =
+        preview::Preview::start(&root, &opts, procs.iter().filter_map(|p| p.port).collect())
+            .map_err(|e| CliError::expected(format!("{e:#}")))?;
 
     // Preflight: a JS process whose deps aren't installed dies with `vite: command not found` (127).
     // Install them once, up front, so `midas dev` works straight after `midas touch project`.
@@ -209,8 +252,19 @@ pub fn run(ctx: &Ctx, only: Vec<String>, no_watch: bool, kill_ports: bool) -> Cl
 
     for (i, p) in procs.iter().enumerate() {
         let prefix = make_prefix(&p.name, width, COLORS[i % COLORS.len()], color);
-        let mut child = spawn(p, &root, &envs[i])
-            .map_err(|e| CliError::tool(anyhow::anyhow!("spawn {:?}: {e}", p.name)))?;
+        if preview.stop_reason().is_some() || shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        let mut child = match spawn(p, &root, &envs[i]) {
+            Ok(child) => child,
+            Err(e) => {
+                group.teardown(&mut children);
+                if let Some(r) = &route {
+                    let _ = proxy::unregister(&r.host, r.pid);
+                }
+                return Err(CliError::tool(anyhow::anyhow!("spawn {:?}: {e}", p.name)));
+            }
+        };
         group.register(&child);
 
         if let Some(out) = child.stdout.take() {
@@ -249,7 +303,7 @@ pub fn run(ctx: &Ctx, only: Vec<String>, no_watch: bool, kill_ports: bool) -> Cl
         // to date before the app starts — but only when data-isolated (paired pscale branch).
         if i == 0 {
             if let Some(port) = tunnel_port {
-                if wait_for_port(port, Duration::from_secs(20), &shutdown) {
+                if wait_for_port(port, Duration::from_secs(20), &shutdown, &mut preview) {
                     if manifest.dev.migrate {
                         if isolated {
                             if let Err(e) =
@@ -299,13 +353,22 @@ pub fn run(ctx: &Ctx, only: Vec<String>, no_watch: bool, kill_ports: bool) -> Cl
 
         // Drain change events into per-process debounce deadlines.
         while let Ok(idx) = watch_rx.try_recv() {
+            preview.active();
             restart_at[idx] = Some(Instant::now() + DEBOUNCE);
         }
 
+        if let Some(reason) = preview.stop_reason() {
+            ctx.out.step(format!("stopping preview ({reason})"));
+            break;
+        }
         let mut all_done = true;
         for (idx, (name, child)) in children.iter_mut().enumerate() {
-            match child.try_wait() {
-                Ok(Some(status)) if !reported[idx] => {
+            if reported[idx] {
+                continue;
+            }
+            match crate::agent::exec::poll(child) {
+                Ok(Some(status)) => {
+                    group.unregister(child.id());
                     reported[idx] = true;
                     match status.code() {
                         Some(0) => ctx.out.info(format!("{name} exited (0)")),
@@ -313,7 +376,6 @@ pub fn run(ctx: &Ctx, only: Vec<String>, no_watch: bool, kill_ports: bool) -> Cl
                         None => ctx.out.warn(format!("{name} terminated by signal")),
                     }
                 }
-                Ok(Some(_)) => {} // already reported
                 _ => all_done = false,
             }
         }
@@ -330,8 +392,11 @@ pub fn run(ctx: &Ctx, only: Vec<String>, no_watch: bool, kill_ports: bool) -> Cl
             restart_at[idx] = None;
             let (name, child) = &mut children[idx];
             ctx.out.step(format!("{name} changed — restarting"));
-            procgroup::kill_tree(child);
-            group.unregister(child.id());
+            if !reported[idx] {
+                crate::agent::exec::kill_tree(child);
+                group.unregister(child.id());
+                reported[idx] = true;
+            }
             match spawn(&procs[idx], &root, &envs[idx]) {
                 Ok(mut next) => {
                     group.register(&next);
@@ -361,8 +426,9 @@ pub fn run(ctx: &Ctx, only: Vec<String>, no_watch: bool, kill_ports: bool) -> Cl
     if let Some(r) = &route {
         let _ = proxy::unregister(&r.host, r.pid);
     }
-    for r in readers {
-        let _ = r.join();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while readers.iter().any(|r| !r.is_finished()) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
     }
     Ok(())
 }
@@ -535,8 +601,7 @@ fn ensure_js_deps(ctx: &Ctx, procs: &[DevProcess], root: &Path) -> CliResult {
 /// listening, even if the process never declared `port`. The alternative failure modes are
 /// strictly worse: the api panics with `AddrInUse` mid-startup, and Vite silently hops to a
 /// free port while everything configured against the declared one (ORIGIN, callback URLs)
-/// keeps pointing at the stale listener. With `kill`, the holders get the TERM → grace →
-/// KILL ladder and the run proceeds once each port frees up.
+/// keeps pointing at the stale listener. Only registered supervisors can reclaim ports.
 fn ensure_ports_free(
     ctx: &Ctx,
     procs: &[DevProcess],
@@ -571,29 +636,21 @@ fn ensure_ports_free(
         for (name, port, holders) in &busy {
             msg.push_str(&format!("  :{port} ({name}) — {}\n", describe(holders)));
         }
-        msg.push_str("stop them, or rerun with `midas dev --kill-ports` to take the ports");
+        msg.push_str(
+            "stop them, or use `midas dev --kill-ports` for this project’s live midas previews",
+        );
         return Err(CliError::expected(msg));
     }
 
-    for (name, port, holders) in &busy {
-        if holders.is_empty() {
-            return Err(CliError::tool(anyhow::anyhow!(
-                ":{port} ({name}) is in use but its holder could not be identified — free it by hand"
-            )));
+    for (name, port, _) in &busy {
+        if !preview::reclaim(root, *port)? {
+            return Err(CliError::expected(format!(":{port} ({name}) is not registered to a live midas preview here, refusing to signal its holder")));
         }
-        for (pid, cmd) in holders {
-            let what = if cmd.is_empty() {
-                format!("pid {pid}")
-            } else {
-                format!("{cmd} (pid {pid})")
-            };
-            ctx.out
-                .step(format!("freeing :{port} ({name}) — killing {what}"));
-            ports::kill(*pid);
-        }
+        ctx.out
+            .step(format!("requested release of :{port} ({name})"));
         if !ports::wait_free(*port, Duration::from_secs(5)) {
-            return Err(CliError::tool(anyhow::anyhow!(
-                ":{port} ({name}) is still in use after killing its holder — free it by hand"
+            return Err(CliError::expected(format!(
+                ":{port} ({name}) is still in use, free it by hand"
             )));
         }
     }
@@ -774,11 +831,16 @@ fn make_prefix(name: &str, width: usize, color: &str, enabled: bool) -> String {
 }
 
 /// Poll until the tunnel port accepts a TCP connection (or timeout / shutdown).
-fn wait_for_port(port: u16, timeout: Duration, shutdown: &AtomicBool) -> bool {
+fn wait_for_port(
+    port: u16,
+    timeout: Duration,
+    shutdown: &AtomicBool,
+    preview: &mut preview::Preview,
+) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if shutdown.load(Ordering::SeqCst) {
-            return true;
+        if shutdown.load(Ordering::SeqCst) || preview.stop_reason().is_some() {
+            return false;
         }
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
             return true;
@@ -1230,30 +1292,6 @@ mod ports {
     extern "C" {
         fn proc_pidpath(pid: i32, buffer: *mut libc::c_char, buffersize: u32) -> i32;
     }
-
-    /// Kill one foreign pid (not a process group we own): TERM, a grace window, then KILL — the
-    /// stale holder is usually a dev server that shuts down cleanly on TERM. Windows has no TERM
-    /// equivalent a console server honors, so `taskkill /T /F` fells the holder's tree outright.
-    #[cfg(unix)]
-    pub fn kill(pid: u32) {
-        unsafe { libc::kill(pid as i32, libc::SIGTERM) };
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            // Signal 0 probes liveness: an error (ESRCH) means the process is gone.
-            if unsafe { libc::kill(pid as i32, 0) } != 0 {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
-    }
-
-    #[cfg(windows)]
-    pub fn kill(pid: u32) {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .output();
-    }
 }
 
 /// Per-platform teardown of each child and its descendants. On Unix every child leads its own
@@ -1262,34 +1300,6 @@ mod ports {
 /// kills the whole tree at once (and an abrupt exit of `midas` does too).
 mod procgroup {
     use std::process::{Child, Command};
-
-    /// Kill ONE child's whole tree and reap it — the watch-restart path (teardown handles the
-    /// everything-at-once case). Unix: signal its process group with the same TERM → grace → KILL
-    /// ladder as teardown. Windows: children share one Job (can't kill just one through it), so
-    /// `taskkill /T /F` fells this child's tree.
-    pub fn kill_tree(child: &mut Child) {
-        #[cfg(unix)]
-        {
-            let pid = child.id() as i32;
-            unsafe { libc::kill(-pid, libc::SIGTERM) };
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            while std::time::Instant::now() < deadline {
-                if matches!(child.try_wait(), Ok(Some(_))) {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            unsafe { libc::kill(-pid, libc::SIGKILL) };
-            let _ = child.wait();
-        }
-        #[cfg(windows)]
-        {
-            let _ = Command::new("taskkill")
-                .args(["/PID", &child.id().to_string(), "/T", "/F"])
-                .output();
-            let _ = child.wait();
-        }
-    }
 
     #[cfg(unix)]
     pub struct Group {
@@ -1326,7 +1336,8 @@ mod procgroup {
             while std::time::Instant::now() < deadline {
                 if children
                     .iter_mut()
-                    .all(|(_, c)| matches!(c.try_wait(), Ok(Some(_))))
+                    .filter(|(_, c)| self.pids.contains(&(c.id() as i32)))
+                    .all(|(_, c)| crate::agent::exec::exited(c).unwrap_or(false))
                 {
                     break;
                 }

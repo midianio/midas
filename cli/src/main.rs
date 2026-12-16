@@ -39,16 +39,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Run the project's dev processes concurrently (+ the pscale tunnel) — `[dev]` in midas.toml.
-    Dev {
-        /// Run only these named processes (the tunnel always runs); default: all.
-        only: Vec<String>,
-        /// Disable the watch-and-restart loop for processes that declare `watch` paths.
-        #[arg(long)]
-        no_watch: bool,
-        /// Kill leftover listeners from this project, and anything holding a declared `port`.
-        #[arg(long)]
-        kill_ports: bool,
-    },
+    Dev(cmd::dev::Options),
     /// Serve `<instance>.<project>.localhost` for every running `midas dev` (started on demand by
     /// `midas dev` when `[dev] proxy` is set).
     Proxy {
@@ -179,11 +170,7 @@ fn main() {
     crate::core::log::init(&ctx.global);
 
     let result: CliResult = (|| match cli.command {
-        Commands::Dev {
-            only,
-            no_watch,
-            kill_ports,
-        } => cmd::dev::run(&ctx, only, no_watch, kill_ports),
+        Commands::Dev(opts) => cmd::dev::run(&ctx, opts),
         Commands::Proxy { port } => cmd::proxy::run(&ctx, port),
         Commands::Flow { cmd } => {
             let start = manifest::resolve_root(&ctx.global)?;

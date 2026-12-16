@@ -46,7 +46,7 @@ agent-runnable contract is enforced once, centrally, not re-implemented per comm
 | `midas touch state\|migration\|component\|module <name>` | `--dir`, `--ui`, `--no-wire`, `--force` | stamped file paths (+ `pub mod` wiring for `module`) | 0 / 2 / 3 | **shipped** |
 | `midas touch handler\|pane …` | kind-specific | stamped file paths | 0 / 3 | next |
 | `midas touch project <name>` | `--profile`, `--dir`, `--force` | created project file list | 0 / 2 / 3 | **shipped** (incl. `rust-service` + `svelte-app` skeletons) |
-| `midas dev [names…]` | (globals only) | streamed prefixed process output | 0 / 1 / 3 | **shipped** (concurrent runner + pscale tunnel; auto-migrate when isolated; `[dev]` in midas.toml; in a linked worktree runs as that instance on shifted ports with `[dev.env]` rendered; teardown on Ctrl-C/SIGTERM/SIGHUP) |
+| `midas dev [names…]` | `--no-watch`, `--kill-ports`, `--idle-seconds N`, `--pin`, `--job ID`, [pin and unpin](#preview-lifetime) | streamed prefixed process output | 0 / 1 / 3 | **shipped** (concurrent runner + pscale tunnel; auto-migrate when isolated; `[dev]` in midas.toml; in a linked worktree runs as that instance on shifted ports with `[dev.env]` rendered; teardown on Ctrl-C/SIGTERM/SIGHUP) |
 | `midas proxy` | `--port` (default 80, or `MIDAS_PROXY_PORT`) | logs only | 0 / 1 | **shipped** (routes `<name>.<project>.localhost` to each running instance; `midas dev` starts it when `[dev] proxy` is set) |
 | `midas migrate [apply\|status]` | `--force` on apply | `{newly_applied, states[]}` | 0 / 1 / 2 / 3 | **shipped** (forward-only runner over the local tunnel; apply requires isolation unless `--force`; OPS-0008/0009) |
 | `midas agent run -p <prompt>` | `--stdin`, `--agent`, `--model`, `--effort`, `--strategy`, `--exclude`, `--second-opinion`, `--permission read-only\|workspace-write\|full`, `--no-fallback`, `--timeout`, `--allow-nested` | `{agent, model, permission, exit_code, output, attempts[], tree_changed, read_only_violation}` | 0 / 1 / 2 / 3 | **shipped** (routes across claude·codex·grok·agy on task fit + quota; permission profile enforced by each CLI's own flags; fallback only on a real rate-limit/auth signal with an unchanged work tree; process-group kill on timeout) |
@@ -219,6 +219,30 @@ observe unrelated refs, network activity or outside writes. Outside Git the coun
 directory entries and metadata up to 4,096 entries and refuses larger trees.
 Nested launches need `--allow-nested` and cannot exceed their parent’s permission or request full.
 
+## Preview lifetime
+
+`midas dev` stops after 30 idle minutes by default. Watched file changes and connections through
+the midas proxy reset the timer. Linux also samples established TCP connections on declared
+ports once per second. A long-lived WebSocket can keep a preview active. Short direct requests
+can be missed. Logs do not count. Pin a session for long builds or work without these signals.
+
+```sh
+midas dev web --idle-seconds 900
+midas dev --pin
+midas dev pin
+midas dev unpin
+midas dev --job J123
+```
+
+Run pin or unpin from another terminal in the same project to affect its live previews.
+Unpin gives a fresh idle interval. `--kill-ports` asks a matching midas supervisor here to
+release a declared port. Other listeners must be stopped by their owners.
+
+A dev session launched by a job inherits that attempt. To attach one manually, use `--job`
+while the job is running in the same checkout. A handoff stops all attached sessions, even
+pinned ones. Independent sessions continue. The foreground supervisors watch private files
+under `$XDG_STATE_HOME/midas/previews/` and only tear down their own child groups.
+
 ## Durable local jobs
 
 Start from a clean Git worktree. Save a JSON brief outside the checkout, for example in
@@ -329,6 +353,7 @@ return the manifest. The following fields describe the latest attempt.
 | `id`, `brief`, `repository`, `worktree`, `branch` | Local ID, resolved brief and checkout identity |
 | `base_sha`, `policy_sha`, `result_tree`, `patch_sha256` | Starting commit, policy commit and nullable snapshot IDs |
 | `agent`, `model`, `permission`, `contributors`, `attempt`, `duration_ms` | Selected provider, optional model, permissions, providers used, attempt number and elapsed time |
+| `limits`, `units` | Requested memory budgets in bytes and attempted scope names and ownership labels |
 | `status`, `reason`, `answer`, `review` | Current state, detail, bounded answer and optional reviewer report |
 | `changed_paths`, `scope_drift`, `checks` | Path lists and ordered `{command, exit_code, duration_ms}` results |
 | `outcome` | Null until the single human decision, then `{revision, accepted, reason}` |

@@ -256,7 +256,7 @@ pub struct ProcessRunner {
 // Keep the leader unreaped until the last group signal. Its PID cannot be recycled
 // between observing exit and cleaning up background descendants.
 #[cfg(unix)]
-fn exited(child: &std::process::Child) -> std::io::Result<bool> {
+pub(crate) fn exited(child: &std::process::Child) -> std::io::Result<bool> {
     unsafe {
         let mut info = std::mem::zeroed::<libc::siginfo_t>();
         if libc::waitid(
@@ -278,7 +278,9 @@ fn exited(child: &std::process::Child) -> std::io::Result<bool> {
 }
 
 #[cfg(unix)]
-fn poll(child: &mut std::process::Child) -> std::io::Result<Option<std::process::ExitStatus>> {
+pub(crate) fn poll(
+    child: &mut std::process::Child,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
     if !exited(child)? {
         return Ok(None);
     }
@@ -287,14 +289,16 @@ fn poll(child: &mut std::process::Child) -> std::io::Result<Option<std::process:
 }
 
 #[cfg(windows)]
-fn poll(child: &mut std::process::Child) -> std::io::Result<Option<std::process::ExitStatus>> {
+pub(crate) fn poll(
+    child: &mut std::process::Child,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
     child.try_wait()
 }
 
 /// Kill the child's whole process tree and reap it. Unix: the child leads its own process group —
 /// TERM the group, give it a grace window, then KILL whatever is left (grandchildren included).
 /// Windows: `taskkill /T /F` fells the tree.
-fn kill_tree(child: &mut std::process::Child) {
+pub(crate) fn kill_tree(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         let pgid = child.id() as i32;

@@ -13,7 +13,7 @@ Everything it does moves into midas, and the bugs a four-model review verified g
 way in. This plan also takes in the midas-native job, task, and context design from the Astra
 review.
 
-Phases 1 to 3 are built (`midas agent` and `midas job`). Phases 4 to 7 are planned here.
+Phases 1 to 4 are built. Phases 5 to 7 are planned here.
 
 ## What midas owns after this
 
@@ -22,7 +22,7 @@ Phases 1 to 3 are built (`midas agent` and `midas job`). Phases 4 to 7 are plann
 | Routing and one-shot runs | `midas agent run · explain · status · config check` | 1, built |
 | Read-only councils and reviews | `midas agent council`, `midas agent review` | 2, built |
 | Durable jobs | `midas job start · status · logs · report · resume · cancel · accept` | 3, built |
-| Resources | jobs as systemd user units in `midas.slice`; heavy-step queue; idle previews | 4 |
+| Resources | jobs as systemd user units in `midas.slice`; heavy-step queue; idle previews | 4, built |
 | Subscription budget | `midas budget`, `midas job queue` (backfill) | 5 |
 | Tasks and claims | `midas task add · ready · claim · show · close` | 6 |
 | Context and learning | `midas context`, `midas stats` | 7 |
@@ -97,7 +97,7 @@ slice_memory_max = "12G"
 
 The file is looked up at the project root, then the primary checkout (ignored files do not follow
 you into a linked worktree), then `~/.config/midas/midas.local.toml`. The first one found is used
-whole; files are not merged.
+whole. Jobs skip linked-worktree local files and consult the primary checkout and XDG config only.
 
 **Auto-detection.** midas detects the CLIs on `PATH`, the usage files, and RAM. With no local file
 it warns and uses safe defaults: every installed CLI enabled, each CLI's own default
@@ -303,7 +303,7 @@ examples and recovery steps. All seven commands support `--json`.
   exports in SQL-backed listings. Stop output pumps at the drain deadline so late bytes cannot
   cross transcript sections.
 
-### Phase 4: resources only for active work
+### Phase 4: resources only for active work (built)
 
 - Each job is a transient systemd user unit in `midas.slice` with `MemoryHigh` and `MemoryMax`,
   plus a slice-wide cap. Limits are memory budgets, not job counts, so parallel jobs are fine.
@@ -331,6 +331,21 @@ examples and recovery steps. All seven commands support `--json`.
   The OS releases it on exit. Poll every 75 ms for cancellation, recheck the tree on admission,
   and start command timeouts only then. No FIFO guarantee or resident queue process. The shared
   flow lock protects registration so unrelated branches can start concurrently.
+- Use a 30-minute monotonic preview timeout so a break is harmless but an abandoned session
+  frees its resources. Count watch events, matched proxy connections and, on Linux, established
+  connections on declared ports sampled once per second. Ignore noisy logs. Override with
+  `midas dev --idle-seconds N`, start pinned with `--pin`, or use `midas dev pin` and
+  `midas dev unpin` for the current project's live sessions. Unpin resets the timer.
+- Store private per-session labels and live locks under `previews/` in the state directory.
+  Inherit job ID and attempt from job commands or use `midas dev --job ID` in that checkout.
+  A shared lease and stop marker let handoff wait up to five seconds for the attached
+  supervisors, including pinned ones. Leave independent sessions alone. Unix inherited
+  supervisors move out of the launching process group to reap their own children. Loss of the
+  job owner also stops previews. Recheck the tree after shutdown because an exit hook may
+  have changed it. No daemon, PID recovery or separate GC command is needed.
+- `--kill-ports` now asks a live matching preview to release its declared port. A port, cwd or
+  executable alone cannot prove ownership. Refuse unregistered listeners. Keep process leaders
+  unreaped through the final Unix group signal and forget them immediately after reaping.
 
 ### Phase 5: subscription budget
 

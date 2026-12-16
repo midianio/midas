@@ -16,7 +16,7 @@ pub(super) struct Store {
     rt: Runtime,
 }
 
-pub(super) fn private_dir(path: &Path) -> Result<()> {
+pub(in crate::cmd) fn private_dir(path: &Path) -> Result<()> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -32,7 +32,7 @@ pub(super) fn private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn state_root(env: &Env) -> Result<PathBuf> {
+pub(in crate::cmd) fn state_root(env: &Env) -> Result<PathBuf> {
     let root = env
         .state_home()
         .context("set XDG_STATE_HOME or HOME for job storage")?
@@ -51,7 +51,7 @@ pub(super) fn state_root(env: &Env) -> Result<PathBuf> {
     Ok(existing.canonicalize()?.join(root.strip_prefix(existing)?))
 }
 
-pub(super) fn owner(dir: &Path) -> Result<Option<File>> {
+pub(in crate::cmd) fn owner(dir: &Path) -> Result<Option<File>> {
     ensure!(dir.symlink_metadata()?.is_dir(), "invalid job directory");
     let file = File::options()
         .create(true)
@@ -164,6 +164,10 @@ impl Store {
             // The old owner may have finished while we acquired the lock.
             let mut job = self.load(id)?;
             if job.status == Status::Running {
+                let attempt = dir.join(format!("attempt-{}", job.attempt));
+                if attempt.is_dir() {
+                    super::stop_previews(&attempt)?;
+                }
                 for (i, unit) in job.units.iter().enumerate() {
                     unit.stop(&job.id, job.attempt, i)?;
                 }

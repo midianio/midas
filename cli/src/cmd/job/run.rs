@@ -366,6 +366,20 @@ fn launch(
         drop(done);
         result
     });
+    let cleanup = super::stop_previews(&run.attempt);
+    if let Err(e) = &cleanup {
+        ctx.out
+            .warn(format!("preview teardown still pending: {e:#}"));
+    }
+    let result = result.and_then(|outcome| {
+        if outcome.0 == Status::ReadyForReview {
+            cleanup.context("preview teardown still pending")?;
+            // A preview shutdown hook could have written to the checkout.
+            workspace::check_local(job)?;
+            workspace::unchanged(job, &run.attempt)?;
+        }
+        Ok(outcome)
+    });
     let (status, reason) = result.unwrap_or_else(|e| (Status::Failed, format!("{e:#}")));
     job.duration_ms = started.elapsed().as_millis() as u64;
     (job.status, job.reason) = final_status(

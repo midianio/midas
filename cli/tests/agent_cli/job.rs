@@ -1064,3 +1064,194 @@ fn cancel_during_verification_or_review_stops_only_owned_scopes() {
         });
     }
 }
+
+fn dev_command(s: &Sandbox, root: &Path) -> std::process::Command {
+    let mut c = std::process::Command::new(assert_cmd::cargo::cargo_bin("midas"));
+    c.env_clear()
+        .current_dir(root)
+        .env("PATH", format!("{}:/usr/bin:/bin", s.bin.display()))
+        .env("HOME", &s.home)
+        .env("XDG_STATE_HOME", s.home.join("state"))
+        .env("XDG_CONFIG_HOME", s.home.join("config"))
+        .env("TMPDIR", &s.home)
+        .env("GIT_CEILING_DIRECTORIES", s._keep.path())
+        .args(["--no-color", "dev"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    c
+}
+
+fn wait_for_file(path: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    while !path.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "missing {}",
+            path.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn preview_pin_and_unpin_control_live_sessions_and_logs_do_not_defeat_idle() {
+    let s = fixture(
+        r#"
+[dev]
+processes=[{name="fake",cmd="touch $HOME/started; for i in $(seq 1 60); do echo noise; sleep 0.1; done"}]
+"#,
+    );
+    let dev = || dev_command(&s, &s.project);
+    assert_eq!(dev().arg("pin").output().unwrap().status.code(), Some(2));
+    let mut child = dev().args(["--idle-seconds", "1"]).spawn().unwrap();
+    wait_for_file(&s.home.join("started"));
+    let pin = dev().args(["pin", "--json"]).output().unwrap();
+    assert!(pin.status.success(), "{pin:?}");
+    assert_eq!(json(&pin)["pinned"], true);
+    std::thread::sleep(std::time::Duration::from_millis(1350));
+    assert!(child.try_wait().unwrap().is_none());
+    let unpin = dev().args(["unpin", "--json"]).output().unwrap();
+    assert_eq!(json(&unpin)["pinned"], false);
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stderr).contains("idle timeout"),
+        "{out:?}"
+    );
+    assert_eq!(dev().arg("unpin").output().unwrap().status.code(), Some(2));
+}
+
+#[test]
+fn job_handoff_stops_attached_pinned_previews_only() {
+    for status in ["ready-for-review", "failed", "cancelled"] {
+        let s = fixture(&format!(
+            r#"{VERIFY}
+[dev]
+processes=[{{name="fake",cmd="touch $HOME/preview; sleep 10"}}]
+"#
+        ));
+        s.fake(
+            "claude",
+            &format!(
+                r#"
+mkdir src; touch src/result; touch "$HOME/waiting"
+for i in $(seq 1 200); do
+  if test -e "$HOME/release"; then exit {}; fi
+  sleep 0.05
+done
+exit 9"#,
+                if status == "failed" { 1 } else { 0 }
+            ),
+        );
+        std::thread::scope(|scope| {
+            let job = scope.spawn(|| start(&s, if status == "ready-for-review" { 0 } else { 2 }));
+            wait_for_file(&s.home.join("waiting"));
+            let jobs = result(&s, &["status"], 0);
+            let id = jobs[0]["id"].as_str().unwrap();
+            let wt = checkout(&jobs[0]);
+            assert!(!dev_command(&s, &s.project)
+                .args(["--job", id])
+                .output()
+                .unwrap()
+                .status
+                .success());
+            let attached = dev_command(&s, &wt)
+                .args(["--job", id, "--pin"])
+                .spawn()
+                .unwrap();
+            wait_for_file(&s.home.join("preview"));
+            let mut separate = if status == "ready-for-review" {
+                fs::remove_file(s.home.join("preview")).unwrap();
+                let child = dev_command(&s, &wt)
+                    .args(["--idle-seconds", "2"])
+                    .spawn()
+                    .unwrap();
+                wait_for_file(&s.home.join("preview"));
+                Some(child)
+            } else {
+                None
+            };
+            if status == "cancelled" {
+                result(&s, &["cancel", id], 0);
+            } else {
+                write(&s.home, "release", "");
+            }
+            assert_eq!(job.join().unwrap()["status"], status);
+            let out = attached.wait_with_output().unwrap();
+            assert!(
+                out.status.success()
+                    && String::from_utf8_lossy(&out.stderr).contains("job handoff"),
+                "{out:?}"
+            );
+            if let Some(mut child) = separate.take() {
+                assert!(child.try_wait().unwrap().is_none());
+                let out = child.wait_with_output().unwrap();
+                assert!(String::from_utf8_lossy(&out.stderr).contains("idle timeout"));
+            }
+            assert!(!dev_command(&s, &wt)
+                .args(["--job", id])
+                .output()
+                .unwrap()
+                .status
+                .success());
+        });
+    }
+}
+
+#[test]
+fn background_dev_inherits_the_attempt_and_survives_agent_group_cleanup_until_handoff() {
+    let s = fixture(&format!(
+        r#"{VERIFY}
+[dev]
+processes=[{{name="fake",cmd="touch $HOME/preview; sleep 8"}}]
+"#
+    ));
+    let bin = assert_cmd::cargo::cargo_bin("midas");
+    s.fake(
+        "claude",
+        &format!(
+            r#"
+mkdir src; touch src/result
+'{}' dev --pin >"$HOME/dev.log" 2>&1 &
+for i in $(seq 1 120); do
+  test -e "$HOME/preview" && exit 0
+  sleep 0.05
+done
+exit 8"#,
+            bin.display()
+        ),
+    );
+    let v = start(&s, 0);
+    assert_eq!(v["status"], "ready-for-review");
+    let log = fs::read_to_string(s.home.join("dev.log")).unwrap();
+    assert!(log.contains("job handoff"), "{log}");
+}
+
+#[test]
+fn preview_exit_hooks_cannot_change_a_verified_result() {
+    let s = fixture(&format!(
+        r#"{VERIFY}
+[dev]
+processes=[{{name="fake",cmd="trap 'echo changed >>src/result; exit 0' TERM; touch $HOME/preview; sleep 7"}}]
+"#
+    ));
+    let bin = assert_cmd::cargo::cargo_bin("midas");
+    s.fake(
+        "claude",
+        &format!(
+            r#"
+mkdir src; touch src/result
+'{}' dev --pin >"$HOME/dev.log" 2>&1 &
+for i in $(seq 1 120); do
+  test -e "$HOME/preview" && exit 0
+  sleep 0.05
+done
+exit 8"#,
+            bin.display()
+        ),
+    );
+    let v = start(&s, 2);
+    assert!(v["reason"]
+        .as_str()
+        .unwrap()
+        .contains("changed since the checkpoint"));
+}
