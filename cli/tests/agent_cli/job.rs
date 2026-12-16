@@ -11,6 +11,12 @@ commands=["echo custom"]
 
 fn fixture(policy: &str) -> Sandbox {
     let s = Sandbox::new();
+    write(
+        &s.home,
+        "meminfo",
+        "MemTotal: 20000000 kB\nMemAvailable: 12000000 kB",
+    );
+    write(&s.home, "loadavg", "0.01 0.02 0.04");
     for tool in ["systemctl", "systemd-run"] {
         executable(&s, tool, "exit 1");
     }
@@ -52,7 +58,8 @@ fn fixture(policy: &str) -> Sandbox {
 
 fn cmd(s: &Sandbox) -> Command {
     let mut c = s.midas();
-    c.env("XDG_STATE_HOME", s.home.join("state"))
+    c.env("MIDAS_TEST_PROC_ROOT", &s.home)
+        .env("XDG_STATE_HOME", s.home.join("state"))
         .env("XDG_CONFIG_HOME", s.home.join("config"))
         .env("GIT_ALLOW_PROTOCOL", "file")
         .args(["job", "--json"]);
@@ -2288,4 +2295,121 @@ esac
             .unwrap();
     assert_eq!(reg["instances"][0]["branch"], "feat/fast");
     assert_eq!(reg["instances"][1]["branch"], "feat/slow");
+}
+
+fn state_sql(s: &Sandbox, sql: &str) {
+    use sqlx::Connection;
+    let path = s.home.join("state/midas/state.sqlite3");
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut db = sqlx::SqliteConnection::connect_with(
+                &sqlx::sqlite::SqliteConnectOptions::new().filename(path),
+            )
+            .await
+            .unwrap();
+            sqlx::raw_sql(sql).execute(&mut db).await.unwrap();
+        });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn queue_reports_corruption_removed_profiles_and_dirty_checkouts_before_next_launch() {
+    let s = fixture(VERIFY);
+    usage_snapshot(&s, "codex", 1800, 0.25);
+    for goal in ["bad", "removed", "dirty", "works"] {
+        let mut args = vec!["queue", "add", "SWA-1", "--goal", goal, "-a", "codex"];
+        if goal == "removed" {
+            args.extend(["--verify", "custom"]);
+        }
+        if goal == "works" {
+            args.extend(["--branch", "feat/good"]);
+        }
+        result(&s, &args, 0);
+    }
+    state_sql(&s, "UPDATE backfill SET document='bad' WHERE id=1");
+    let list = result(&s, &["queue", "list"], 0);
+    assert!(list[0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("invalid queue document"));
+    assert_eq!(list[3]["brief"]["goal"], "works");
+    write(
+        &s.project,
+        "midas.toml",
+        "[flow]\ntrunk='main'\n[agents.verify.default]\ncommands=['true']\n",
+    );
+    git(&s.project, &["commit", "-qam", "drop custom"], None);
+    write(&s.project, "dirty", "untracked");
+    let job = result(&s, &["queue", "run-due"], 0);
+    assert_eq!(job["queue_id"], 4, "{job}");
+    for (i, reason) in ["invalid queue document", "verification profile", "dirty"]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(job["skipped"][i]["id"], i + 1);
+        assert!(job["skipped"][i]["reason"]
+            .as_str()
+            .unwrap()
+            .contains(reason));
+    }
+    assert_eq!(
+        result(&s, &["queue", "list"], 0).as_array().unwrap().len(),
+        3
+    );
+    assert_eq!(s.log().lines().count(), 1);
+}
+
+#[cfg(all(target_os = "linux", debug_assertions))]
+#[test]
+fn rising_load_at_admission_defers_before_allocating_any_checkout_or_job() {
+    let s = fixture("");
+    usage_snapshot(&s, "codex", 1800, 0.25);
+    result(
+        &s,
+        &[
+            "queue",
+            "add",
+            "SWA-1",
+            "--goal",
+            "later",
+            "-a",
+            "codex",
+            "--branch",
+            "feat/defer",
+        ],
+        0,
+    );
+    // The branch is resolved after the initial idle probe and before locked admission.
+    executable(
+        &s,
+        "git",
+        r#"case "$*" in
+    *check-ref-format*) echo 999999 > "$HOME/loadavg";;
+esac
+PATH="${PATH#*:}" exec git "$@""#,
+    );
+    let v = result(&s, &["queue", "run-due"], 0);
+    assert_eq!(v["ran"], false);
+    assert!(v["skipped"][0]["reason"].as_str().unwrap().contains("CPU"));
+    assert!(!s.project.join(".git/refs/heads/feat/defer").exists());
+    assert!(!s.project.join(".git/midas-instances.json").exists());
+    assert!(!s._keep.path().join("project-feat-defer").exists());
+    assert_eq!(
+        fs::read_dir(s.home.join("state/midas/jobs"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert_eq!(
+        result(&s, &["queue", "list"], 0).as_array().unwrap().len(),
+        1
+    );
+    write(&s.home, "meminfo", "MemAvailable: 0 kB");
+    assert!(result(&s, &["queue", "run-due"], 0)["reason"]
+        .as_str()
+        .unwrap()
+        .contains("memory"));
 }

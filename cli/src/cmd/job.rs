@@ -113,6 +113,8 @@ struct Job {
     #[serde(default)]
     usage: Vec<CallUsage>,
     queue_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    skipped: Vec<queue::Skip>,
     id: String,
     brief: Brief,
     worktree: PathBuf,

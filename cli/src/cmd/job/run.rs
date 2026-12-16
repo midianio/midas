@@ -217,7 +217,7 @@ pub(super) fn begin(
     store: &mut Store,
     prep: Prepared,
     selection: Selection,
-    queue_id: Option<i64>,
+    dispatch: Option<super::queue::Dispatch>,
 ) -> CliResult {
     let Prepared {
         brief,
@@ -262,7 +262,8 @@ pub(super) fn begin(
 
     let mut job = Job {
         usage: vec![],
-        queue_id,
+        queue_id: dispatch.as_ref().map(|d| d.id),
+        skipped: vec![],
         id,
         brief,
         worktree,
@@ -298,7 +299,11 @@ pub(super) fn begin(
     let dir = store.dir(&job);
     store::private_dir(&dir)?;
     let _owner = store::owner(&dir)?.ok_or_else(|| CliError::expected("job already running"))?;
-    launch(ctx, env, store, &mut job, &settings, preflight)
+    let admission = dispatch.map(|d| {
+        job.skipped = d.skipped;
+        d.admission
+    });
+    launch(ctx, env, store, &mut job, &settings, preflight, admission)
 }
 
 fn lock(state: &Path, path: &Path) -> Result<File, CliError> {
@@ -359,6 +364,7 @@ fn launch(
     job: &mut Job,
     settings: &Settings,
     preflight: Option<(Status, String)>,
+    admission: Option<File>,
 ) -> CliResult {
     let dir = store.dir(job);
     let attempt = dir.join(format!("attempt-{}", job.attempt));
@@ -372,14 +378,12 @@ fn launch(
         "\n--- {} attempt {} · {} ---",
         job.id, job.attempt, job.agent
     )?;
-    let admission = store.admission()?;
-    let preflight = if job.queue_id.is_some() && job.attempt == 1 {
-        if let Some(reason) = super::queue::defer(store, settings, job.agent, job.model.as_deref())?
-        {
-            return super::queue::skipped(ctx, reason);
-        }
-        None
-    } else if preflight.is_none() {
+    let queued = admission.is_some();
+    let admission = match admission {
+        Some(lock) => lock,
+        None => store.admission()?,
+    };
+    let preflight = if !queued && preflight.is_none() {
         super::budget::check(ctx, store, settings, job.agent, job.model.as_deref())?
     } else {
         preflight
@@ -901,7 +905,7 @@ pub(super) fn resume(
     job.result_tree = None;
     job.patch_sha256 = None;
     job.patch_file = None;
-    launch(ctx, env, store, &mut job, &settings, preflight)
+    launch(ctx, env, store, &mut job, &settings, preflight, None)
 }
 
 #[cfg(test)]

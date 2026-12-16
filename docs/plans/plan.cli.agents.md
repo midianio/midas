@@ -454,6 +454,14 @@ examples and recovery steps. All seven commands support `--json`.
   query across attempts to avoid a gap or duplicate count during completion. Undated snapshots
   cannot reconcile past calls and retain the foreground warning.
 
+- Review #2 and #11. Preserve invalid entries for inspection and removal. Return IDs and
+  reasons for skipped items and continue only while the failed item's row still exists. Its
+  deletion proves publication even if exporting the new job subsequently fails.
+- Review #7 and #9. Recheck idleness and due windows under admission before checkout allocation,
+  holding the lock through publication to avoid debris on deferral. Require one-minute Linux load
+  below 75% of available CPUs as a cheap indication of spare capacity. Defer on unknown load.
+  Debug builds can read fixture proc files so tests are independent of host pressure.
+
 ### Phase 6: tasks and claims
 
 - `midas task ready --json`: open tasks with no unresolved blocker and no live claim.

@@ -39,6 +39,44 @@ struct Entry {
     item: Item,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Skip {
+    id: i64,
+    reason: String,
+}
+
+pub(super) struct Dispatch {
+    pub id: i64,
+    pub admission: std::fs::File,
+    pub skipped: Vec<Skip>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Record {
+    Pending(Entry),
+    Invalid(Skip),
+}
+
+impl Record {
+    fn decode((id, doc): (i64, String)) -> Self {
+        match serde_json::from_str(&doc) {
+            Ok(item) => Self::Pending(Entry { id, item }),
+            Err(e) => Self::Invalid(Skip {
+                id,
+                reason: format!("invalid queue document: {e}"),
+            }),
+        }
+    }
+
+    fn line(&self) -> String {
+        match self {
+            Self::Pending(entry) => entry.line(),
+            Self::Invalid(skip) => format!("{} · {}", skip.id, skip.reason),
+        }
+    }
+}
+
 impl Entry {
     fn line(&self) -> String {
         format!(
@@ -96,16 +134,7 @@ pub(super) fn run(ctx: &Ctx, env: &Env, root: PathBuf, cmd: Command) -> CliResul
             });
         }
         Command::List | Command::RunDue => {
-            let entries = store
-                .queued(key)?
-                .into_iter()
-                .map(|(id, doc)| {
-                    Ok(Entry {
-                        id,
-                        item: serde_json::from_str(&doc)?,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let entries: Vec<_> = store.queued(key)?.into_iter().map(Record::decode).collect();
             if matches!(cmd, Command::List) {
                 ctx.out.data(&entries, |_| {
                     if entries.is_empty() {
@@ -113,7 +142,7 @@ pub(super) fn run(ctx: &Ctx, env: &Env, root: PathBuf, cmd: Command) -> CliResul
                     } else {
                         entries
                             .iter()
-                            .map(Entry::line)
+                            .map(Record::line)
                             .collect::<Vec<_>>()
                             .join("\n")
                     }
@@ -126,11 +155,11 @@ pub(super) fn run(ctx: &Ctx, env: &Env, root: PathBuf, cmd: Command) -> CliResul
     Ok(())
 }
 
-pub(super) fn skipped(ctx: &Ctx, reason: &str) -> CliResult {
-    ctx.out
-        .data(&serde_json::json!({"ran":false,"reason":reason}), |_| {
-            format!("Deferred · {reason}")
-        });
+fn deferred(ctx: &Ctx, reason: &str, skipped: &[Skip]) -> CliResult {
+    ctx.out.data(
+        &serde_json::json!({"ran":false,"reason":reason,"skipped":skipped}),
+        |_| format!("Deferred · {reason}"),
+    );
     Ok(())
 }
 
@@ -147,17 +176,35 @@ fn memory_ok(meminfo: &str) -> bool {
     matches!((kb("MemAvailable:"),kb("MemTotal:")), (Some(free),Some(total)) if total>0 && free>= (2*1024*1024).max(total/5))
 }
 
+fn cpu_ok(loadavg: &str, cpus: usize) -> bool {
+    loadavg
+        .split_whitespace()
+        .next()
+        .and_then(|n| n.parse::<f64>().ok())
+        .is_some_and(|load| load >= 0.0 && load < cpus as f64 * 0.75)
+}
+
 fn busy(store: &mut Store) -> Result<Option<&'static str>> {
     if store.active()? {
         return Ok(Some("another midas job is active"));
     }
-    if !std::fs::read_to_string("/proc/meminfo").is_ok_and(|s| memory_ok(&s)) {
+    let mut proc = PathBuf::from("/proc");
+    if cfg!(debug_assertions) {
+        if let Some(root) = std::env::var_os("MIDAS_TEST_PROC_ROOT") {
+            proc = root.into();
+        }
+    }
+    if !std::fs::read_to_string(proc.join("meminfo")).is_ok_and(|s| memory_ok(&s)) {
         return Ok(Some("insufficient or unknown memory headroom"));
+    }
+    let cpus = std::thread::available_parallelism().map_or(0, usize::from);
+    if !std::fs::read_to_string(proc.join("loadavg")).is_ok_and(|s| cpu_ok(&s, cpus)) {
+        return Ok(Some("high or unknown CPU load"));
     }
     Ok(None)
 }
 
-pub(super) fn defer(
+fn defer(
     store: &mut Store,
     settings: &Settings,
     agent: AgentId,
@@ -191,72 +238,116 @@ pub(super) fn review_fits(
     ))
 }
 
-fn run_due(ctx: &Ctx, env: &Env, store: &mut Store, entries: Vec<Entry>) -> CliResult {
+fn run_due(ctx: &Ctx, env: &Env, store: &mut Store, entries: Vec<Record>) -> CliResult {
     if entries.is_empty() {
-        return skipped(ctx, "queue empty");
+        return deferred(ctx, "queue empty", &[]);
     }
     let dir = store.root.join("backfill");
     store::private_dir(&dir)?;
     let Some(_runner) = store::owner(&dir)? else {
-        return skipped(ctx, "another queue runner is active");
+        return deferred(ctx, "another queue runner is active", &[]);
     };
     {
         let _guard = store.admission()?;
         if let Some(reason) = busy(store)? {
-            return skipped(ctx, reason);
+            return deferred(ctx, reason, &[]);
         }
     }
-    for Entry { id, item } in entries {
-        if item.permission == Permission::Full {
-            return Err(CliError::usage(
-                "queued work cannot request full permissions",
-            ));
-        }
-        let prep = jobs::prepare(ctx, env, &store.root, item.brief, Some(item.permission))?;
-        let now = quota::now_epoch();
-        let settings = &prep.settings;
-        let routing = &settings.shared.config.routing;
-        let ranked = route::rank(
-            &agent::candidates(settings, now),
-            &route::Request {
-                permission: item.permission,
-                classification: classify(&prep.brief.goal, ""),
-                strategy: settings.strategy(),
-                soft_limit: routing.soft_limit,
-                hard_limit: routing.hard_limit,
-                forced: item.agent,
-                model_override: None,
-                excluded: agent::exclusions(ctx, env, &[], false, item.agent, false),
-                now,
-            },
-        );
-        for score in ranked
-            .into_iter()
-            .filter(|s| s.eligible && item.agent.is_none_or(|a| a == s.agent))
-        {
-            if Plan::read(settings, score.agent, None, now)?.backfill(
-                score.model.as_deref(),
-                now,
-                store.last_call(score.agent)?,
-                true,
-            ) {
-                return jobs::begin(
-                    ctx,
-                    env,
-                    store,
-                    prep,
-                    (score.agent, score.model, None),
-                    Some(id),
-                );
+    let mut skipped = vec![];
+    for record in entries {
+        let skip = match record {
+            Record::Invalid(skip) => skip,
+            Record::Pending(entry) => {
+                let id = entry.id;
+                match dispatch(ctx, env, store, entry, &skipped) {
+                    Ok(()) => return Ok(()),
+                    // The start transaction consumes the item. Even an export error
+                    // after commit must stop this tick, never launch a second job.
+                    Err(error) if store.pending(id)? => Skip {
+                        id,
+                        reason: error.to_string(),
+                    },
+                    Err(error) => return Err(error),
+                }
             }
+        };
+        ctx.out
+            .warn(format!("Skipping queue item {} · {}", skip.id, skip.reason));
+        skipped.push(skip);
+    }
+    deferred(ctx, "no runnable item with fresh spare allowance", &skipped)
+}
+
+fn dispatch(ctx: &Ctx, env: &Env, store: &mut Store, entry: Entry, skipped: &[Skip]) -> CliResult {
+    let Entry { id, item } = entry;
+    if item.permission == Permission::Full {
+        return Err(CliError::usage(
+            "queued work cannot request full permissions",
+        ));
+    }
+    let prep = jobs::prepare(ctx, env, &store.root, item.brief, Some(item.permission))?;
+    let now = quota::now_epoch();
+    let settings = &prep.settings;
+    let routing = &settings.shared.config.routing;
+    let ranked = route::rank(
+        &agent::candidates(settings, now),
+        &route::Request {
+            permission: item.permission,
+            classification: classify(&prep.brief.goal, ""),
+            strategy: settings.strategy(),
+            soft_limit: routing.soft_limit,
+            hard_limit: routing.hard_limit,
+            forced: item.agent,
+            model_override: None,
+            excluded: agent::exclusions(ctx, env, &[], false, item.agent, false),
+            now,
+        },
+    );
+    for score in ranked
+        .into_iter()
+        .filter(|s| s.eligible && item.agent.is_none_or(|a| a == s.agent))
+    {
+        if Plan::read(settings, score.agent, None, now)?.backfill(
+            score.model.as_deref(),
+            now,
+            store.last_call(score.agent)?,
+            true,
+        ) {
+            let admission = store.admission()?;
+            if let Some(reason) = defer(store, settings, score.agent, score.model.as_deref())? {
+                return Err(CliError::expected(reason));
+            }
+            return jobs::begin(
+                ctx,
+                env,
+                store,
+                prep,
+                (score.agent, score.model, None),
+                Some(Dispatch {
+                    id,
+                    admission,
+                    skipped: skipped.to_vec(),
+                }),
+            );
         }
     }
-    skipped(ctx, "no eligible reset window with fresh spare allowance")
+    Err(CliError::expected(
+        "no eligible reset window with fresh spare allowance",
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cpu_load_must_be_known_and_leave_headroom() {
+        for load in ["", "NaN", "-1", "3.0", "12.0 0.0"] {
+            assert!(!cpu_ok(load, 4));
+        }
+        assert!(cpu_ok("2.99 3.5 2.5", 4));
+        assert!(!cpu_ok("0", 0));
+    }
+
     #[test]
     fn idle_requires_both_absolute_and_relative_available_memory() {
         assert!(!memory_ok(""));

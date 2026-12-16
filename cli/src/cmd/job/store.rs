@@ -137,6 +137,14 @@ impl Store {
         )?)
     }
 
+    pub fn pending(&mut self, id: i64) -> Result<bool> {
+        Ok(self.rt.block_on(
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM backfill WHERE id=?)")
+                .bind(id)
+                .fetch_one(&mut self.db),
+        )?)
+    }
+
     pub fn remove(&mut self, project: &str, id: i64) -> Result<bool> {
         Ok(self
             .rt

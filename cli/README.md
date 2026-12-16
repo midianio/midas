@@ -182,7 +182,8 @@ Add returns one entry with `id`, `brief`, `permission` and nullable `agent`. Rem
 Run-due selects at most one eligible item per invocation, oldest first. It requires all of the following.
 
 - No running midas job and at least 2 GiB and 20% of total RAM available according to Linux
-  `MemAvailable`. Unknown memory defers the run.
+  `MemAvailable`. One-minute load must be below 0.75 times the available CPU count. Unknown
+  memory or load defers the run.
 - Fresh, complete, ready limits fetched after the provider's last finished job. All longest applicable windows and any of unknown duration
   must reset within six hours with at least 30% unused. An unknown model cannot
   qualify on a model-only window.
@@ -190,7 +191,10 @@ Run-due selects at most one eligible item per invocation, oldest first. It requi
   covers the estimate plus a five-point margin. Independent reviewers need the same fresh
   headroom, even when their own reset is later.
 
-Deferral exits 0 with `{ran: false, reason}`. A launch returns the ordinary job manifest with
+Unreadable entries appear in the list as `{id, reason}`. Dispatch skips invalid or currently
+unrunnable items and leaves them pending. Both deferrals and launched jobs report any such
+entries in `skipped` as an array of `{id, reason}`.
+Deferral exits 0 with `{ran: false, reason, skipped}`. A launch returns the ordinary job manifest with
 `queue_id` and uses ordinary job exit codes. The item leaves the queue atomically when its job
 starts. Budget, admission and queue checks also recover abandoned job owners after a crash.
 Inspect the handoff before an explicit foreground resume.
