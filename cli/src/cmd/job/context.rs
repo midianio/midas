@@ -7,7 +7,7 @@ use crate::flow::instance::Repo;
 use crate::{manifest::Manifest, registry::Registry};
 use anyhow::{Context, Result};
 use serde::Serialize;
-use sqlx::Row;
+use sqlx::{sqlite::SqliteRow, Row};
 use std::path::Path;
 
 pub(super) const DEFAULT_BUDGET: u32 = 2500;
@@ -43,10 +43,11 @@ pub fn show(ctx: &Ctx, args: Args) -> CliResult {
             "--goal is required for SWA labels and invalid for task or job IDs",
         ));
     }
+    let mut warnings = vec![];
     let report = if args.id.starts_with('J') {
         let mut store = Store::open(root)?;
         let job = store.load(&args.id).map_err(expected)?;
-        Source::job(&job).build(&mut store, args.budget)
+        Source::job(&job).preview(&mut store, args.budget, &mut warnings)
     } else {
         let cwd = crate::manifest::resolve_root(&ctx.global)?.canonicalize()?;
         let repo = Repo::at(&cwd).map_err(expected)?;
@@ -93,9 +94,12 @@ pub fn show(ctx: &Ctx, args: Args) -> CliResult {
             task,
             job: None,
         }
-        .build(&mut store, args.budget)
+        .preview(&mut store, args.budget, &mut warnings)
     }
     .map_err(expected)?;
+    for warning in warnings {
+        ctx.out.warn(warning);
+    }
     ctx.out.data(&report, |_| report.text.clone());
     Ok(())
 }
@@ -123,7 +127,12 @@ impl<'a> Source<'a> {
         }
     }
 
-    pub fn build(&self, store: &mut Store, budget: u32) -> Result<Report> {
+    fn preview(
+        &self,
+        store: &mut Store,
+        budget: u32,
+        warnings: &mut Vec<String>,
+    ) -> Result<Report> {
         let b = self.brief;
         let goal = format!("Goal · {}", b.goal);
         let mut contract = format!(
@@ -141,14 +150,35 @@ impl<'a> Source<'a> {
         if let Some(profile) = &b.verification {
             contract.push_str(&format!("\nProfile · {profile}"));
         }
-        let terms = files::terms(&b.goal);
-        let (attempts, checks) = self.history(store)?;
-        let rules = self.conventions(&terms)?;
-        let paths = files::relevant(store, self, &terms)?;
+        let [checks, attempts, rules, paths] = self.evidence(store, warnings);
         Ok(render(
             [goal, contract, checks, attempts, rules, paths],
             budget,
         ))
+    }
+
+    pub fn writer(&self, store: &mut Store, warnings: &mut Vec<String>) -> String {
+        // The full JSON brief precedes these hints in the writer prompt.
+        render(self.evidence(store, warnings), DEFAULT_BUDGET).text
+    }
+
+    fn evidence(&self, store: &mut Store, warnings: &mut Vec<String>) -> [String; 4] {
+        let mut section = |title: &str, result: Result<String>| {
+            result.unwrap_or_else(|e| {
+                let message = format!("{title} · unavailable ({e:#})");
+                warnings.push(message.clone());
+                message
+            })
+        };
+        let terms = files::terms(&self.brief.goal);
+        let history = self.history(store);
+        let rows = || history.as_deref().map_err(|e| anyhow::anyhow!("{e:#}"));
+        [
+            section("Last verification", rows().and_then(checks)),
+            section("Previous attempts", rows().and_then(attempts)),
+            section("Conventions", self.conventions(&terms)),
+            section("Relevant files", files::relevant(store, self, &terms)),
+        ]
     }
 
     fn conventions(&self, terms: &files::Terms) -> Result<String> {
@@ -204,7 +234,7 @@ impl<'a> Source<'a> {
         Ok(section)
     }
 
-    fn history(&self, store: &mut Store) -> Result<(String, String)> {
+    fn history(&self, store: &mut Store) -> Result<Vec<SqliteRow>> {
         // Attempt snapshots do not change at acceptance. Attach the human outcome
         // only to the final attempt. Include the last checks even after many retries.
         let rows = store.rt.block_on(
@@ -233,45 +263,62 @@ impl<'a> Source<'a> {
             .bind(self.project.to_str())
             .fetch_all(&mut store.db),
         )?;
-        let mut attempts = vec![];
-        let mut checks = vec![];
-        for row in rows {
-            let label = format!(
-                "{} #{}",
-                row.try_get::<&str, _>("job")?,
-                row.try_get::<i64, _>("number")?
-            );
-            if checks.is_empty() {
-                let results: Vec<Check> = serde_json::from_str(row.try_get("checks")?)?;
-                for check in results {
-                    checks.push(format!(
+        Ok(rows)
+    }
+}
+
+fn checks(rows: &[SqliteRow]) -> Result<String> {
+    for row in rows {
+        let results: Vec<Check> = serde_json::from_str(row.try_get("checks")?)?;
+        if !results.is_empty() {
+            let label = label(row)?;
+            let lines = results
+                .into_iter()
+                .map(|check| {
+                    format!(
                         "{label} · exit {} · {} ({} ms)",
                         check.exit_code, check.command, check.duration_ms
-                    ));
-                }
-            }
-            let (status, reason) = match row.try_get::<Option<bool>, _>("accepted")? {
-                Some(accepted) => (
-                    if accepted { "accepted" } else { "rejected" },
-                    row.try_get::<&str, _>("outcome")?,
-                ),
-                None => (row.try_get("status")?, row.try_get("reason")?),
-            };
-            let agent: &str = row.try_get("agent")?;
-            let paths: &str = row.try_get("paths")?;
-            attempts.push(format!("{label} · {agent} · {status} · {reason} · {paths}"));
+                    )
+                })
+                .collect();
+            return Ok(list("Last verification", lines));
         }
-        let section = |title: &str, lines: Vec<String>| {
-            if lines.is_empty() {
-                format!("{title} · none")
-            } else {
-                format!("{title}\n- {}", lines.join("\n- "))
-            }
+    }
+    Ok("Last verification · none".into())
+}
+
+fn label(row: &SqliteRow) -> Result<String> {
+    Ok(format!(
+        "{} #{}",
+        row.try_get::<&str, _>("job")?,
+        row.try_get::<i64, _>("number")?
+    ))
+}
+
+fn attempts(rows: &[SqliteRow]) -> Result<String> {
+    let mut attempts = vec![];
+    // The query may return a ninth row solely for its checks.
+    for row in rows.iter().take(8) {
+        let label = label(row)?;
+        let (status, reason) = match row.try_get::<Option<bool>, _>("accepted")? {
+            Some(accepted) => (
+                if accepted { "accepted" } else { "rejected" },
+                row.try_get::<&str, _>("outcome")?,
+            ),
+            None => (row.try_get("status")?, row.try_get("reason")?),
         };
-        Ok((
-            section("Previous attempts", attempts),
-            section("Last verification", checks),
-        ))
+        let agent: &str = row.try_get("agent")?;
+        let paths: &str = row.try_get("paths")?;
+        attempts.push(format!("{label} · {agent} · {status} · {reason} · {paths}"));
+    }
+    Ok(list("Previous attempts", attempts))
+}
+
+fn list(title: &str, lines: Vec<String>) -> String {
+    if lines.is_empty() {
+        format!("{title} · none")
+    } else {
+        format!("{title}\n- {}", lines.join("\n- "))
     }
 }
 
@@ -352,6 +399,7 @@ mod tests {
     fn budgets_cover_every_utf8_boundary_and_the_output_newline() {
         let sections = [
             "Goal · 🦀".repeat(53),
+            "contract".into(),
             "verify".into(),
             "attempts".into(),
             "rules".into(),

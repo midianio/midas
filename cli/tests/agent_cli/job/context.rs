@@ -167,7 +167,13 @@ commands=['true', 'test -e "$HOME/pass"']"#,
         assert_eq!(input().contains("Local context"), !disabled);
         assert_eq!(input().contains("#1 · codex · failed"), !disabled);
         assert!(!input().contains("#2 · codex"));
-        assert!(input().contains("inspect carefully"));
+        assert_eq!(input().matches("inspect carefully").count(), 1);
+        assert!(!input().contains("Allowed paths ·"));
+        let standalone = context(&s, &[id]);
+        assert!(standalone["text"]
+            .as_str()
+            .unwrap()
+            .contains("Goal · inspect carefully\nAllowed paths ·"));
         let prompt = input();
         let handoff = prompt
             .split_once("Previous handoff")
@@ -257,7 +263,9 @@ fn long_goals_leave_room_for_scope_and_jobs_never_guess_a_missing_policy() {
     command(&s)
         .arg(job["id"].as_str().unwrap())
         .assert()
-        .code(2)
+        .success()
+        .stdout(predicate::str::contains("Conventions · unavailable"))
+        .stdout(predicate::str::contains("Relevant files"))
         .stderr(predicate::str::contains(
             "cannot read committed context policy",
         ));
@@ -320,6 +328,87 @@ fn unembedded_standard_warns_without_weakening_job_contract() {
         .contains("999.0.0 is not embedded"));
     let prompt = fs::read_to_string(s.home.join("review")).unwrap();
     assert!(prompt.contains("inspect") && prompt.contains("allowed_paths"));
-    assert!(!prompt.contains("Local context"));
+    assert!(prompt.contains("Conventions · unavailable") && prompt.contains("Relevant files"));
+    let preview = context(&s, &[job["id"].as_str().unwrap()]);
+    let text = preview["text"].as_str().unwrap();
+    assert!(text.contains("999.0.0 is not embedded") && text.contains("#1 · codex"));
+    assert!(text.contains("Last verification") && text.contains("Relevant files"));
     assert_eq!(job["permission"], "read-only");
+}
+
+#[test]
+fn context_skips_only_non_utf8_paths_and_keeps_other_sections_on_git_failure() {
+    use std::os::unix::ffi::OsStrExt;
+    let s = fixture("");
+    write(&s.project, "src/parse.rs", "fn parse_record() {}");
+    fs::write(
+        s.project
+            .join(std::ffi::OsStr::from_bytes(b"src/bad\xff.rs")),
+        "",
+    )
+    .unwrap();
+    git(&s.project, &["add", "src"], None);
+    git(&s.project, &["commit", "-qm", "paths"], None);
+    let args = ["SWA-1", "--goal", "parse"];
+    let preview = context(&s, &args);
+    assert!(preview["text"].as_str().unwrap().contains("parse_record"));
+    executable(
+        &s,
+        "git",
+        r#"case "$*" in *"ls-tree -rlz"*) exit 72;; esac
+PATH="${PATH#*:}" exec git "$@""#,
+    );
+    let preview = context(&s, &args);
+    let text = preview["text"].as_str().unwrap();
+    assert!(text.contains("Relevant files · unavailable") && text.contains("Conventions · 0."));
+    assert!(text.contains("Previous attempts · none"));
+}
+
+#[test]
+fn context_export_failure_only_warns_and_still_delivers_hints() {
+    let s = fixture(
+        r#"[agents.verify.default]
+commands=['test -e "$HOME/pass"']"#,
+    );
+    task(&s, &["add", "inspect"]);
+    let first = result(&s, &["start", "--task", "1", "-a", "codex"], 2);
+    fs::create_dir_all(dir(&s, &first).join("attempt-2/context.md")).unwrap();
+    write(&s.home, "pass", "");
+    let next = result(&s, &["resume", first["id"].as_str().unwrap()], 0);
+    assert!(next["warnings"]
+        .to_string()
+        .contains("cannot save context.md"));
+    let prompt = fs::read_to_string(s.home.join("review")).unwrap();
+    assert!(prompt.contains("Local context") && prompt.contains("#1 · codex · failed"));
+}
+
+#[test]
+fn eight_attempts_keep_older_checks_and_malformed_checks_do_not_hide_history() {
+    let s = fixture("[agents.verify.default]\ncommands=['false']");
+    task(&s, &["add", "inspect"]);
+    let first = result(&s, &["start", "--task", "1", "-a", "codex"], 2);
+    let id = first["id"].as_str().unwrap();
+    state_sql(
+        &s,
+        "WITH RECURSIVE nums(n) AS (SELECT 2 UNION ALL SELECT n+1 FROM nums WHERE n<10)
+        INSERT INTO attempts SELECT job,n,json_set(document,'$.attempt',n,'$.checks',json('[]'))
+        FROM attempts,nums WHERE number=1 ORDER BY n",
+    );
+    let preview = context(&s, &[id]);
+    let text = preview["text"].as_str().unwrap();
+    assert!(text.contains("#1 · exit 1 · false"));
+    assert_eq!(text.matches("· codex · failed").count(), 8);
+    assert!(text.contains("#10 · codex") && text.contains("#3 · codex"));
+    assert!(!text.contains("#2 ·") && !text.contains("#1 · codex"));
+    state_sql(
+        &s,
+        "UPDATE attempts SET document=json_set(document,'$.checks',json('[{}]')) WHERE number=10",
+    );
+    let preview = context(&s, &[id]);
+    let text = preview["text"].as_str().unwrap();
+    assert!(text.contains("Last verification · unavailable") && text.contains("#10 · codex"));
+    state_sql(&s, "DROP TABLE attempts");
+    let preview = context(&s, &[id]);
+    let text = preview["text"].as_str().unwrap();
+    assert!(text.contains("Previous attempts · unavailable") && text.contains("Relevant files"));
 }

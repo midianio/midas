@@ -36,10 +36,16 @@ struct File<'a> {
 }
 
 pub(super) fn relevant(store: &mut Store, src: &Source<'_>, goal: &Terms) -> Result<String> {
-    let tree = workspace::git(src.repo, &["ls-tree", "-rlz", "--full-tree", src.sha])?;
+    let tree = workspace::git_bytes(
+        workspace::git_cmd(src.repo),
+        &["ls-tree", "-rlz", "--full-tree", src.sha],
+    )?;
     let scope = workspace::allowed(src.brief)?;
     let mut paths = vec![];
-    for entry in tree.split_terminator('\0') {
+    for raw in tree.split(|&byte| byte == 0) {
+        let Ok(entry) = std::str::from_utf8(raw) else {
+            continue;
+        };
         let Some((meta, path)) = entry.split_once('\t') else {
             continue;
         };

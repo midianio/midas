@@ -24,7 +24,13 @@ pub(super) fn git(root: &Path, args: &[&str]) -> Result<String> {
     git_output(git_cmd(root), args)
 }
 
-fn git_output(mut cmd: Command, args: &[&str]) -> Result<String> {
+fn git_output(cmd: Command, args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8(git_bytes(cmd, args)?)?
+        .trim_end_matches('\n')
+        .to_owned())
+}
+
+pub(super) fn git_bytes(mut cmd: Command, args: &[&str]) -> Result<Vec<u8>> {
     let out = cmd.args(args).output()?;
     ensure!(
         out.status.success(),
@@ -32,9 +38,7 @@ fn git_output(mut cmd: Command, args: &[&str]) -> Result<String> {
         args[0],
         String::from_utf8_lossy(&out.stderr).trim()
     );
-    Ok(String::from_utf8(out.stdout)?
-        .trim_end_matches('\n')
-        .to_owned())
+    Ok(out.stdout)
 }
 
 pub(super) fn branch(path: &Path) -> Result<String> {

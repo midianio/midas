@@ -602,10 +602,12 @@ and escaping. Provider tokenizers can count differently.
 
 ### Include context in jobs
 
-Writers receive the complete JSON contract plus the bounded brief as untrusted evidence.
-The budget only limits the added brief. It cannot change permissions, scope or verification.
-Each generated brief is saved in `attempt-N/context.md`. Extraction errors produce a warning.
-Use `--no-context` on `job start`, `job queue add` or `job resume` to omit it on that and
+Writers receive the complete JSON contract once. The additional budget goes to checks,
+attempts, conventions and files as untrusted evidence. It cannot change permissions, scope
+or verification. Both previews and jobs mark failed sections unavailable and warn while
+keeping the others. Jobs save these hints in `attempt-N/context.md` when possible.
+A failed export warns and the writer still receives the hints.
+Use `--no-context` on `job start`, `job queue add` or `job resume` to omit these hints on that and
 future attempts. Independent reviewers retain their separate inputs.
 
 ```sh
