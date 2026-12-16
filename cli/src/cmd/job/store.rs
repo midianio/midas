@@ -466,6 +466,60 @@ mod tests {
     }
 
     #[test]
+    fn read_only_sees_committed_history_without_migrating_legacy_stores() {
+        for version in [1, 2, 3] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("midas");
+            private_dir(&root).unwrap();
+            let env = Env([("XDG_STATE_HOME".into(), tmp.path().to_str().unwrap().into())].into());
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let mut writer = rt.block_on(async {
+                let mut db = SqliteConnection::connect_with(
+                    &SqliteConnectOptions::new()
+                        .filename(root.join("state.sqlite3"))
+                        .create_if_missing(true),
+                )
+                .await
+                .unwrap();
+                let migrations = [
+                    include_str!("schema.sql"),
+                    include_str!("queue.sql"),
+                    include_str!("tasks.sql"),
+                ];
+                for sql in &migrations[..version] {
+                    sqlx::raw_sql(sql).execute(&mut db).await.unwrap();
+                }
+                sqlx::raw_sql(
+                    "INSERT INTO jobs VALUES('J1',1,'{}');
+                    BEGIN IMMEDIATE;
+                    INSERT INTO jobs VALUES('J2',2,'{}');",
+                )
+                .execute(&mut db)
+                .await
+                .unwrap();
+                db
+            });
+            let mut reader = Store::read_only(&env).unwrap().unwrap();
+            assert_eq!(reader.ids().unwrap(), ["J1"]);
+            rt.block_on(sqlx::query("COMMIT").execute(&mut writer))
+                .unwrap();
+            assert_eq!(reader.ids().unwrap(), ["J2", "J1"]);
+            assert!(reader
+                .rt
+                .block_on(sqlx::query("DELETE FROM jobs").execute(&mut reader.db))
+                .is_err());
+            let unchanged: i64 = rt
+                .block_on(sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut writer))
+                .unwrap();
+            assert_eq!(unchanged, version as i64);
+            assert!(!root.join("jobs").exists());
+        }
+    }
+
+    #[test]
     fn migrations_reopen_and_refuse_future_versions() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().to_owned();
