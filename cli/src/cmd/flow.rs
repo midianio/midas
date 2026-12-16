@@ -338,10 +338,7 @@ fn start(ctx: &Ctx, cfg: &FlowConfig, opts: StartOpts) -> CliResult {
 fn plan_worktree(slug: &str, path: Option<PathBuf>) -> Result<(Repo, PathBuf), CliError> {
     let cwd = std::env::current_dir().map_err(CliError::tool)?;
     let repo = Repo::at(&cwd).map_err(CliError::tool)?;
-    let mut reg = repo.load().map_err(CliError::tool)?;
-    if !reg.prune_missing().is_empty() {
-        repo.save(&reg).map_err(CliError::tool)?;
-    }
+    let reg = repo.live_instances().map_err(CliError::tool)?;
     if reg.find(slug).is_some() {
         return Err(CliError::expected(format!(
             "an instance named {slug:?} already exists — `midas flow instances` lists them"
@@ -492,13 +489,10 @@ fn register_worktree(
     pscale_branch: &str,
     isolated: bool,
 ) -> CliResult {
-    let mut reg = repo.load().map_err(CliError::tool)?;
-    let inst = reg
-        .add(slug, path, git_branch)
+    let inst = repo
+        .update(|reg| reg.add(slug, path, git_branch))
         .map_err(|e| CliError::expected(e.to_string()))?;
-    repo.save(&reg).map_err(CliError::tool)?;
 
-    drop(reg);
     let mut wcfg = cfg.clone();
     wcfg.port = inst.port(cfg.port);
     env::write_api_env_in(&wcfg, &inst.path)?;
@@ -1327,7 +1321,6 @@ fn end(ctx: &Ctx, cfg: &FlowConfig, name: Option<String>, delete_data: bool) -> 
         ),
         None => None,
     };
-    drop(reg);
     if let Some(inst) = target {
         return end_worktree(ctx, cfg, &repo, inst, delete_data);
     }
@@ -1404,9 +1397,11 @@ fn end_worktree(
         ctx.out.step(format!("git worktree remove {shown}"));
         git::worktree_remove(&repo.main_worktree, &inst.path)?;
     }
-    let mut reg = repo.load().map_err(CliError::tool)?;
-    reg.instances.retain(|i| i.path != inst.path);
-    repo.save(&reg).map_err(CliError::tool)?;
+    repo.update(|reg| {
+        reg.instances.retain(|i| i.path != inst.path);
+        Ok(())
+    })
+    .map_err(CliError::tool)?;
 
     ctx.out.success(format!("removed {shown}"));
     if !inst.branch.is_empty() {
@@ -1431,10 +1426,7 @@ fn instances(ctx: &Ctx, cfg: &FlowConfig, manifest: &Manifest) -> CliResult {
     git::ensure_repo()?;
     let repo =
         Repo::at(&std::env::current_dir().map_err(CliError::tool)?).map_err(CliError::tool)?;
-    let mut reg = repo.load().map_err(CliError::tool)?;
-    if !reg.prune_missing().is_empty() {
-        repo.save(&reg).map_err(CliError::tool)?;
-    }
+    let reg = repo.live_instances().map_err(CliError::tool)?;
     let project = repo.project();
     let routes = crate::cmd::proxy::routes();
     let proxy_port = crate::cmd::proxy::proxy_port();

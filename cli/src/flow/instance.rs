@@ -28,9 +28,6 @@ pub struct Instance {
 pub struct Registry {
     #[serde(default)]
     pub instances: Vec<Instance>,
-    // Hold through read/modify/save. The inode must outlive registry rewrites.
-    #[serde(skip)]
-    lock: Option<std::fs::File>,
 }
 
 /// Where a checkout sits in its repo: the shared registry location plus the main worktree.
@@ -95,27 +92,72 @@ impl Repo {
     }
 
     pub fn load(&self) -> Result<Registry> {
-        let lock = std::fs::File::options()
-            .create(true)
-            .append(true)
-            .open(self.common_dir.join("midas-instances.lock"))?;
-        lock.lock()?;
-        let mut registry: Registry = match std::fs::read_to_string(self.registry_path()) {
+        match std::fs::read_to_string(self.registry_path()) {
             Ok(s) => serde_json::from_str(&s)
                 .map_err(|e| anyhow!("{}: {e}", self.registry_path().display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Registry::default()),
-            Err(e) => Err(anyhow::Error::from(e)),
-        }?;
-        registry.lock = Some(lock);
-        Ok(registry)
+            Err(e) => Err(e.into()),
+        }
     }
 
-    pub fn save(&self, reg: &Registry) -> Result<()> {
-        anyhow::ensure!(reg.lock.is_some(), "registry was not locked");
-        let mut text = serde_json::to_string_pretty(reg)?;
-        text.push('\n');
-        std::fs::write(self.registry_path(), text)?;
-        Ok(())
+    /// Serialize edits only. Atomic replacement lets readers use the last complete snapshot.
+    pub fn update<T>(&self, edit: impl FnOnce(&mut Registry) -> Result<T>) -> Result<T> {
+        use std::{
+            fs::File,
+            io::Write,
+            time::{Duration, Instant},
+        };
+        let lock = File::options()
+            .create(true)
+            .append(true)
+            .open(self.common_dir.join("midas-instances.lock"))?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    bail!("timed out waiting for instance registry lock")
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let mut reg = self.load()?;
+        let before = reg.instances.clone();
+        let value = edit(&mut reg)?;
+        if before != reg.instances {
+            let tmp = self
+                .common_dir
+                .join(format!("{REGISTRY_FILE}.{}.tmp", std::process::id()));
+            let mut file = File::create_new(&tmp)?;
+            let result = (|| -> Result<()> {
+                serde_json::to_writer_pretty(&mut file, &reg)?;
+                file.write_all(b"\n")?;
+                drop(file);
+                std::fs::rename(&tmp, self.registry_path())?;
+                Ok(())
+            })();
+            if result.is_err() {
+                let _ = std::fs::remove_file(tmp);
+            }
+            result?;
+        }
+        Ok(value)
+    }
+
+    pub fn live_instances(&self) -> Result<Registry> {
+        let mut reg = self.load()?;
+        if reg.prune_missing().is_empty() {
+            return Ok(reg);
+        }
+        self.update(|reg| {
+            reg.prune_missing();
+            Ok(Registry {
+                instances: reg.instances.clone(),
+            })
+        })
     }
 
     /// The main checkout as slot 0 — never stored, always implied.
@@ -134,8 +176,8 @@ impl Repo {
         if self.is_main() {
             return Ok((self.main_instance(), false));
         }
-        let mut reg = self.load()?;
-        if let Some(i) = reg
+        if let Some(i) = self
+            .load()?
             .instances
             .iter()
             .find(|i| canon(&i.path) == self.toplevel)
@@ -143,9 +185,16 @@ impl Repo {
             return Ok((i.clone(), false));
         }
         let name = default_name(&self.project(), &self.toplevel, branch);
-        let inst = reg.add(&name, &self.toplevel, branch)?;
-        self.save(&reg)?;
-        Ok((inst, true))
+        self.update(|reg| {
+            if let Some(i) = reg
+                .instances
+                .iter()
+                .find(|i| canon(&i.path) == self.toplevel)
+            {
+                return Ok((i.clone(), false));
+            }
+            Ok((reg.add(&name, &self.toplevel, branch)?, true))
+        })
     }
 }
 
@@ -338,9 +387,8 @@ mod tests {
             for i in 0..8 {
                 let repo = &repo;
                 scope.spawn(move || {
-                    let mut reg = repo.load().unwrap();
-                    reg.add(&format!("w{i}"), &repo.toplevel, "").unwrap();
-                    repo.save(&reg).unwrap();
+                    repo.update(|reg| reg.add(&format!("w{i}"), &repo.toplevel, ""))
+                        .unwrap();
                 });
             }
         });
@@ -352,6 +400,31 @@ mod tests {
             .map(|i| i.slot)
             .collect();
         assert_eq!(slots, (1..=8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn readers_do_not_lock_and_writers_time_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let repo = Repo {
+            common_dir: root.clone(),
+            main_worktree: root.clone(),
+            toplevel: root,
+        };
+        assert!(repo.load().unwrap().instances.is_empty());
+        assert!(!dir.path().join("midas-instances.lock").exists());
+        repo.update(|reg| {
+            reg.add("one", dir.path(), "")?;
+            assert!(repo.load()?.instances.is_empty());
+            assert!(repo
+                .update(|_| Ok(()))
+                .unwrap_err()
+                .to_string()
+                .contains("timed out"));
+            Ok(())
+        })
+        .unwrap();
+        assert!(repo.load().unwrap().find("one").is_some());
     }
 
     #[test]

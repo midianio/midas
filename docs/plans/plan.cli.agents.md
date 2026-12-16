@@ -350,6 +350,13 @@ examples and recovery steps. All seven commands support `--json`.
   verifies its direct parent before signalling. Fake user units and two overlapping jobs with
   different pinned policies test cleanup and slice tightening without touching the user manager.
 
+- Review #11. Read complete registry snapshots without a lock. Bound edits to a two-second
+  lock wait and publish by rename so a stalled writer cannot block readers or expose partial JSON.
+- Review #12. On failed registration remove the clean checkout first, then compare and delete
+  only a newly created branch still at its starting SHA and not checked out elsewhere.
+- Review #18. Reject explicit high above max within either file. Still clamp across files and
+  slice limits so a valid tighter local maximum can safely override a shared high.
+
 ### Phase 5: subscription budget
 
 - `midas budget`: per plan, each window's use, reset time, unused allowance, and reserve.

@@ -1365,3 +1365,44 @@ esac"#,
         .collect();
     assert_eq!(caps, ["4294967296", "4294967296", "8589934592"]);
 }
+
+#[test]
+fn failed_registration_rolls_back_only_a_new_branch() {
+    for existing in [false, true] {
+        let s = fixture(VERIFY);
+        if existing {
+            git(&s.project, &["branch", "feat/work"], None);
+        }
+        // Make the registry unreadable only after checkout, leaving the worktree clean.
+        let hook = s.project.join(".git/hooks/post-checkout");
+        fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\nmkdir '{}/.git/midas-instances.json'\n",
+                s.project.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = cmd(&s)
+            .args([
+                "start",
+                "SWA-1",
+                "--goal",
+                "fix",
+                "--allow",
+                "src/",
+                "--branch",
+                "feat/work",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        assert!(s.project.join(".git/midas-instances.json").is_dir());
+        assert!(!s._keep.path().join("project-feat-work").exists());
+        assert_eq!(
+            s.project.join(".git/refs/heads/feat/work").exists(),
+            existing
+        );
+    }
+}

@@ -193,6 +193,11 @@ impl SharedAgents {
                 parse_memory(v).with_context(|| format!("[agents.resources] {key}"))?;
             }
         }
+        if let (Some(high), Some(max)) = (&self.resources.memory_high, &self.resources.memory_max) {
+            if parse_memory(high)? > parse_memory(max)? {
+                bail!("memory_high cannot exceed memory_max");
+            }
+        }
         if self.resources.max_parallel_jobs == Some(0) {
             bail!("[agents.resources] max_parallel_jobs must be at least 1");
         }
@@ -362,6 +367,11 @@ impl LocalConfig {
         ] {
             if let Some(v) = value {
                 parse_memory(v).with_context(|| format!("[resources] {key}"))?;
+            }
+        }
+        if let (Some(high), Some(max)) = (&self.resources.memory_high, &self.resources.memory_max) {
+            if parse_memory(high)? > parse_memory(max)? {
+                bail!("memory_high cannot exceed memory_max");
             }
         }
         if self.resources.max_parallel_jobs == Some(0) {
@@ -1083,13 +1093,16 @@ memory_max = "6G"
 
     #[test]
     fn resource_limits_tighten_independently_and_clamp_high() {
+        let invalid = "memory_high='6G'\nmemory_max='5G'";
+        assert!(parse_shared(&format!("[agents.resources]\n{invalid}")).is_err());
+        assert!(parse_local(&format!("[resources]\n{invalid}")).is_err());
         let mut shared = shared_default();
         shared.config = parse_shared(
             "[agents.resources]\nmemory_high='4G'\nmemory_max='8G'\nslice_memory_max='10G'",
         )
         .unwrap();
         let local =
-            parse_local("[resources]\nmemory_high='6G'\nmemory_max='5G'\nslice_memory_max='9G'")
+            parse_local("[resources]\nmemory_high='5G'\nmemory_max='5G'\nslice_memory_max='9G'")
                 .unwrap();
         let mut s = Settings::resolve(
             shared,

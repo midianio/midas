@@ -204,22 +204,48 @@ pub(super) fn create(
         "worktree path is occupied or contains state: {}",
         path.display()
     );
-    let mut reg = repo.load()?;
-    reg.add(&slug, &path, name)?;
-    let exists =
-        |reference: &str| git(root, &["show-ref", "--verify", "--quiet", reference]).is_ok();
-    let remote = format!("origin/{name}");
-    if exists(&format!("refs/heads/{name}")) {
-        git::worktree_add_existing(root, &path, name, None)?;
-    } else if exists(&format!("refs/remotes/{remote}")) {
-        git::worktree_add_existing(root, &path, name, Some(&remote))?;
-    } else {
-        git::worktree_add(root, &path, name, base)?;
-    }
-    // Roll back only a checkout we just made and only if Git considers it safe to remove.
-    if let Err(error) = validate_config(&path, project).and_then(|_| repo.save(&reg)) {
-        git::worktree_remove(root, &path)
-            .with_context(|| format!("{error:#}; could not remove {}", path.display()))?;
+    let mut created = false;
+    let mut new_tip = None;
+    let reference = format!("refs/heads/{name}");
+    let result = repo.update(|reg| {
+        reg.add(&slug, &path, name)?;
+        let remote = format!("origin/{name}");
+        if git(root, &["show-ref", "--verify", "--quiet", &reference]).is_ok() {
+            git::worktree_add_existing(root, &path, name, None)?;
+        } else if let Ok(sha) = git(
+            root,
+            &[
+                "show-ref",
+                "--verify",
+                "--hash",
+                &format!("refs/remotes/{remote}"),
+            ],
+        ) {
+            git::worktree_add_existing(root, &path, name, Some(&remote))?;
+            new_tip = Some(sha);
+        } else {
+            git::worktree_add(root, &path, name, base)?;
+            new_tip = Some(base.to_owned());
+        }
+        created = true;
+        validate_config(&path, project)
+    });
+    if let Err(error) = result {
+        if created {
+            git::worktree_remove(root, &path)
+                .with_context(|| format!("{error:#}; could not remove {}", path.display()))?;
+            if let Some(tip) = new_tip {
+                // Compare-and-delete only our unchanged tip, never a reused branch.
+                let checkouts = git(root, &["worktree", "list", "--porcelain"])?;
+                if !checkouts
+                    .lines()
+                    .any(|l| l == format!("branch {reference}"))
+                {
+                    git(root, &["update-ref", "-d", &reference, &tip])
+                        .with_context(|| format!("{error:#}; could not roll back {name}"))?;
+                }
+            }
+        }
         return Err(error);
     }
     Ok(path.canonicalize()?)
