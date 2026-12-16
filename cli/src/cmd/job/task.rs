@@ -584,6 +584,16 @@ pub(super) fn load(ctx: &Ctx, env: &Env, root: &Path, id: i64) -> Result<(Brief,
     Ok((brief, link))
 }
 
+pub(super) fn brief(store: &mut Store, key: &str, id: i64) -> Result<Brief, CliError> {
+    let task = store
+        .rt
+        .block_on(select(&mut store.db, key, Some(id)))?
+        .pop()
+        .ok_or_else(|| CliError::expected(format!("unknown task {id}")))?;
+    task.brief
+        .ok_or_else(|| CliError::expected(task.reason.unwrap_or_default()))
+}
+
 impl Link {
     /// Early refusal avoids checkout work. The publishing transaction checks again.
     pub fn ready(&self, store: &mut Store) -> Result<Brief, CliError> {

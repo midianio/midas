@@ -12,7 +12,7 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-fn git_cmd(root: &Path) -> Command {
+pub(super) fn git_cmd(root: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(root)
         .env("GIT_NO_LAZY_FETCH", "1")

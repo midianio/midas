@@ -538,6 +538,26 @@ See the [task guide](../../cli/README.md#local-tasks-and-claims) for the CLI and
 - `midas stats --by agent,category`: accepted jobs, time and tokens per accepted result, test
   failures, scope drift. Task affinities become data-driven instead of hardcoded.
 
+#### Decisions
+
+- `context ID` accepts any local task state, a saved job ID or `SWA-123 --goal TEXT [--allow GLOB]`.
+  Task and Swarm requests use committed HEAD. Job files use the original base SHA and conventions
+  use its pinned policy SHA so deleting a linked checkout does not change the evidence.
+  Use the embedded registry at the manifest pin and the check command’s applicability predicate.
+  Rank eight titles by goal words and stack relevance.
+- Match repo-relative scope and goal words against paths, then declaration names in up to
+  64 source files of at most 64 KiB. Batch-read missing Git blobs locally. Cache only sorted
+  identifiers under blob IDs in SQLite, allowing safe reuse after renames. Show up to 12 paths
+  with stable lexical ties. Omit symlinks, env and personal config, uncommitted changes and file
+  bodies. This favors inexpensive offline hints over a language server.
+- Use eight recent finished attempts plus the most recent checks, attaching human decisions
+  only to final attempts. Match task ID first, otherwise use the job and same-repository,
+  same-project SWA history. Never inspect live owners or replay an agent transcript here.
+- Estimate tokens as UTF-8 bytes divided by four rounded up. Default to 2,500 and reserve
+  one byte for the stdout newline. Share capacity among sections, redistributing spare bytes
+  and cutting at character boundaries. Tiny budgets under 26 tokens favor the goal.
+  Count the rendered text, excluding JSON metadata and escaping.
+
 ## Ported, changed, dropped
 
 | air feature | In midas |

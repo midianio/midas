@@ -603,7 +603,7 @@ fn evaluate(
 /// match the pinned stack". The midian defaults (backend=rust, frontend=svelte) are only assumed when
 /// there's no manifest at all (the `check --root midian` convenience before midian adopts a
 /// `midas.toml`).
-fn applicable(conv: &Convention, manifest: &Manifest, has_manifest: bool) -> bool {
+pub(super) fn applicable(conv: &Convention, manifest: &Manifest, has_manifest: bool) -> bool {
     let Some(want) = &conv.stack else {
         return true;
     };

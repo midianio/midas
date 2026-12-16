@@ -65,6 +65,8 @@ enum Commands {
         #[command(subcommand)]
         cmd: AgentCmd,
     },
+    /// Build a bounded offline brief for a task, job or Swarm ticket.
+    Context(cmd::job::context::Args),
     /// Inspect subscription windows, reserves and in-flight job estimates.
     Budget,
     /// Run and inspect durable local agent jobs.
@@ -188,6 +190,7 @@ fn main() {
             cmd::migrate::run(&ctx, cmd.unwrap_or(MigrateCmd::Apply { force: false }))
         }
         Commands::Agent { cmd } => cmd::agent::run(&ctx, cmd),
+        Commands::Context(args) => cmd::job::context::show(&ctx, args),
         Commands::Budget => cmd::job::budget::show(&ctx),
         Commands::Task { cmd } => cmd::job::task::run(&ctx, cmd),
         Commands::Job { cmd } => cmd::job::run(&ctx, cmd),

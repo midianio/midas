@@ -55,7 +55,7 @@ pub struct Options {
     pub(super) permission: Option<Permission>,
 }
 
-fn swa(s: &str) -> bool {
+pub(super) fn swa(s: &str) -> bool {
     s.strip_prefix("SWA-")
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
 }

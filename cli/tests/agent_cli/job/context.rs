@@ -1,0 +1,129 @@
+use super::*;
+use task::task;
+
+fn command(s: &Sandbox) -> Command {
+    let mut c = s.midas();
+    c.env("XDG_STATE_HOME", s.home.join("state"))
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .arg("context");
+    c
+}
+
+fn context(s: &Sandbox, args: &[&str]) -> Value {
+    let out = command(s).args(args).arg("--json").output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    json(&out)
+}
+
+#[test]
+fn context_reads_committed_declarations_and_reuses_only_matching_blobs() {
+    let s = fixture("[stack]\ncli={current='rust'}");
+    write(&s.project, "src/parser.rs", "pub fn parse_record() {}\n");
+    write(&s.project, "src/other.rs", "pub struct Other;\n");
+    write(&s.project, ".env.rs", "pub fn parse_secret() {}");
+    write(&s.project, "untracked.rs", "pub fn parse_external() {}");
+    std::os::unix::fs::symlink("untracked.rs", s.project.join("src/link.rs")).unwrap();
+    git(&s.project, &["add", "src", ".env.rs"], None);
+    git(&s.project, &["commit", "-qm", "sources"], None);
+    let args = [
+        "SWA-47",
+        "--goal",
+        "parse record",
+        "--allow",
+        "src/",
+        "--budget",
+        "800",
+    ];
+    let first = context(&s, &args);
+    let text = first["text"].as_str().unwrap();
+    assert!(
+        text.contains("parse_record") && text.contains("CLI-0001"),
+        "{text}"
+    );
+    assert!(!text.contains("BE-000") && !text.contains("FE-000"));
+    assert!(text.find("parser.rs").unwrap() < text.find("other.rs").unwrap());
+    assert!(
+        !text.contains("parse_secret")
+            && !text.contains("parse_external")
+            && !text.contains("link.rs")
+    );
+    assert_eq!(first["estimated_tokens"], text.len().div_ceil(4));
+    assert_eq!(first["truncated"], false);
+    write(&s.project, "src/parser.rs", "fn parse_different() {}");
+    // A cache hit must not re-read the blob, even after uncommitted changes.
+    executable(
+        &s,
+        "git",
+        r#"case "$*" in *"cat-file --batch"*) exit 72;; esac
+PATH="${PATH#*:}" exec git "$@""#,
+    );
+    assert_eq!(context(&s, &args), first);
+    fs::remove_file(s.bin.join("git")).unwrap();
+    git(&s.project, &["commit", "-qam", "change"], None);
+    let next = context(&s, &args);
+    let text = next["text"].as_str().unwrap();
+    assert!(text.contains("parse_different") && !text.contains("parse_record"));
+    assert!(s.log().is_empty());
+}
+
+#[test]
+fn context_validates_sources_and_respects_small_human_and_json_budgets() {
+    let s = fixture("");
+    for args in [
+        vec!["SWA-123"],
+        vec!["abc"],
+        vec!["1", "--goal", "wrong"],
+        vec!["SWA-1", "--goal", "x", "--allow", "../"],
+    ] {
+        command(&s).args(args).assert().code(3);
+    }
+    command(&s).args(["99"]).assert().code(2);
+    command(&s).args(["Junknown"]).assert().code(2);
+    command(&s).args(["1", "--budget", "0"]).assert().failure();
+    task(&s, &["add", "a blocker"]);
+    task(&s, &["add", "🧪 unicode tests", "--blocked-by", "1"]);
+    let out = command(&s).args(["2", "--budget", "4"]).output().unwrap();
+    assert!(out.status.success() && out.stdout.len() <= 16);
+    let data = context(&s, &["2", "--budget", "4"]);
+    assert_eq!(data["truncated"], true);
+    assert_eq!(
+        format!("{}\n", data["text"].as_str().unwrap()).as_bytes(),
+        out.stdout
+    );
+    assert!(context(&s, &["2"])["text"]
+        .as_str()
+        .unwrap()
+        .contains("🧪 unicode tests"));
+}
+
+#[test]
+fn context_keeps_prior_attempts_checks_and_only_the_final_human_outcome() {
+    let s = fixture("[agents.verify.default]\ncommands=['test -f \"$HOME/pass\"']");
+    task(&s, &["add", "inspect", "--swa", "SWA-123"]);
+    let failed = result(&s, &["start", "--task", "1", "-a", "codex"], 2);
+    let id = failed["id"].as_str().unwrap();
+    let text = context(&s, &[id])["text"].as_str().unwrap().to_owned();
+    assert!(
+        text.contains("exit 1") && text.contains("verification failed"),
+        "{text}"
+    );
+    write(&s.home, "pass", "");
+    result(&s, &["resume", id], 0);
+    result(
+        &s,
+        &["accept", id, "--reject", "--reason", "missed edge case"],
+        0,
+    );
+    for args in [vec![id], vec!["1"], vec!["SWA-123", "--goal", "follow-up"]] {
+        let data = context(&s, &args);
+        let text = data["text"].as_str().unwrap();
+        assert!(
+            text.contains("#2 · codex · rejected · missed edge case"),
+            "{text}"
+        );
+        assert!(text.contains("#1 · codex · failed"));
+        assert!(text.contains("exit 0") && !text.contains("exit 1"));
+    }
+    let other = context(&s, &["SWA-124", "--goal", "different"]);
+    assert!(!other["text"].as_str().unwrap().contains(id));
+}
