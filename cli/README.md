@@ -501,7 +501,9 @@ provider reviews the brief, answer and exact patch (up to 1 MiB). The reviewer m
 
 **Recovery.** Auth or quota stops, failures, interruptions and cancellations leave a handoff.
 Resume explicitly in the same worktree at the saved HEAD and tree. A new attempt uses current
-base policy and keeps the prior report in `previous.md`. By default the writer receives a
+base policy and keeps the prior report in `previous.md`. Even with `--no-context`, the writer
+receives the previous stop reason, answer and failing commands with exit codes as untrusted
+evidence (up to 1,536 estimated tokens total). By default the writer also receives a
 [bounded brief](#context-and-outcome-learning) with attempt outcomes and the last checks. The provider stays the same unless changed with `--agent`.
 If the supervisor died before checkpointing, inspect the checkout first. Resume snapshots the
 remaining edits before proceeding. If a check or reviewer changed files after the checkpoint,

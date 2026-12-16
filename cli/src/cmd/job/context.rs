@@ -275,6 +275,27 @@ impl<'a> Source<'a> {
     }
 }
 
+/// Keep the last writer's evidence independent of optional repository hints.
+/// Separate shares keep a long answer from hiding a failing command or vice versa.
+pub(super) fn handoff(job: &Job) -> String {
+    let failed = job
+        .checks
+        .iter()
+        .filter(|c| c.exit_code != 0)
+        .map(|c| format!("Failed check · exit {} · {}", c.exit_code, c.command))
+        .collect::<Vec<_>>()
+        .join("\n");
+    render(
+        [
+            format!("Attempt {} · {} · {}", job.attempt, job.agent, job.reason),
+            failed,
+            format!("Answer · {}", job.answer),
+        ],
+        1536,
+    )
+    .text
+}
+
 // Split space fairly between sections and redistribute unused space. Reserve
 // the output writer's trailing newline so even raw stdout stays inside budget.
 fn render<const N: usize>(sections: [String; N], budget: u32) -> Report {

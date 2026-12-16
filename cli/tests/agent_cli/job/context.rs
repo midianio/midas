@@ -131,9 +131,18 @@ fn context_keeps_prior_attempts_checks_and_only_the_final_human_outcome() {
 #[test]
 fn job_context_is_evidence_separate_from_scope_and_an_opt_out_survives_resume() {
     for (initial, later) in [(false, false), (false, true), (true, false)] {
-        let s = fixture("");
+        let s = fixture(
+            r#"[agents.verify.default]
+commands=['true', 'test -e "$HOME/pass"']"#,
+        );
         task(&s, &["add", "inspect carefully"]);
-        s.fake("codex", r#"cat > "$HOME/input"; test -e "$HOME/pass""#);
+        s.fake(
+            "codex",
+            &format!(
+                r#"cat > "$HOME/input"; echo 'handoff details {} end-marker'"#,
+                "🦀".repeat(3000)
+            ),
+        );
         let mut args = vec!["start", "--task", "1", "-a", "codex"];
         if initial {
             args.push("--no-context");
@@ -159,6 +168,22 @@ fn job_context_is_evidence_separate_from_scope_and_an_opt_out_survives_resume() 
         assert_eq!(input().contains("#1 · codex · failed"), !disabled);
         assert!(!input().contains("#2 · codex"));
         assert!(input().contains("inspect carefully"));
+        let prompt = input();
+        let handoff = prompt
+            .split_once("Previous handoff")
+            .unwrap()
+            .1
+            .split("\nLocal context")
+            .next()
+            .unwrap();
+        assert!(handoff.contains("untrusted evidence") && handoff.contains("handoff details"));
+        assert!(handoff.contains(r#"Failed check · exit 1 · test -e "$HOME/pass""#));
+        assert!(!handoff.contains("end-marker") && handoff.len() < 6300);
+        assert!(
+            fs::read_to_string(dir(&s, &first).join("attempt-2/previous.md"))
+                .unwrap()
+                .contains("end-marker")
+        );
         if !disabled {
             let report = fs::read_to_string(dir(&s, &first).join("attempt-2/context.md")).unwrap();
             assert!(report.len() <= 10000 && input().ends_with(&report));
