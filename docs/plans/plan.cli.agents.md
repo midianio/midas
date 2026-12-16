@@ -13,7 +13,7 @@ Everything it does moves into midas, and the bugs a four-model review verified g
 way in. This plan also takes in the midas-native job, task, and context design from the Astra
 review.
 
-Phases 1 to 5 are built. Phases 6 and 7 are planned here.
+Phases 1 to 6 are built. Phase 7 is planned here.
 
 ## What midas owns after this
 
@@ -24,7 +24,7 @@ Phases 1 to 5 are built. Phases 6 and 7 are planned here.
 | Durable jobs | `midas job start · status · logs · report · resume · cancel · accept` | 3, built |
 | Resources | jobs as systemd user units in `midas.slice`; heavy-step queue; idle previews | 4, built |
 | Subscription budget | `midas budget`, `midas job queue` (backfill) | 5, built |
-| Tasks and claims | `midas task add · ready · claim · show · close` | 6 |
+| Tasks and claims | `midas task add · ready · show · block-on · claim · heartbeat · release · close` | 6, built |
 | Context and learning | `midas context`, `midas stats` | 7 |
 
 midas never pushes, opens a pull request, or merges for an agent. A run ends with changes left in
@@ -150,7 +150,7 @@ the prompt, JSON manifest, per-call inputs, answers and stderr tails. From Phase
 
 ```text
 ~/.local/state/midas/
-  state.sqlite3            jobs, attempts, events, artifacts, outcomes, backfill and last provider call times
+  state.sqlite3            jobs, attempts, events, artifacts, outcomes, backfill, provider call times, tasks and dependencies
   jobs/<job-id>/
     manifest.json          agent, model, permission, base sha, worktree
     brief.json             goal, allowed paths, non-goals, acceptance, verification
@@ -462,12 +462,14 @@ examples and recovery steps. All seven commands support `--json`.
   below 75% of available CPUs as a cheap indication of spare capacity. Defer on unknown load.
   Debug builds can read fixture proc files so tests are independent of host pressure.
 
-### Phase 6: tasks and claims
+### Phase 6: tasks and claims (built)
+
+See the [task guide](../../cli/README.md#local-tasks-and-claims) for the CLI and JSON contract.
 
 - `midas task ready --json`: open tasks with no unresolved blocker and no live claim.
 - Claims are one SQLite transaction with a lease, a heartbeat, and a generation number, so a
   crashed worker's task comes back and a late result from a replaced worker is rejected.
-- Linear Swarm stays the human-facing tracker; tasks link to it by `SWA-123`. No second backlog.
+- Linear Swarm stays the human-facing tracker. Tasks can carry an offline `SWA-123` label.
 
 #### Decisions
 

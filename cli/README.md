@@ -57,6 +57,7 @@ agent-runnable contract is enforced once, centrally, not re-implemented per comm
 | `midas agent config check` | — | `{ok, errors[], warnings[], shared, local, detection, agents, effective}` | 0 / 2 | **shipped** (fail-closed validation of `midas.toml [agents]` and `midas.local.toml`) |
 | `midas budget` | `--json` | [plans and windows](#subscription-budget-and-backfill) | 0 / 1 / 2 / 3 | **built** |
 | `midas job queue <verb>` | add · list · remove · run-due | [queue entries, deferral or job](#subscription-budget-and-backfill) | 0 / 1 / 2 / 3 / 130 | **built** |
+| `midas task <verb>` | add · ready · show · block-on · claim · heartbeat · release · close | [task or ready list](#local-tasks-and-claims) | 0 / 1 / 2 / 3 | **built** |
 | `midas job <verb>` | start · status · logs · report · resume · cancel · accept | [job manifest, list or log](#durable-local-jobs) | 0 / 1 / 2 / 3 / 130 | **built** |
 | `midas setup` / `teardown` | `--no-db` / `--yes` | bootstrapped / torn down | 0 / 1 | later |
 | `midas gen types` | `--out` | written path | 0 / 1 | deferred |
@@ -341,6 +342,78 @@ while the job is running in the same checkout. A handoff stops all attached sess
 pinned ones. Independent sessions continue. The foreground supervisors watch private files
 under `$XDG_STATE_HOME/midas/previews/` and only tear down their own child groups.
 
+## Local tasks and claims
+
+Tasks coordinate workers sharing one SQLite database under `$XDG_STATE_HOME/midas`. Run in a
+Git project or pass `--root`. Linked worktrees share tasks. To share across clones, give each
+the same ordered `[jobs] sibling_clones` list including its own primary checkout. The first
+primary path and the relative project directory identify the group. Moving it or changing the
+first entry changes which tasks you see. Nothing is written to Git. `SWA-123` is an optional
+offline label. No command fetches or updates Linear.
+
+**Build a dependency graph.** Use the numeric IDs printed by `add`. These examples assume 1,
+2 and 3. A brief is copied at add time and uses the [job schema](#durable-local-jobs).
+
+```sh
+midas task add "Check empty input behavior" --swa SWA-123
+midas task add --brief ../parser.json --blocked-by 1
+midas task add "Review parser docs" --blocked-by 1
+midas task block-on 3 2
+midas task ready --json
+midas task show 3
+```
+
+Repeat `--blocked-by ID` for multiple prerequisites. Use `block-on ID BLOCKER` while ID is open
+and unclaimed. Repeating an edge is safe. Cycles, missing blockers and cross-project edges fail
+without partial changes. A task becomes ready when it is open, all blockers are closed and no
+claim is live. Listing ready work does not reserve it.
+
+**Manual workers.** Use a consistent owner name and the generation returned by the successful
+claim. Here the worker renews once and closes the completed task.
+
+```sh
+midas task claim 1 --owner worker-a --lease-seconds 300 --json
+midas task heartbeat 1 --owner worker-a --generation 1
+midas task close 1 --owner worker-a --generation 1
+```
+
+To give the task back unfinished, use `midas task release 1 --owner worker-a --generation 1`
+in place of `close`. Leases last 300 seconds by default, configurable from 1 to 86400 seconds.
+A heartbeat renews for the original interval from now. After expiry or release a new claim
+increments the generation, even for the same owner. Stop work if a renewal fails. A stale
+generation cannot change the current claim. Owner names identify workers and provide no authentication.
+
+**Supervised jobs.** Start on a ready task directly. The supervisor makes its own claim.
+For goal text, `add` also accepts `--allow` (repeatable), `--branch` and `--verify`.
+
+```sh
+midas task add "Fix parser tests" --allow cli/tests/ --branch fix/parser-tests
+midas job start --task 4 --permission workspace-write --json
+midas job report J123
+# After reviewing and committing the verified edits in the job checkout
+midas job accept J123
+```
+
+Substitute the returned task and job IDs. A task without allowed paths defaults to read-only.
+A scoped task uses the usual job policy. `--branch` and `--verify` can override the saved choices
+for that job. A start or resume claims in the same transaction that records the attempt. A job
+renews every five seconds for 60 seconds. Manual updates cannot change a job claim. On lease
+loss, the supervisor stops its own work and refuses a late success.
+
+A verified job moves the task to `review`, keeping dependents blocked until human acceptance.
+`job accept` closes it. `job accept J123 --reject --reason "Missing test"` reopens it.
+Failure, cancellation and interruption release the claim. After a crash it expires automatically
+or job recovery releases it earlier. Inspect leftover edits before resuming. Task claims cover
+only workers sharing this local database. They cannot prevent edits from a disconnected worker.
+
+**Output and errors.** Each command supports `--json`. `ready` returns a task array in ID order.
+Other commands return one task. Fields are `id`, `brief` (including nullable `swa`), `status`
+(`open`, `review` or `closed`), `blocked_by` (all direct blocker IDs), `unresolved` (still open
+or in review), `generation` and nullable `owner`, `lease_seconds`, `expires_at` (Unix seconds)
+and `job_id`. Expired lease fields are null. The job ID stays visible during review and after
+acceptance. Exit 0 means success, including an empty ready list. Exit 1 indicates a tool error,
+2 a rejected operation such as a lost race, and 3 a usage error detected by the command.
+
 ## Durable local jobs
 
 Start from a clean Git worktree. Save a JSON brief outside the checkout, for example in
@@ -378,8 +451,8 @@ Writing in the primary checkout is refused. `--permission` follows the [agent pr
 and base ceiling. Full access requires confirmation on every attempt (`--yes` without a TTY).
 
 The command stays in the foreground. It prints the job ID and progress on stderr and streams
-agent stderr and verification output to `output.log`. The decoded final answer follows at exit. In another terminal, use the printed ID for
-`J123` below. Logs show a snapshot of all attempts. Cancel requests go to the current supervisor.
+agent stderr and verification output to `output.log`. The decoded final answer follows at exit.
+In another terminal, use the printed ID for `J123` below. Logs show a snapshot of all attempts. Cancel requests go to the current supervisor.
 
 ```sh
 midas job status --json
@@ -447,7 +520,7 @@ Jobs survive checkout removal and have no automatic expiry.
 
 With `--json`, listing returns an array, logs return `{id, log}`, and single-job results
 return the manifest. Most fields describe the latest attempt. The `usage` array spans attempts.
-Each call lists `attempt`, `role`, `agent`, `model` and `tokens`. Counts come from the provider's
+Each call lists `attempt`, `role`, `agent`, `model`, nullable `finished_at` (Unix seconds) and `tokens`. Counts come from the provider's
 JSON result or Codex turn completion. The value is `"unknown"` when counts are unavailable,
 otherwise an object with `input_tokens`, `output_tokens`, nullable `cached_input_tokens` and
 nullable `cache_creation_input_tokens`. Providers differ on whether input includes cached tokens.
@@ -458,6 +531,7 @@ Avoid summing the cache fields into a cross-provider total.
 | `id`, `brief`, `repository`, `worktree`, `branch` | Local ID, resolved brief and checkout identity |
 | `base_sha`, `policy_sha`, `result_tree`, `patch_sha256` | Starting commit, policy commit and nullable snapshot IDs |
 | `agent`, `model`, `permission`, `contributors`, `attempt`, `duration_ms` | Selected provider, optional model, permissions, providers used, attempt number and elapsed time |
+| `task` | Present for task jobs with `id`, `generation` and the local `project` key |
 | `queue_id`, `usage`, `warnings` | Optional originating queue ID, per-call usage and cleanup warnings |
 | `limits`, `units` | Requested memory budgets in bytes and attempted scope names and ownership labels |
 | `status`, `reason`, `answer`, `review` | Current state, detail, bounded answer and optional reviewer report |

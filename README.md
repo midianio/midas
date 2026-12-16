@@ -62,12 +62,16 @@ midas agent status              # installed agent CLIs, plans, quota windows    
 midas agent config check        # validate midas.toml [agents] + midas.local.toml          — shipped
 midas job start ../brief.json --branch fix/parser  # local foreground job, stops for human review
 midas job status --json         # inspect jobs across checkouts
+midas task add "Check parser behavior" --swa SWA-123  # save an offline task
+midas task ready --json         # list unblocked work without a live claim
+midas job start --task 1        # use the numeric ID returned by task add
 midas upgrade                   # carry the project to a newer standard version via codemods — deferred
 ```
 
 Claude uses `--permission-mode auto` for `workspace-write`. Claude and Codex default to premium
 with a 15% reserve. See the [agent profiles](cli/README.md#agent-permission-profiles) and
 [read-only council and review guide](cli/README.md#read-only-councils-and-reviews).
+The [task guide](cli/README.md#local-tasks-and-claims) covers dependencies and leased claims.
 The [job guide](cli/README.md#durable-local-jobs) covers briefs, verification and exact-commit acceptance.
 
 Each project carries a `midas.toml` lockfile pinning its `midas` version (which governs the CLI, the
