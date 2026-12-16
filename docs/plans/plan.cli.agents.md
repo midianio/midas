@@ -293,6 +293,14 @@ examples and recovery steps. All seven commands support `--json`.
 - Review #6 and #10. Route before allocating a checkout. Auth and quota blocks remain durable
   resumable attempts. Use absolute ordered local `[jobs] sibling_clones` including the invoking
   primary so global config cannot redirect unrelated repositories. Put the worker first for Midian.
+- Review #3 and #11. Use attempt-local Git objects with the repo as a read-only alternate to
+  avoid loose objects in the checkout. After inspecting unexpected edits, explicitly resume a
+  stopped writing job with `--adopt-changes`. Save a tree-named patch and event in that attempt,
+  keeping the original evidence. Branch, HEAD, protected inputs and all gates still apply.
+- Review #7, #8 and #12. Hold a common-dir file lock across the flow registry read and save
+  for every caller. Retry writer admission for 250 ms around brief inspections and flag missing
+  exports in SQL-backed listings. Stop output pumps at the drain deadline so late bytes cannot
+  cross transcript sections.
 
 ### Phase 4: resources only for active work
 

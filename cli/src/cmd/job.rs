@@ -26,6 +26,9 @@ pub enum JobCmd {
         /// Explicitly change provider (defaults to the last attempt's provider).
         #[arg(long, short = 'a', value_enum)]
         agent: Option<AgentId>,
+        /// Snapshot inspected edits after a stopped writing attempt, retaining its original patch.
+        #[arg(long)]
+        adopt_changes: bool,
     },
     /// Request cancellation of a live attempt and wait for its supervisor.
     Cancel { id: String },
@@ -113,6 +116,8 @@ struct Job {
     duration_ms: u64,
     result_tree: Option<String>,
     patch_sha256: Option<String>,
+    #[serde(default)]
+    patch_file: Option<String>,
     changed_paths: Vec<String>,
     scope_drift: Vec<String>,
     checks: Vec<Check>,
@@ -180,7 +185,11 @@ pub fn run(ctx: &Ctx, cmd: JobCmd) -> CliResult {
     let mut store = Store::open(root)?;
     match cmd {
         JobCmd::Start(_) => unreachable!(),
-        JobCmd::Resume { id, agent } => return run::resume(ctx, &env, &mut store, &id, agent),
+        JobCmd::Resume {
+            id,
+            agent,
+            adopt_changes,
+        } => return run::resume(ctx, &env, &mut store, &id, agent, adopt_changes),
         JobCmd::Cancel { id } => return cancel(ctx, &mut store, &id),
         JobCmd::Accept {
             id,
@@ -259,8 +268,7 @@ fn accept(
     reason: Option<String>,
 ) -> CliResult {
     let job = store.load(id).map_err(expected)?;
-    let _owner =
-        store::owner(&store.dir(&job))?.ok_or_else(|| CliError::expected("job is running"))?;
+    let _owner = store::writer(&store.dir(&job)).map_err(expected)?;
     let mut job = store.load(id).map_err(expected)?;
     if job.status != Status::ReadyForReview {
         return Err(CliError::expected(

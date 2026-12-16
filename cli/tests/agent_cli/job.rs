@@ -373,9 +373,29 @@ fn explicit_full_requires_confirmation_and_base_permission_on_local_branch() {
 
 #[test]
 fn verification_cannot_change_the_reviewed_tree_or_hide_index_drift() {
-    let s = fixture("[agents.verify.default]\ncommands=['echo changed >>src/result']");
+    let s = fixture("[agents.verify.default]\ncommands=['test -f $HOME/fixed || echo changed >>src/result', 'touch $HOME/later']");
     let v = start(&s, 2);
     assert!(v["reason"].as_str().unwrap().contains("changed"));
+    assert!(!s.home.join("later").exists());
+    let id = v["id"].as_str().unwrap();
+    cmd(&s).args(["resume", id]).assert().code(2);
+    write(&s.home, "fixed", "");
+    s.fake("claude", "grep changed src/result");
+    let next = result(&s, &["resume", id, "--adopt-changes"], 0);
+    assert_eq!(next["attempt"], 2);
+    let d = dir(&s, &v);
+    assert!(!fs::read_to_string(d.join("attempt-1/changes.patch"))
+        .unwrap()
+        .contains("+changed"));
+    assert!(fs::read_to_string(d.join(format!(
+        "attempt-1/adopted-{}.patch",
+        next["result_tree"].as_str().unwrap()
+    )))
+    .unwrap()
+    .contains("+changed"));
+    assert!(fs::read_to_string(d.join("events.jsonl"))
+        .unwrap()
+        .contains("adopted"));
     let s = fixture(VERIFY);
     s.fake(
         "claude",
@@ -735,4 +755,55 @@ fn nested_policy_is_pinned_and_reloaded_on_resume() {
     let next = result(&s, &["resume", v["id"].as_str().unwrap()], 0);
     assert_eq!(next["project"], "sub");
     assert_eq!(next["checks"][0]["exit_code"], 0);
+}
+
+#[test]
+fn snapshots_stay_in_attempt_objects_and_missing_exports_do_not_break_listing() {
+    let s = fixture(VERIFY);
+    let v = start(&s, 0);
+    let hash = v["result_tree"].as_str().unwrap();
+    let path = format!("objects/{}/{}", &hash[..2], &hash[2..]);
+    let d = dir(&s, &v);
+    assert!(d.join("attempt-1").join(&path).is_file());
+    assert!(!s.project.join(".git").join(path).exists());
+    fs::remove_dir_all(d).unwrap();
+    let jobs = result(&s, &["status"], 0);
+    assert!(jobs[0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("missing job directory"));
+}
+
+#[test]
+fn concurrent_starts_share_one_new_checkout_and_slot() {
+    let s = fixture(VERIFY);
+    let run = || {
+        cmd(&s)
+            .args([
+                "start",
+                "SWA-3",
+                "--goal",
+                "edit",
+                "--agent",
+                "claude",
+                "--allow",
+                "src/",
+                "--branch",
+                "feat/work",
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    std::thread::scope(|scope| {
+        let first = scope.spawn(run);
+        let second = run();
+        assert_ne!(first.join().unwrap(), second);
+    });
+    assert_eq!(s.log().lines().count(), 1);
+    let reg: Value =
+        serde_json::from_slice(&fs::read(s.project.join(".git/midas-instances.json")).unwrap())
+            .unwrap();
+    assert_eq!(reg["instances"].as_array().unwrap().len(), 1);
 }

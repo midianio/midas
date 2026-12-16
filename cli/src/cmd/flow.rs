@@ -498,6 +498,7 @@ fn register_worktree(
         .map_err(|e| CliError::expected(e.to_string()))?;
     repo.save(&reg).map_err(CliError::tool)?;
 
+    drop(reg);
     let mut wcfg = cfg.clone();
     wcfg.port = inst.port(cfg.port);
     env::write_api_env_in(&wcfg, &inst.path)?;
@@ -1326,6 +1327,7 @@ fn end(ctx: &Ctx, cfg: &FlowConfig, name: Option<String>, delete_data: bool) -> 
         ),
         None => None,
     };
+    drop(reg);
     if let Some(inst) = target {
         return end_worktree(ctx, cfg, &repo, inst, delete_data);
     }

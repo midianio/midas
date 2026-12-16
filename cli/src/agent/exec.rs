@@ -328,6 +328,7 @@ fn pump(
     keep: usize,
     echo: Option<crate::core::Output>,
     log: Option<Log>,
+    stopped: Arc<AtomicBool>,
 ) -> (Arc<Mutex<Vec<u8>>>, std::thread::JoinHandle<()>) {
     let buf = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&buf);
@@ -337,8 +338,16 @@ fn pump(
             match from.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    if stopped.load(Ordering::Acquire) {
+                        break;
+                    }
                     if let Some(log) = &log {
                         let mut sink = log.lock().unwrap_or_else(|p| p.into_inner());
+                        // run_logged also takes this lock after stopping us, so no
+                        // delayed write can cross the next transcript header.
+                        if stopped.load(Ordering::Acquire) {
+                            break;
+                        }
                         if let Ok(file) = &mut *sink {
                             if let Err(e) = file.write_all(&chunk[..n]) {
                                 *sink = Err(e);
@@ -454,6 +463,7 @@ impl ProcessRunner {
                 let _ = pipe.write_all(text.as_bytes());
             });
         }
+        let stopped = Arc::new(AtomicBool::new(false));
         let (out_buf, out_thread) = pump(
             child.stdout.take().expect("stdout is piped"),
             if log.is_some() {
@@ -463,12 +473,14 @@ impl ProcessRunner {
             },
             log.as_ref().and(self.echo),
             log.clone(),
+            stopped.clone(),
         );
         let (err_buf, err_thread) = pump(
             child.stderr.take().expect("stderr is piped"),
             STDERR_KEEP,
             self.echo,
             log,
+            stopped.clone(),
         );
 
         let mut outcome = Outcome::default();
@@ -496,6 +508,7 @@ impl ProcessRunner {
         while !(out_thread.is_finished() && err_thread.is_finished()) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
+        stopped.store(true, Ordering::Release);
         let take = |b: &Arc<Mutex<Vec<u8>>>| {
             String::from_utf8_lossy(&b.lock().unwrap_or_else(|p| p.into_inner())).into_owned()
         };
@@ -1290,6 +1303,22 @@ mod tests {
         };
         let o = r.run(&inv, Path::new("."), &[], Duration::from_secs(5));
         assert!(o.spawn_error.is_some());
+    }
+
+    #[test]
+    fn stopped_pump_ignores_late_bytes() {
+        let file = tempfile::tempfile().unwrap();
+        let sink = Arc::new(Mutex::new(Ok(file.try_clone().unwrap())));
+        let (buf, handle) = pump(
+            &b"late"[..],
+            32,
+            None,
+            Some(sink),
+            Arc::new(AtomicBool::new(true)),
+        );
+        handle.join().unwrap();
+        assert!(buf.lock().unwrap().is_empty());
+        assert_eq!(file.metadata().unwrap().len(), 0);
     }
 
     #[test]

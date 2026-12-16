@@ -28,6 +28,9 @@ pub struct Instance {
 pub struct Registry {
     #[serde(default)]
     pub instances: Vec<Instance>,
+    // Hold through read/modify/save. The inode must outlive registry rewrites.
+    #[serde(skip)]
+    lock: Option<std::fs::File>,
 }
 
 /// Where a checkout sits in its repo: the shared registry location plus the main worktree.
@@ -92,15 +95,23 @@ impl Repo {
     }
 
     pub fn load(&self) -> Result<Registry> {
-        match std::fs::read_to_string(self.registry_path()) {
+        let lock = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(self.common_dir.join("midas-instances.lock"))?;
+        lock.lock()?;
+        let mut registry: Registry = match std::fs::read_to_string(self.registry_path()) {
             Ok(s) => serde_json::from_str(&s)
                 .map_err(|e| anyhow!("{}: {e}", self.registry_path().display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Registry::default()),
-            Err(e) => Err(e.into()),
-        }
+            Err(e) => Err(anyhow::Error::from(e)),
+        }?;
+        registry.lock = Some(lock);
+        Ok(registry)
     }
 
     pub fn save(&self, reg: &Registry) -> Result<()> {
+        anyhow::ensure!(reg.lock.is_some(), "registry was not locked");
         let mut text = serde_json::to_string_pretty(reg)?;
         text.push('\n');
         std::fs::write(self.registry_path(), text)?;
@@ -312,6 +323,35 @@ mod tests {
             name: "maps".into(),
             slot: 1,
         }
+    }
+
+    #[test]
+    fn concurrent_registry_edits_cannot_lose_a_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let repo = Repo {
+            common_dir: root.clone(),
+            main_worktree: root.clone(),
+            toplevel: root.clone(),
+        };
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let repo = &repo;
+                scope.spawn(move || {
+                    let mut reg = repo.load().unwrap();
+                    reg.add(&format!("w{i}"), &repo.toplevel, "").unwrap();
+                    repo.save(&reg).unwrap();
+                });
+            }
+        });
+        let slots: Vec<_> = repo
+            .load()
+            .unwrap()
+            .instances
+            .iter()
+            .map(|i| i.slot)
+            .collect();
+        assert_eq!(slots, (1..=8).collect::<Vec<_>>());
     }
 
     #[test]

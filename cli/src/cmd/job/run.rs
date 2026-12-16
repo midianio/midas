@@ -223,6 +223,7 @@ pub(super) fn start(ctx: &Ctx, env: &Env, root: PathBuf, args: Start) -> CliResu
         answer: String::new(),
         result_tree: None,
         patch_sha256: None,
+        patch_file: None,
         changed_paths: vec![],
         scope_drift: vec![],
         checks: vec![],
@@ -475,7 +476,7 @@ impl Run<'_> {
             }
         }
         workspace::check_local(job)?;
-        workspace::checkpoint(job, &self.attempt)?;
+        workspace::snapshot(job, &self.attempt, false)?;
         self.store.save(job, "checkpoint")?;
         workspace::validate(job)?;
         let read_only = job.permission == Permission::ReadOnly;
@@ -606,10 +607,11 @@ pub(super) fn resume(
     store: &mut Store,
     id: &str,
     agent: Option<AgentId>,
+    adopt_changes: bool,
 ) -> CliResult {
     let job = store.inspect(id).map_err(expected)?;
     let dir = store.dir(&job);
-    let _owner = store::owner(&dir)?.ok_or_else(|| CliError::expected("job is running"))?;
+    let _owner = store::writer(&dir).map_err(expected)?;
     let mut job = store.load(id).map_err(expected)?;
     if !matches!(
         job.status,
@@ -625,13 +627,21 @@ pub(super) fn resume(
     authorize(ctx, &mut job.brief, &shared.config, job.permission)?;
     workspace::validate_config(&job.worktree, &job.project).map_err(expected)?;
     let settings = workspace::settings(&repo, &job.project, env, shared).map_err(expected)?;
-    if job.result_tree.is_some() {
-        workspace::unchanged(&job, &dir).map_err(expected)?;
+    let previous = dir.join(format!("attempt-{}", job.attempt));
+    if adopt_changes {
+        if job.permission == Permission::ReadOnly || job.result_tree.is_none() {
+            return Err(CliError::expected(
+                "--adopt-changes needs a stopped writing checkpoint",
+            ));
+        }
+        workspace::snapshot(&mut job, &previous, true)?;
+        store.save(&job, "adopted")?;
+    } else if job.result_tree.is_some() {
+        workspace::unchanged(&job, &previous).map_err(expected)?;
     } else {
         // A hard crash may leave edits before the first checkpoint. Save them
         // against the abandoned attempt before permitting another launch.
-        let previous = dir.join(format!("attempt-{}", job.attempt));
-        workspace::checkpoint(&mut job, &previous)?;
+        workspace::snapshot(&mut job, &previous, false)?;
         store.save(&job, "recovered")?;
     }
     let (agent, model, preflight) = route_job(
@@ -659,6 +669,7 @@ pub(super) fn resume(
     job.answer.clear();
     job.result_tree = None;
     job.patch_sha256 = None;
+    job.patch_file = None;
     launch(ctx, env, store, &mut job, &settings, preflight)
 }
 

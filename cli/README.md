@@ -289,7 +289,9 @@ provider reviews the brief, answer and exact patch (up to 1 MiB). The reviewer m
 Resume explicitly in the same worktree at the saved HEAD and tree. A new attempt gets the prior
 report and current base policy. The provider stays the same unless changed with `--agent`.
 If the supervisor died before checkpointing, inspect the checkout first. Resume snapshots the
-remaining edits before proceeding. No background daemon, resource queue or systemd unit is used.
+remaining edits before proceeding. If a check or reviewer changed files after the checkpoint,
+inspect them and use `midas job resume J123 --adopt-changes` for a writing job. The original
+patch stays in the attempt alongside the adopted snapshot. HEAD and branch must still match. No background daemon, resource queue or systemd unit is used.
 
 **Human decision.** The job stops at `ready-for-review`. Inspect the patch and commit it yourself
 in the job checkout. Acceptance checks the job branch tip against the verified tree and requires

@@ -64,6 +64,17 @@ pub(super) fn owner(dir: &Path) -> Result<Option<File>> {
     }
 }
 
+/// A short inspection/export can overlap a human command. Bound the wait for a live job.
+pub(super) fn writer(dir: &Path) -> Result<File> {
+    for _ in 0..25 {
+        if let Some(lock) = owner(dir)? {
+            return Ok(lock);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    bail!("job is running")
+}
+
 impl Store {
     pub fn open(root: PathBuf) -> Result<Self> {
         private_dir(&root.join("jobs"))?;
@@ -130,8 +141,12 @@ impl Store {
     }
 
     pub fn inspect(&mut self, id: &str) -> Result<Job> {
-        let job = self.load(id)?;
+        let mut job = self.load(id)?;
         let dir = self.dir(&job);
+        if !dir.try_exists()? {
+            job.reason = format!("{} (missing job directory)", job.reason);
+            return Ok(job);
+        }
         if let Some(_owner) = owner(&dir)? {
             // The old owner may have finished while we acquired the lock.
             let mut job = self.load(id)?;
@@ -167,7 +182,7 @@ impl Store {
             }
             if let Some(hash) = &job.patch_sha256 {
                 sqlx::query("INSERT OR REPLACE INTO artifacts VALUES(?,?,?,?)").bind(&job.id).bind(job.attempt)
-                    .bind(format!("attempt-{}/changes.patch",job.attempt)).bind(hash).execute(&mut *tx).await?;
+                    .bind(format!("attempt-{}/{}",job.attempt,job.patch_file.as_deref().unwrap_or("changes.patch"))).bind(hash).execute(&mut *tx).await?;
             }
             sqlx::query("INSERT INTO events(job,body) VALUES(?,?)").bind(&job.id).bind(body.to_string()).execute(&mut *tx).await?;
             tx.commit().await
@@ -223,6 +238,18 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writer_waits_for_a_brief_inspection() {
+        let temp = tempfile::tempdir().unwrap();
+        let inspector = owner(temp.path()).unwrap().unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            drop(inspector);
+        });
+        assert!(writer(temp.path()).is_ok());
+        release.join().unwrap();
+    }
 
     #[test]
     fn migrations_reopen_and_refuse_future_versions() {

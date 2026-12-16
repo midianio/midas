@@ -18,7 +18,11 @@ fn git_cmd(root: &Path) -> Command {
 }
 
 pub(super) fn git(root: &Path, args: &[&str]) -> Result<String> {
-    let out = git_cmd(root).args(args).output()?;
+    git_output(git_cmd(root), args)
+}
+
+fn git_output(mut cmd: Command, args: &[&str]) -> Result<String> {
+    let out = cmd.args(args).output()?;
     ensure!(
         out.status.success(),
         "git {} failed: {}",
@@ -261,6 +265,27 @@ pub(super) fn allowed(brief: &Brief) -> Result<GlobSet> {
     Ok(set.build()?)
 }
 
+// Keep new blobs and trees with the attempt. Read the repository only as an alternate.
+fn snapshot_cmd(job: &Job, dir: &Path) -> Result<Command> {
+    let objects = dir.join("objects");
+    super::store::private_dir(&objects)?;
+    let alternate = git(
+        &job.worktree,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ],
+    )?;
+    let mut cmd = git_cmd(&job.worktree);
+    cmd.env("GIT_OBJECT_DIRECTORY", objects).env(
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        std::env::join_paths([alternate])?,
+    );
+    Ok(cmd)
+}
+
 /// Construct the prospective commit tree from tracked and nonignored untracked
 /// files. Use a private index so the user's staging area is never disturbed.
 pub(super) fn tree(job: &Job, dir: &Path) -> Result<String> {
@@ -271,7 +296,7 @@ pub(super) fn tree(job: &Job, dir: &Path) -> Result<String> {
     );
     let index = dir.join("snapshot.index");
     let run = |args: &[&str]| -> Result<String> {
-        let out = git_cmd(root)
+        let out = snapshot_cmd(job, dir)?
             .env("GIT_INDEX_FILE", &index)
             .args(args)
             .output()?;
@@ -290,11 +315,11 @@ pub(super) fn tree(job: &Job, dir: &Path) -> Result<String> {
     Ok(result)
 }
 
-pub(super) fn checkpoint(job: &mut Job, dir: &Path) -> Result<()> {
+pub(super) fn snapshot(job: &mut Job, dir: &Path, adopted: bool) -> Result<()> {
     let result = tree(job, dir)?;
     let root = &job.worktree;
-    let names = git(
-        root,
+    let names = git_output(
+        snapshot_cmd(job, dir)?,
         &[
             "diff",
             "--no-renames",
@@ -305,8 +330,13 @@ pub(super) fn checkpoint(job: &mut Job, dir: &Path) -> Result<()> {
             "--",
         ],
     )?;
-    let patch = dir.join("changes.patch");
-    let status = git_cmd(root)
+    let filename = if adopted {
+        format!("adopted-{result}.patch")
+    } else {
+        "changes.patch".to_owned()
+    };
+    let patch = dir.join(&filename);
+    let status = snapshot_cmd(job, dir)?
         .args([
             "diff",
             "--binary",
@@ -324,6 +354,7 @@ pub(super) fn checkpoint(job: &mut Job, dir: &Path) -> Result<()> {
     fs::copy(&patch, dir.parent().unwrap().join("changes.patch"))?;
     let mut hash = Sha256::new();
     std::io::copy(&mut File::open(&patch)?, &mut hash)?;
+    job.patch_file = Some(filename);
     job.patch_sha256 = Some(format!("{:x}", hash.finalize()));
     job.result_tree = Some(result);
     // Also count staged-only edits hidden by a different working copy.
