@@ -248,14 +248,20 @@ examples and recovery steps. All seven commands support `--json`.
 - Enable the workspace SQLx SQLite feature. It bundles SQLite for a self-contained CLI and
   reuses the existing Tokio runtime dependency. Schema v1 uses `PRAGMA user_version` and
   transactions for jobs, attempts, patch hashes, events and outcomes. Defer task tables to Phase 6.
-- Matt, 2026-12-16. Expire private job history 30 days after acceptance or rejection.
-  Only those outcomes end the resume and review lifecycle. Even cancellation can resume.
-  Skip busy owners and any job referenced by a task, including closed tasks. Backfill
-  stores independent briefs. Leave tasks, the queue, running jobs, pending reviews and all
-  stopped attempts intact. On job starts, resumes, decisions, queue additions and context
-  previews, remove eligible SQL history transactionally. Schema v4 records directories
-  pending deletion so a crash or filesystem failure can be retried without guessing which
-  directories are safe. No daemon or checkout removal.
+- Matt, 2026-12-16, answer review #6 and #8. Never expire anything a job needs to
+  resume. After 30 days from the last job update, expire accepted and rejected outcomes,
+  including accepted jobs of closed tasks. Keep the task summary, brief, generation,
+  job ID and dependencies. Protect open, claimed and review work through both
+  `tasks.job_id` and the job's saved task ID. A stopped attempt releases the former.
+  Treat failed, cancelled and interrupted jobs as abandoned only when their task has
+  closed or been removed. Standalone stops can still resume. A missing checkout alone
+  proves nothing. Preserve auth and quota stops, running jobs, busy owners and pending
+  reviews. Backfill stores independent briefs.
+- Run maintenance on starts, resumes, decisions, queue additions and context previews.
+  Exercise each trigger through the CLI with aged jobs. Remove eligible SQL history
+  transactionally. Schema v4 records directories pending deletion so a crash or filesystem
+  failure can be retried without guessing which directories are safe. No daemon or
+  checkout removal.
 - Answer review #4 and #7. Check both agent depth variables at the shared cleanup
   entry point. Nested previews skip retention. If a job directory cannot be inspected or
   locked safely, warn with its ID and leave that job for a later pass. Other jobs and

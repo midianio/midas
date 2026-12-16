@@ -51,14 +51,22 @@ impl Store {
                 .bind(cutoff)
                 .execute(&mut *tx)
                 .await?;
-            // Cancelled is resumable. Backfill stores independent briefs, never
-            // job IDs. A task can retain its accepted job even after closure.
+            // Finishing a stopped job clears tasks.job_id, but resume still
+            // uses the job's task ID. Only closure or removal makes that link
+            // unusable. Standalone stops have no equivalent abandonment signal.
             let ids: Vec<String> = sqlx::query_scalar(
-                "SELECT j.id FROM jobs j JOIN outcomes o ON j.id=o.job
+                "SELECT j.id FROM jobs j LEFT JOIN outcomes o ON j.id=o.job
                  WHERE j.updated < ? AND json_valid(j.document)
                    AND j.document->>'$.id'=j.id
-                   AND j.document->>'$.status' IN ('accepted','rejected')
-                   AND NOT EXISTS (SELECT 1 FROM tasks WHERE job_id=j.id)",
+                   AND NOT EXISTS (SELECT 1 FROM tasks WHERE job_id=j.id AND status!='closed')
+                   AND NOT EXISTS (SELECT 1 FROM tasks
+                       WHERE id=j.document->>'$.task.id' AND status!='closed')
+                   AND (
+                     (j.document->>'$.status' IN ('accepted','rejected') AND o.job IS NOT NULL)
+                     OR (j.document->>'$.status' IN ('failed','cancelled','interrupted')
+                         AND json_type(j.document,'$.task.id')='integer'
+                         AND j.document->>'$.task.id'>0)
+                   )",
             )
             .bind(cutoff)
             .fetch_all(&mut *tx)
@@ -118,8 +126,8 @@ impl Store {
                 let expired: bool = self.rt.block_on(
                     sqlx::query_scalar(
                         "SELECT EXISTS(SELECT 1 FROM expired_job_dirs d WHERE d.id=?
-                 AND NOT EXISTS(SELECT 1 FROM jobs WHERE id=d.id)
-                 AND NOT EXISTS(SELECT 1 FROM tasks WHERE job_id=d.id))",
+                         AND NOT EXISTS(SELECT 1 FROM jobs WHERE id=d.id)
+                         AND NOT EXISTS(SELECT 1 FROM tasks WHERE job_id=d.id AND status!='closed'))",
                     )
                     .bind(id)
                     .fetch_one(&mut self.db),
@@ -152,7 +160,7 @@ mod tests {
     }
 
     #[test]
-    fn only_unreferenced_final_verdicts_and_old_blob_facts_expire() {
+    fn settled_history_and_old_blob_facts_expire_but_live_references_survive() {
         let tmp = tempfile::tempdir().unwrap();
         let mut store = Store::open(tmp.path().into()).unwrap();
         let jobs = tmp.path().join("jobs");
@@ -193,7 +201,7 @@ mod tests {
         sql(
             &mut store,
             &format!(
-                "INSERT INTO tasks(project,brief,status,job_id) VALUES('p','{{}}','closed','J9');
+                "INSERT INTO tasks(project,brief,status,job_id) VALUES('p','{{}}','review','J9');
             INSERT INTO backfill(project,document) VALUES('p','queued');
             INSERT INTO context_symbols_v2 VALUES('old','[]',{}),('edge','[]',{cutoff});",
                 cutoff - 1
@@ -229,6 +237,52 @@ mod tests {
         store.prune(cutoff).unwrap();
         assert!(!jobs.join("Jretry").exists());
         assert!(!jobs.join("J11").exists());
+    }
+
+    #[test]
+    fn stopped_jobs_need_evidence_that_resume_is_impossible() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(tmp.path().into()).unwrap();
+        sql(
+            &mut store,
+            "INSERT INTO tasks(id,project,brief,status) VALUES
+            (1,'p','{}','open'),(2,'p','{}','review'),(3,'p','{}','closed'),(4,'p','{}','open');
+            UPDATE tasks SET owner='manual',expires_at=unixepoch()+60,lease_seconds=60 WHERE id=4",
+        );
+        let mut kept = vec![];
+        for status in [
+            "failed",
+            "cancelled",
+            "interrupted",
+            "running",
+            "limited",
+            "blocked: auth",
+            "ready-for-review",
+        ] {
+            for task in [
+                json!(1),
+                json!(2),
+                json!(3),
+                json!(4),
+                json!(5),
+                json!(null),
+                json!("bad"),
+            ] {
+                let id = format!("J{}", kept.len());
+                let doc = json!({"id":id, "status":status,"task":{"project":"p","id":task}});
+                sql(
+                    &mut store,
+                    &format!("INSERT INTO jobs VALUES('{id}',1,'{doc}')"),
+                );
+                let abandoned = matches!(task.as_i64(), Some(3 | 5));
+                kept.push(!abandoned || !matches!(status, "failed" | "cancelled" | "interrupted"));
+            }
+        }
+        assert!(store.prune(2).unwrap().is_empty());
+        let ids = store.ids().unwrap();
+        for (i, keep) in kept.into_iter().enumerate() {
+            assert_eq!(ids.contains(&format!("J{i}")), keep, "J{i}");
+        }
     }
 
     #[test]

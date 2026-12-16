@@ -2510,3 +2510,56 @@ exit 1
     );
     assert!(s.log().is_empty());
 }
+
+#[test]
+fn start_resume_and_accept_each_expire_history_without_losing_a_resumable_job() {
+    let s = fixture("[agents.verify.default]\ncommands=['test -f \"$HOME/pass\"']");
+    write(&s.home, "pass", "");
+    let launch = |code| {
+        result(
+            &s,
+            &[
+                "start",
+                "SWA-1",
+                "--goal",
+                "inspect",
+                "--permission",
+                "read-only",
+                "-a",
+                "codex",
+            ],
+            code,
+        )
+    };
+    let mut settled = vec![];
+    for _ in 0..3 {
+        let job = launch(0);
+        result(&s, &["accept", job["id"].as_str().unwrap()], 0);
+        settled.push(job);
+    }
+    let age = |job: &Value| {
+        assert!(dir(&s, job).exists());
+        state_sql(
+            &s,
+            &format!(
+                "UPDATE jobs SET updated=0 WHERE id='{}'",
+                job["id"].as_str().unwrap()
+            ),
+        );
+    };
+    age(&settled[0]);
+    fs::remove_file(s.home.join("pass")).unwrap();
+    let failed = launch(2);
+    assert!(!dir(&s, &settled[0]).exists());
+    assert_eq!(failed["status"], "failed");
+    let id = failed["id"].as_str().unwrap();
+    age(&failed);
+    age(&settled[1]);
+    write(&s.home, "pass", "");
+    assert_eq!(result(&s, &["resume", id], 0)["attempt"], 2);
+    assert!(!dir(&s, &settled[1]).exists());
+    age(&settled[2]);
+    result(&s, &["accept", id], 0);
+    assert!(!dir(&s, &settled[2]).exists());
+    assert_eq!(result(&s, &["status"], 0).as_array().unwrap().len(), 1);
+}

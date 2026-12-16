@@ -405,11 +405,7 @@ async fn execute(
     let mut tasks = select(&mut tx, key, id, unlinked).await?;
     tasks.retain_mut(|task| {
         let unclaimed = task.status == "open" && task.expires_at.is_none();
-        let expired_job = if unclaimed {
-            task.job_id.take()
-        } else {
-            None
-        };
+        let expired_job = if unclaimed { task.job_id.take() } else { None };
         if task.brief.as_ref().is_none_or(linked) {
             return !unlinked;
         }

@@ -386,7 +386,7 @@ claim is live. Listing ready work does not reserve it.
 
 Use `midas task unblock 3 2` to remove that edge. To abandon open, unclaimed work, first
 remove any edges that depend on it, then run `midas task remove 3`. Removal drops its own
-prerequisites and preserves job history. It never marks the work completed.
+prerequisites. Abandoned jobs remain subject to the retention window. It never marks the work completed.
 
 **Older tasks.** Run `midas task unlinked` to find open, unclaimed tasks with missing or malformed
 labels, including blocked work. `show` and otherwise eligible entries in `ready` also display a diagnostic `reason`.
@@ -555,11 +555,15 @@ earlier patches and required reviews. These files can contain private source and
 Jobs survive checkout removal.
 
 **Retention.** Job starts, resumes, decisions, queue additions and context previews clean up
-local state without a daemon. After 30 days from acceptance or rejection, midas removes the
-job, attempts, events, outcome, artifact records and `jobs/<id>/` directory. A task reference
-protects the job, even after the task closes. Cleanup skips busy jobs, pending reviews and
-all resumable states, including cancellation, interruption, failure, auth and quota stops.
-Tasks, queued briefs and checkouts never expire. Failed directory cleanup retries on a later write.
+local state without a daemon. After 30 days from the last job update, midas can remove
+accepted and rejected jobs, their attempts, events, outcomes, artifact records and
+`jobs/<id>/` directories. Closed tasks retain their brief, status, generation, job ID and
+dependencies even after the job expires. Open, claimed and review tasks protect their jobs.
+
+Cancelled, failed and interrupted jobs expire only if their task has closed or been
+removed. Standalone stopped jobs remain resumable. Cleanup skips busy owners, running jobs,
+pending reviews, auth and quota stops. Tasks, queued briefs and checkouts never expire.
+Failed directory cleanup retries on a later write.
 An unsafe directory produces a warning and leaves that job for a later pass. Nested agent
 previews, read-only stats and routing explanations never run retention cleanup.
 

@@ -984,3 +984,45 @@ fn forced_relink_corrects_a_typo_without_changing_the_graph_or_bypassing_claims(
         .code(2);
     assert_eq!(task(&s, &["show", "1"])["brief"]["swa"], "SWA-1");
 }
+
+#[test]
+fn expired_closed_job_leaves_the_task_summary_and_dependencies_intact() {
+    let s = fixture("");
+    task(&s, &["add", "inspect", "--swa", "SWA-1"]);
+    task(&s, &["add", "next", "--swa", "SWA-2", "--blocked-by", "1"]);
+    let job = result(&s, &["start", "--task", "1", "-a", "codex"], 0);
+    let id = job["id"].as_str().unwrap();
+    result(&s, &["accept", id], 0);
+    let closed = task(&s, &["show", "1"]);
+    assert_eq!(closed["status"], "closed");
+    assert_eq!(closed["job_id"], id);
+    state_sql(&s, "UPDATE jobs SET updated=unixepoch('now','-31 days')");
+    let owner = fs::File::open(dir(&s, &job).join("owner.lock")).unwrap();
+    owner.lock().unwrap();
+    let enqueue = || result(&s, &["queue", "add", "SWA-3", "--goal", "later"], 0);
+    enqueue();
+    assert!(dir(&s, &job).exists());
+    drop(owner);
+    enqueue();
+    assert!(!dir(&s, &job).exists());
+    assert_eq!(result(&s, &["status"], 0), json!([]));
+    assert_eq!(task(&s, &["show", "1"]), closed);
+    assert_eq!(task(&s, &["ready"])[0]["blocked_by"], json!([1]));
+}
+
+#[test]
+fn failed_job_survives_an_open_task_and_expires_only_after_removal() {
+    let s = fixture("[agents.verify.default]\ncommands=['false']");
+    task(&s, &["add", "inspect", "--swa", "SWA-1"]);
+    let job = result(&s, &["start", "--task", "1", "-a", "codex"], 2);
+    assert_eq!(job["status"], "failed");
+    let id = job["id"].as_str().unwrap();
+    state_sql(&s, "UPDATE jobs SET updated=0");
+    let resumed = result(&s, &["resume", id], 2);
+    assert_eq!(resumed["attempt"], 2);
+    state_sql(&s, "UPDATE jobs SET updated=0");
+    task(&s, &["remove", "1"]);
+    result(&s, &["queue", "add", "SWA-2", "--goal", "later"], 0);
+    assert!(!dir(&s, &job).exists());
+    assert_eq!(result(&s, &["status"], 0), json!([]));
+}
