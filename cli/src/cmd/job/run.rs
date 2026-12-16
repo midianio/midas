@@ -422,11 +422,13 @@ fn route_job(
     let now = quota::now_epoch();
     let candidates = agent::candidates(settings, now);
     let routing = &settings.shared.config.routing;
+    let classification = classify(&brief.goal, "");
     let decision = route::route(
         &candidates,
         &route::Request {
             permission,
-            classification: classify(&brief.goal, ""),
+            outcomes: crate::cmd::job::stats::learning(ctx, env, classification.task),
+            classification,
             strategy: settings.strategy(),
             soft_limit: routing.soft_limit,
             hard_limit: routing.hard_limit,

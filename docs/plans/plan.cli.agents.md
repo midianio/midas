@@ -572,6 +572,15 @@ See the [task guide](../../cli/README.md#local-tasks-and-claims) for the CLI and
   average over acceptances. Do not add cache subcounts twice. Return null without a denominator
   or for token averages with any unmetered acceptance, and show metered coverage.
 
+- Use only explicit acceptances and rejections for each agent and category. Below ten
+  decisions use the static prior unchanged. At ten or more use 75% prior and 25% observed
+  acceptance. Keep a static majority because these samples are selective and can include
+  multiple writers. Show prior, observed rate, count, weight and effective fit in explain.
+  Use the same calculation in one-shot runs, job writer routing and backfill. Reviewers and
+  councils retain static fit because job decisions do not rate their review quality.
+  Leave eligibility, permission, forced selection, fallback and quota checks intact.
+  Missing history is normal. Warn and use priors if history cannot be read.
+
 ## Ported, changed, dropped
 
 | air feature | In midas |

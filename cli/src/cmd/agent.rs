@@ -234,11 +234,13 @@ fn route_prompt(ctx: &Ctx, args: &RouteArgs, allow_nested: bool) -> Result<Route
     );
     let now = quota::now_epoch();
     let candidates = candidates(&settings, now);
+    let classification = classify(prompt, &context);
     let decision = route::route(
         &candidates,
         &Request {
             permission,
-            classification: classify(prompt, &context),
+            outcomes: crate::cmd::job::stats::learning(ctx, &env, classification.task),
+            classification,
             strategy: args.strategy.unwrap_or_else(|| settings.strategy()),
             soft_limit: policy.routing.soft_limit,
             hard_limit: policy.routing.hard_limit,
@@ -351,6 +353,10 @@ fn explain(ctx: &Ctx, args: RouteArgs) -> CliResult {
                 "  {mark} {:<7} {:>6.1}  task {:.1} · quota {:.1} · pacing {:+.1} · pref {:.1} · penalty {:.1}\n",
                 sc.agent.as_str(), sc.total, sc.task, sc.quota, sc.pacing, sc.preference, sc.penalty
             ));
+            let fit = sc.affinity;
+            let observed = fit.observed.map_or_else(||"unknown".into(),|rate|format!("{:.1}%",rate*100.0));
+            o.push_str(&format!("      prior {:.1}% · observed {observed} ({} decisions) · weight {:.0}% · fit {:.1}%\n",
+                fit.prior*100.0,fit.samples,fit.weight*100.0,fit.effective*100.0));
             for line in &sc.reasons {
                 o.push_str(&format!("      {}\n", s.dim(line)));
             }

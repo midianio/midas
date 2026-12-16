@@ -213,6 +213,8 @@ fn plan(
     let request = Request {
         permission: Permission::ReadOnly,
         classification: input.classification.clone(),
+        // Human decisions rate the writing job. They are not reviewer evaluations.
+        outcomes: BTreeMap::new(),
         strategy,
         soft_limit: routing.soft_limit,
         hard_limit: routing.hard_limit,

@@ -27,6 +27,8 @@ pub struct Candidate {
 pub struct Request {
     pub permission: Permission,
     pub classification: Classification,
+    /// Explicit human decisions for this category only.
+    pub outcomes: BTreeMap<AgentId, Outcomes>,
     pub strategy: Strategy,
     pub soft_limit: f64,
     pub hard_limit: f64,
@@ -38,6 +40,37 @@ pub struct Request {
     pub excluded: BTreeMap<AgentId, String>,
     /// Unix seconds.
     pub now: i64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Outcomes {
+    pub accepted: u64,
+    pub decided: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Affinity {
+    pub prior: f64,
+    pub observed: Option<f64>,
+    pub samples: u64,
+    pub weight: f64,
+    pub effective: f64,
+}
+
+impl Outcomes {
+    fn blend(self, prior: f64) -> Affinity {
+        let observed = (self.decided > 0).then(|| self.accepted as f64 / self.decided as f64);
+        // Keep a static majority even for high-volume categories. Human verdicts
+        // are selected samples and measure the whole job, not just the last writer.
+        let weight = if self.decided >= 10 { 0.25 } else { 0.0 };
+        Affinity {
+            prior,
+            observed,
+            samples: self.decided,
+            weight,
+            effective: prior * (1.0 - weight) + observed.unwrap_or(prior) * weight,
+        }
+    }
 }
 
 /// Why an agent cannot be picked at all. `Exhausted` is the only state recovery may override.
@@ -53,6 +86,7 @@ pub enum Blocked {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Score {
+    pub affinity: Affinity,
     pub agent: AgentId,
     pub eligible: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -129,8 +163,9 @@ fn pacing_delta(windows: &[&Window], now: i64) -> (f64, Vec<String>) {
     }
 }
 
-fn blocked_score(agent: AgentId, blocked: Blocked, why: String) -> Score {
+fn blocked_score(affinity: Affinity, agent: AgentId, blocked: Blocked, why: String) -> Score {
     Score {
+        affinity,
         agent,
         eligible: false,
         blocked: Some(blocked),
@@ -147,18 +182,32 @@ fn blocked_score(agent: AgentId, blocked: Blocked, why: String) -> Score {
 }
 
 fn score_agent(agent: AgentId, c: &Candidate, req: &Request, max_today_tokens: u64) -> Score {
+    let prior = req
+        .classification
+        .affinities
+        .get(&agent)
+        .copied()
+        .unwrap_or(0.7);
+    let affinity = req
+        .outcomes
+        .get(&agent)
+        .copied()
+        .unwrap_or_default()
+        .blend(prior);
     if agent == AgentId::Agy && req.permission == Permission::ReadOnly {
         return blocked_score(
+            affinity,
             agent,
             Blocked::UnsupportedPermission,
             super::adapter::AGY_READ_ONLY.into(),
         );
     }
     if let Some(why) = req.excluded.get(&agent) {
-        return blocked_score(agent, Blocked::Excluded, why.clone());
+        return blocked_score(affinity, agent, Blocked::Excluded, why.clone());
     }
     if !c.settings.installed {
         return blocked_score(
+            affinity,
             agent,
             Blocked::NotInstalled,
             format!("`{agent}` is not on PATH"),
@@ -166,6 +215,7 @@ fn score_agent(agent: AgentId, c: &Candidate, req: &Request, max_today_tokens: u
     }
     if !c.settings.enabled {
         return blocked_score(
+            affinity,
             agent,
             Blocked::Disabled,
             "disabled in midas.local.toml".into(),
@@ -239,16 +289,10 @@ fn score_agent(agent: AgentId, c: &Candidate, req: &Request, max_today_tokens: u
     };
 
     // --- task fit ---
-    let affinity = req
-        .classification
-        .affinities
-        .get(&agent)
-        .copied()
-        .unwrap_or(0.7);
-    let task = affinity * task_max;
+    let task = affinity.effective * task_max;
     reasons.push(format!(
         "task fit {}% ({})",
-        pct(affinity),
+        pct(affinity.effective),
         req.classification.task.as_str()
     ));
 
@@ -344,6 +388,7 @@ fn score_agent(agent: AgentId, c: &Candidate, req: &Request, max_today_tokens: u
     }
 
     Score {
+        affinity,
         agent,
         eligible: !exhausted,
         blocked: exhausted.then_some(Blocked::Exhausted),
@@ -519,6 +564,7 @@ mod tests {
         Request {
             permission: Permission::WorkspaceWrite,
             classification: classify(prompt, ""),
+            outcomes: BTreeMap::new(),
             strategy: Strategy::Hybrid,
             soft_limit: 0.85,
             hard_limit: 0.98,
@@ -757,5 +803,66 @@ mod tests {
         assert_eq!(d.selected, AgentId::Claude);
         let again = route(&c, &request("hello")).unwrap();
         assert_eq!(d.fallback_order, again.fallback_order);
+    }
+
+    #[test]
+    fn learning_changes_only_fit_never_admission_or_explicit_selection() {
+        let mut req = request("refactor parser");
+        let mut candidates = all([0.1; 4]);
+        let prior = route(&candidates, &req).unwrap();
+        req.outcomes.insert(
+            AgentId::Claude,
+            Outcomes {
+                accepted: 0,
+                decided: 9,
+            },
+        );
+        let small = route(&candidates, &req).unwrap();
+        assert_eq!(small.ranking[0].total, prior.ranking[0].total);
+        assert_eq!(small.ranking[0].affinity.weight, 0.0);
+        req.outcomes.insert(
+            AgentId::Claude,
+            Outcomes {
+                accepted: 0,
+                decided: 10,
+            },
+        );
+        let learned = route(&candidates, &req).unwrap();
+        assert_eq!(learned.selected, AgentId::Codex);
+        let fit = learned.score(AgentId::Claude).unwrap().affinity;
+        assert_eq!(fit.effective, fit.prior * 0.75);
+        assert_eq!(fit.observed, Some(0.0));
+        for id in AgentId::ALL {
+            req.outcomes.insert(
+                id,
+                Outcomes {
+                    accepted: 100,
+                    decided: 100,
+                },
+            );
+        }
+        req.permission = Permission::ReadOnly;
+        candidates
+            .get_mut(&AgentId::Codex)
+            .unwrap()
+            .settings
+            .enabled = false;
+        req.excluded.insert(AgentId::Grok, "excluded".into());
+        let only = route(&candidates, &req).unwrap();
+        assert_eq!(only.fallback_order, [AgentId::Claude]);
+        req.forced = Some(AgentId::Agy);
+        assert!(route(&candidates, &req).is_err());
+        req.forced = Some(AgentId::Codex);
+        assert!(route(&candidates, &req).is_err());
+        req.forced = None;
+        candidates.insert(AgentId::Codex, weekly(AgentId::Codex, 0.999));
+        let d = route(&candidates, &req).unwrap();
+        assert_eq!(
+            d.score(AgentId::Codex).unwrap().blocked,
+            Some(Blocked::Exhausted)
+        );
+        assert_eq!(d.fallback_order, [AgentId::Claude]);
+        req.forced = Some(AgentId::Claude);
+        assert_eq!(route(&candidates, &req).unwrap().selected, AgentId::Claude);
     }
 }

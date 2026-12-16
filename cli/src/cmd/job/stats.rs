@@ -182,3 +182,50 @@ pub fn show(ctx: &Ctx, args: Args) -> CliResult {
         });
     Ok(())
 }
+
+/// Prefer a short read-only query over collecting timing and usage for every route.
+/// Only explicit final decisions qualify, never preflight blocks or retries.
+pub(in crate::cmd) fn learning(
+    ctx: &Ctx,
+    env: &Env,
+    category: Task,
+) -> BTreeMap<AgentId, crate::agent::route::Outcomes> {
+    match decisions(env, category) {
+        Ok(data) => data,
+        Err(e) => {
+            ctx.out.warn(format!(
+                "outcome history unavailable, using static affinities: {e:#}"
+            ));
+            BTreeMap::new()
+        }
+    }
+}
+
+fn decisions(
+    env: &Env,
+    category: Task,
+) -> Result<BTreeMap<AgentId, crate::agent::route::Outcomes>> {
+    let mut data = BTreeMap::new();
+    let Some(mut store) = Store::read_only(env)? else {
+        return Ok(data);
+    };
+    let rows=store.rt.block_on(sqlx::query(
+        "SELECT j.document->'$.agent' AS agent,j.document->'$.category' AS category,
+            CASE WHEN j.document->>'$.category' IS NULL THEN j.document->>'$.brief.goal' END AS goal,
+            sum(o.accepted) AS accepted,count(*) AS decided
+         FROM outcomes o JOIN jobs j ON j.id=o.job
+         WHERE coalesce(j.document->>'$.category',?)=?
+         GROUP BY 1,2,3")
+         .bind(category.as_str()).bind(category.as_str()).fetch_all(&mut store.db))?;
+    for row in rows {
+        let (agent, task) = key(&row)?;
+        if task == category {
+            let sample = data
+                .entry(agent)
+                .or_insert_with(crate::agent::route::Outcomes::default);
+            sample.accepted += u64::try_from(row.try_get::<i64, _>("accepted")?)?;
+            sample.decided += u64::try_from(row.try_get::<i64, _>("decided")?)?;
+        }
+    }
+    Ok(data)
+}

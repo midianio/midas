@@ -147,3 +147,108 @@ fn stats_group_legacy_jobs_failures_and_unknown_tokens_without_inference() {
         3
     );
 }
+
+fn explain(s: &Sandbox, goal: &str) -> Value {
+    let out = command(s)
+        .args([
+            "agent",
+            "explain",
+            "-p",
+            goal,
+            "--strategy",
+            "quality",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    super::json(&out)
+}
+
+#[test]
+fn learning_uses_only_human_decisions_in_this_category_for_explain_and_launch() {
+    let s = fixture("");
+    let goal = "refactor parser";
+    s.fake("claude", "echo done");
+    assert_eq!(explain(&s, goal)["selected"], "claude");
+    assert!(!s.home.join("state/midas").exists());
+    let start = || {
+        result(
+            &s,
+            &[
+                "start",
+                "SWA-31",
+                "--goal",
+                goal,
+                "--permission",
+                "read-only",
+            ],
+            0,
+        )
+    };
+    for n in 0..10 {
+        let job = start();
+        assert_eq!(job["agent"], "claude");
+        if n == 9 {
+            let small = explain(&s, goal);
+            assert_eq!(small["ranking"][0]["affinity"]["samples"], 9);
+            assert_eq!(small["ranking"][0]["affinity"]["weight"], 0.0);
+        }
+        let id = job["id"].as_str().unwrap();
+        if n == 0 {
+            result(&s, &["accept", id], 0);
+        } else {
+            result(&s, &["accept", id, "--reject", "--reason", "missed it"], 0);
+        }
+    }
+    // Legacy jobs without a recorded category count in the same sample.
+    state_sql(
+        &s,
+        "UPDATE jobs SET document=json_remove(document,'$.category') WHERE rowid=1",
+    );
+    let learned = explain(&s, goal);
+    assert_eq!(learned["selected"], "codex", "{learned}");
+    let fit = &learned["ranking"][1]["affinity"];
+    assert_eq!(fit["samples"], 10);
+    assert_eq!(fit["observed"], 0.1);
+    assert_eq!(fit["weight"], 0.25);
+    assert_eq!(
+        fit["prior"],
+        learned["classification"]["affinities"]["claude"]
+    );
+    assert!(fit["effective"].as_f64().unwrap() < fit["prior"].as_f64().unwrap());
+    assert_eq!(
+        explain(&s, "redesign UI")["ranking"][0]["affinity"]["samples"],
+        0
+    );
+    command(&s)
+        .args(["agent", "explain", "-p", goal])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("observed 10.0% (10 decisions)"));
+    assert_eq!(s.log().lines().count(), 10);
+    assert_eq!(start()["agent"], "codex");
+    command(&s)
+        .args(["agent", "run", "-p", goal, "--json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"agent\": \"codex\""));
+}
+
+#[test]
+fn unreadable_history_warns_and_falls_back_to_static_routing() {
+    let s = fixture("");
+    write(&s.home, "state/midas/state.sqlite3", "not a database");
+    command(&s)
+        .args(["agent", "explain", "-p", "refactor parser", "--json"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("using static affinities"))
+        .stdout(predicate::str::contains("\"selected\": \"claude\""));
+    assert_eq!(
+        fs::read_to_string(s.home.join("state/midas/state.sqlite3")).unwrap(),
+        "not a database"
+    );
+    command(&s).arg("stats").assert().code(1);
+    assert!(s.log().is_empty());
+}

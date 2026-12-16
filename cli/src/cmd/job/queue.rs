@@ -302,11 +302,13 @@ fn dispatch(ctx: &Ctx, env: &Env, store: &mut Store, entry: Entry, skipped: &[Sk
     let now = quota::now_epoch();
     let settings = &prep.settings;
     let routing = &settings.shared.config.routing;
+    let classification = classify(&prep.brief.goal, "");
     let ranked = route::rank(
         &agent::candidates(settings, now),
         &route::Request {
             permission: item.permission,
-            classification: classify(&prep.brief.goal, ""),
+            outcomes: crate::cmd::job::stats::learning(ctx, env, classification.task),
+            classification,
             strategy: settings.strategy(),
             soft_limit: routing.soft_limit,
             hard_limit: routing.hard_limit,
