@@ -355,7 +355,7 @@ match. Missing, malformed or conflicting labels exit 3. No command fetches or up
 Standalone jobs, queue entries and context previews do not create tasks.
 
 Workers share one SQLite database under `$XDG_STATE_HOME/midas`. Even listing tasks migrates
-older job databases to v3. Upgrade midas on every client that uses this store before sharing it.
+older job databases to v4. Upgrade midas on every client that uses this store before sharing it.
 The released 0.10 CLI does not use this database. No downgrade is provided.
 
 Run in a Git project or pass `--root`. Linked worktrees share tasks. Group primary checkouts
@@ -549,7 +549,15 @@ midas job accept J456 --reject --reason "Missing the empty-input case"
 `jobs/<id>/` holds private exports, including the brief, manifest, events, patch, checks, log,
 Markdown report, handoff on failure and outcome after a decision. Attempt directories retain
 earlier patches and required reviews. These files can contain private source and diagnostics.
-Jobs survive checkout removal and have no automatic expiry.
+Jobs survive checkout removal.
+
+**Retention.** Job starts, resumes, decisions, queue additions and context previews clean up
+local state without a daemon. After 30 days from acceptance or rejection, midas removes the
+job, attempts, events, outcome, artifact records and `jobs/<id>/` directory. A task reference
+protects the job, even after the task closes. Cleanup skips busy jobs, pending reviews and
+all resumable states, including cancellation, interruption, failure, auth and quota stops.
+Tasks, queued briefs and checkouts never expire. Failed directory cleanup retries on a later write.
+Read-only stats and routing explanations never run cleanup.
 
 With `--json`, listing returns an array, logs return `{id, log}`, and single-job results
 return the manifest. Most fields describe the latest attempt. The `usage` array spans attempts.
@@ -602,7 +610,9 @@ and ignores uncommitted edits, symlinks, env files and personal config.
 
 Previews initialize or upgrade the local job database and can record project aliases
 for task lookup. They cache declaration names by Git blob hash, keeping the newest 4,096
-entries on insertion. They never claim tasks, recover jobs or modify the checkout.
+entries on insertion. Entries expire 30 days after insertion. Cache hits do not extend the
+window. Older entries without dates get 30 days from the v4 upgrade. A miss rebuilds names
+from committed blobs. Previews never claim tasks, recover jobs or modify the checkout.
 
 A task uses its own job history. Otherwise a matching SWA label also links jobs in the same
 repository and project. The brief shows eight recent finished attempts plus the last verification

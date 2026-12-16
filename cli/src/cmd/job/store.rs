@@ -108,7 +108,7 @@ impl Store {
         let version: i64 =
             rt.block_on(sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut db))?;
         ensure!(
-            (1..=3).contains(&version),
+            (1..=4).contains(&version),
             "unsupported job database version {version}, upgrade midas"
         );
         Ok(Some(Self { root, db, rt }))
@@ -141,7 +141,7 @@ impl Store {
                         .execute(&mut *tx)
                         .await?;
                 }
-                1..=3 => {}
+                1..=4 => {}
                 _ => bail!("unsupported job database version {version}, upgrade midas"),
             }
             if version < 2 {
@@ -154,11 +154,11 @@ impl Store {
                     .execute(&mut *tx)
                     .await?;
             }
-            // Additive extensions also apply to existing v3 databases.
-            sqlx::raw_sql("CREATE INDEX IF NOT EXISTS task_blocker ON task_edges(blocker);
-                CREATE TABLE IF NOT EXISTS task_projects(identity TEXT PRIMARY KEY, project TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS context_symbols_v1(blob TEXT PRIMARY KEY, names TEXT NOT NULL);")
-                .execute(&mut *tx).await?;
+            if version < 4 {
+                sqlx::raw_sql(include_str!("retention.sql"))
+                    .execute(&mut *tx)
+                    .await?;
+            }
             tx.commit().await?;
             Ok::<_, anyhow::Error>(db)
         })?;
@@ -529,14 +529,14 @@ mod tests {
         let mut store = Store::open(root.clone()).unwrap();
         store
             .rt
-            .block_on(sqlx::query("PRAGMA user_version=4").execute(&mut store.db))
+            .block_on(sqlx::query("PRAGMA user_version=5").execute(&mut store.db))
             .unwrap();
         drop(store);
         assert!(Store::open(root)
             .err()
             .unwrap()
             .to_string()
-            .contains("version 4, upgrade midas"));
+            .contains("version 5, upgrade midas"));
     }
 
     #[test]
@@ -545,7 +545,7 @@ mod tests {
         let mut store = Store::open(tmp.path().to_owned()).unwrap();
         let id = store.enqueue("project", "brief".into()).unwrap();
         store.rt.block_on(sqlx::raw_sql(
-            "DROP VIEW ready_tasks; DROP VIEW unresolved; DROP TABLE task_edges; DROP TABLE tasks; PRAGMA user_version=2;"
+            "DROP TABLE context_symbols_v2; DROP TABLE expired_job_dirs; DROP INDEX jobs_updated; DROP VIEW ready_tasks; DROP VIEW unresolved; DROP TABLE task_edges; DROP TABLE tasks; PRAGMA user_version=2;"
         ).execute(&mut store.db)).unwrap();
         drop(store);
         let mut store = Store::open(tmp.path().to_owned()).unwrap();
@@ -573,7 +573,7 @@ mod tests {
         let root = temp.path().to_owned();
         let mut store = Store::open(root.clone()).unwrap();
         store.rt.block_on(sqlx::raw_sql(
-            "DROP VIEW ready_tasks; DROP VIEW unresolved; DROP TABLE task_edges; DROP TABLE tasks; DROP TABLE backfill; DROP TABLE last_call; INSERT INTO jobs VALUES('Jold',1,'{}'); PRAGMA user_version=1;"
+            "DROP TABLE context_symbols_v2; DROP TABLE expired_job_dirs; DROP INDEX jobs_updated; DROP VIEW ready_tasks; DROP VIEW unresolved; DROP TABLE task_edges; DROP TABLE tasks; DROP TABLE backfill; DROP TABLE last_call; INSERT INTO jobs VALUES('Jold',1,'{}'); PRAGMA user_version=1;"
         ).execute(&mut store.db)).unwrap();
         drop(store);
         let mut store = Store::open(root).unwrap();

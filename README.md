@@ -79,7 +79,8 @@ with a 15% reserve. See the [agent profiles](cli/README.md#agent-permission-prof
 [read-only council and review guide](cli/README.md#read-only-councils-and-reviews).
 Every local task requires an offline Swarm ticket ID, including tasks added from JSON.
 The [task guide](cli/README.md#local-tasks-and-claims) covers dependencies and leased claims.
-The [job guide](cli/README.md#durable-local-jobs) covers briefs, verification and exact-commit acceptance.
+The [job guide](cli/README.md#durable-local-jobs) covers verification, acceptance and 30-day
+cleanup of unreferenced decisions and cached symbols. Resumable jobs and pending reviews stay available.
 [Context and outcome learning](cli/README.md#context-and-outcome-learning) explains the offline
 brief, token estimate and how human decisions affect `agent explain`.
 

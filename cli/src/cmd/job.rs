@@ -2,6 +2,7 @@
 pub(crate) mod budget;
 pub(crate) mod context;
 mod queue;
+mod retention;
 mod run;
 pub(crate) mod stats;
 pub(super) mod store;
@@ -247,6 +248,9 @@ pub fn run(ctx: &Ctx, cmd: JobCmd) -> CliResult {
         return run::start(ctx, &env, root, args);
     }
     let mut store = Store::open(root)?;
+    if matches!(cmd, JobCmd::Accept { .. } | JobCmd::Resume { .. }) {
+        store.maintain(ctx);
+    }
     match cmd {
         JobCmd::Start(_) | JobCmd::Queue { .. } => unreachable!(),
         JobCmd::Resume {

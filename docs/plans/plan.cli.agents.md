@@ -248,6 +248,14 @@ examples and recovery steps. All seven commands support `--json`.
 - Enable the workspace SQLx SQLite feature. It bundles SQLite for a self-contained CLI and
   reuses the existing Tokio runtime dependency. Schema v1 uses `PRAGMA user_version` and
   transactions for jobs, attempts, patch hashes, events and outcomes. Defer task tables to Phase 6.
+- Matt, 2026-12-16. Expire private job history 30 days after acceptance or rejection.
+  Only those outcomes end the resume and review lifecycle. Even cancellation can resume.
+  Skip busy owners and any job referenced by a task, including closed tasks. Backfill
+  stores independent briefs. Leave tasks, the queue, running jobs, pending reviews and all
+  stopped attempts intact. On job starts, resumes, decisions, queue additions and context
+  previews, remove eligible SQL history transactionally. Schema v4 records directories
+  pending deletion so a crash or filesystem failure can be retried without guessing which
+  directories are safe. No daemon or checkout removal.
 - SQLite is authoritative. A per-job OS lock protects each writer through export. Inspection
   repairs missing or torn JSONL from ordered SQL events. A running row without an owner becomes
   interrupted, so recovery works after a crash without probing or signalling saved PIDs.
@@ -563,6 +571,10 @@ midas agent explain -p "Refactor the parser" --json
   use its pinned policy SHA so deleting a linked checkout does not change the evidence.
   Use the embedded registry at the manifest pin and the check command’s applicability predicate.
   Rank eight titles by goal words and stack relevance.
+- Matt, 2026-12-16. Apply the same 30-day retention to derived blob facts, keeping
+  the 4,096-entry cap. Date insertions so hits remain read-only. Give undated v3 entries
+  a full window from migration. Git can rebuild facts, and saved attempt context lives
+  with the job, so eviction cannot break resume.
 - Review #5 and #6. Shortlist only paths matching scope or goal words. Show matching
   declarations, splitting camelCase, in up to 64 source files of at most 64 KiB. Batch-read
   missing Git blobs locally. Previews initialize the local store and may register task aliases.
@@ -662,8 +674,6 @@ Phase 2 covers exit codes, synthesis size, skill shadowing and bounded paralleli
 
 ## Open questions for Matt
 
-- Should job history gain a retention period? Rejected outcomes and the evidence needed
-  for resume persist locally. The blob cache has a separate entry cap.
 - After collecting real verdicts, should fit remain machine-wide or be split by repository
   or model? Separate samples would give observed differences less weight.
 

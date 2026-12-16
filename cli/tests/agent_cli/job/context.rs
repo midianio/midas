@@ -470,7 +470,7 @@ fn context_initializes_bounded_cache_and_leaves_existing_task_aliases_alone() {
     state_sql(
         &s,
         "WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM nums WHERE n<4096)
-        INSERT INTO context_symbols_v1 SELECT 'old'||n,'[]' FROM nums",
+        INSERT INTO context_symbols_v2(blob,names) SELECT 'old'||n,'[]' FROM nums",
     );
     task(&s, &["add", "--swa", "SWA-1", "inspect", "--allow", "src/"]);
     state_sql(
@@ -486,5 +486,46 @@ fn context_initializes_bounded_cache_and_leaves_existing_task_aliases_alone() {
         .unwrap()
         .contains("inspectCache"));
     state_sql(&s, "CREATE TEMP TABLE verify(n INTEGER CHECK(n=4096), oldest INTEGER CHECK(oldest=0), fresh INTEGER CHECK(fresh=1));
-        INSERT INTO verify SELECT count(*),sum(blob='old1'),sum(names LIKE '%inspectCache%') FROM context_symbols_v1");
+        INSERT INTO verify SELECT count(*),sum(blob='old1'),sum(names LIKE '%inspectCache%') FROM context_symbols_v2");
+}
+
+#[test]
+fn preview_expires_old_history_and_rebuilds_stale_symbols_without_touching_the_queue() {
+    let s = fixture("");
+    write(&s.project, "src/file.rs", "fn inspectCache() {}");
+    git(&s.project, &["add", "src"], None);
+    git(&s.project, &["commit", "-qm", "symbols"], None);
+    let job = result(
+        &s,
+        &[
+            "start",
+            "SWA-1",
+            "--goal",
+            "inspect",
+            "--allow",
+            "src/",
+            "--permission",
+            "read-only",
+            "-a",
+            "codex",
+        ],
+        0,
+    );
+    let id = job["id"].as_str().unwrap();
+    result(&s, &["accept", id], 0);
+    result(&s, &["queue", "add", "SWA-1", "--goal", "inspect"], 0);
+    state_sql(
+        &s,
+        r#"UPDATE jobs SET updated=unixepoch('now','-31 days');
+        UPDATE context_symbols_v2 SET names='["fake"]', cached_at=unixepoch('now','-31 days')"#,
+    );
+    assert!(dir(&s, &job).exists());
+    let preview = context(&s, &["SWA-1", "--goal", "inspect", "--allow", "src/"]);
+    assert!(preview["text"].as_str().unwrap().contains("inspectCache"));
+    assert!(!dir(&s, &job).exists());
+    assert_eq!(result(&s, &["status"], 0), serde_json::json!([]));
+    assert_eq!(
+        result(&s, &["queue", "list"], 0).as_array().unwrap().len(),
+        1
+    );
 }

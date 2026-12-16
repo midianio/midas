@@ -270,6 +270,7 @@ pub(super) fn begin(
     selection: Selection,
     dispatch: Option<super::queue::Dispatch>,
 ) -> CliResult {
+    store.maintain(ctx);
     let Prepared {
         no_context,
         task,

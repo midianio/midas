@@ -46,6 +46,7 @@ pub fn show(ctx: &Ctx, args: Args) -> CliResult {
     let mut warnings = vec![];
     let report = if args.id.starts_with('J') {
         let mut store = Store::open(root)?;
+        store.maintain(ctx);
         let job = store.load(&args.id).map_err(expected)?;
         Source::job(&job).preview(&mut store, args.budget, &mut warnings)
     } else {
@@ -84,6 +85,7 @@ pub fn show(ctx: &Ctx, args: Args) -> CliResult {
             let brief = task::brief(&mut store, &key, id)?;
             (store, brief, Some(id))
         };
+        store.maintain(ctx);
         let sha = workspace::git(&repo.toplevel, &["rev-parse", "HEAD"]).map_err(expected)?;
         Source {
             brief: &brief,

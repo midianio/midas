@@ -144,7 +144,7 @@ fn cached(store: &mut Store, repo: &Path, ids: &BTreeSet<&str>) -> Result<Facts>
         return Ok(facts);
     }
     let rows: Vec<(String, String)> = store.rt.block_on(
-        sqlx::query_as("SELECT blob,names FROM context_symbols_v1 WHERE blob IN (SELECT value FROM json_each(?))")
+        sqlx::query_as("SELECT blob,names FROM context_symbols_v2 WHERE blob IN (SELECT value FROM json_each(?))")
             .bind(serde_json::to_string(ids)?)
             .fetch_all(&mut store.db),
     )?;
@@ -164,15 +164,15 @@ fn cached(store: &mut Store, repo: &Path, ids: &BTreeSet<&str>) -> Result<Facts>
         store.rt.block_on(async {
             let mut tx = store.db.begin().await?;
             sqlx::query(
-                "INSERT OR REPLACE INTO context_symbols_v1 SELECT key,value FROM json_each(?)",
+                "INSERT OR REPLACE INTO context_symbols_v2(blob,names) SELECT key,value FROM json_each(?)",
             )
             .bind(json)
             .execute(&mut *tx)
             .await?;
             // FIFO by insertion, so cache hits never require a write.
             sqlx::query(
-                "DELETE FROM context_symbols_v1 WHERE rowid IN (
-                SELECT rowid FROM context_symbols_v1 ORDER BY rowid DESC LIMIT -1 OFFSET 4096
+                "DELETE FROM context_symbols_v2 WHERE rowid IN (
+                SELECT rowid FROM context_symbols_v2 ORDER BY rowid DESC LIMIT -1 OFFSET 4096
             )",
             )
             .execute(&mut *tx)
