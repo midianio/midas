@@ -53,8 +53,10 @@ agent-runnable contract is enforced once, centrally, not re-implemented per comm
 | `midas agent council [question]` | `--lenses`, `--skill`, `--stdin`, `--synthesizer`, `--no-synthesis`, `--dry-run` | [council report](#read-only-councils-and-reviews) | 0 / 1 / 2 / 3 / 130 | **built** |
 | `midas agent review` | `--base`, `--focus`, `--dry-run` | same report with `review{base, base_sha, head_sha, dirty}` | 0 / 1 / 2 / 3 / 130 | **built** |
 | `midas agent explain -p <prompt>` | same routing flags | `{selected, model, fallback_order, classification, ranking[], command, policy_source}` | 0 / 2 / 3 | **shipped** (launches nothing) |
-| `midas agent status` | — | `{agents[]{installed, enabled, plan, windows[], stale…}}` | 0 / 3 | **shipped** |
+| `midas agent status` | `--refresh` | `{agents[]{installed, enabled, plan, windows[], stale…}}` | 0 / 3 | **shipped** |
 | `midas agent config check` | — | `{ok, errors[], warnings[], shared, local, detection, agents, effective}` | 0 / 2 | **shipped** (fail-closed validation of `midas.toml [agents]` and `midas.local.toml`) |
+| `midas budget` | `--json` | [plans and windows](#subscription-budget-and-backfill) | 0 / 1 / 2 / 3 | **built** |
+| `midas job queue <verb>` | add · list · remove · run-due | [queue entries, deferral or job](#subscription-budget-and-backfill) | 0 / 1 / 2 / 3 / 130 | **built** |
 | `midas job <verb>` | start · status · logs · report · resume · cancel · accept | [job manifest, list or log](#durable-local-jobs) | 0 / 1 / 2 / 3 / 130 | **built** |
 | `midas setup` / `teardown` | `--no-db` / `--yes` | bootstrapped / torn down | 0 / 1 | later |
 | `midas gen types` | `--out` | written path | 0 / 1 | deferred |
@@ -110,7 +112,7 @@ lenses = ["arch", "testing"]  # optional focus for the single reviewer
 allow_skill_overrides = []    # built-in names the project may replace
 [agents.verify.default]
 commands = ["cargo test"]     # trusted job commands from the base branch
-# [agents.resources] is reserved for Phase 4.
+# [agents.resources] sets per-step and slice memory limits.
 # Who has which CLI/plan/model is NOT here: it lives in each person's git-ignored midas.local.toml
 # (`[agents.<cli>]`, `[routing]`, `[quota]`, `[resources]`). Unknown keys in either file are errors.
 
@@ -134,6 +136,95 @@ PUBLIC_URL  = "{url}"
 Claude and Codex default to premium with a 15% reserve. Grok and agy default to non-premium
 with zero reserve. Set `premium` or an explicit `reserve` per agent in
 [`midas.local.toml`](../midas.local.toml.example). An explicit reserve always wins.
+
+## Subscription budget and backfill
+
+```sh
+midas budget
+midas budget --json
+midas agent status --refresh --json
+midas job queue add SWA-123 --goal "Give a second opinion on the parser" --agent codex
+midas job queue add ../tests.json --permission workspace-write --branch feat/parser-tests
+midas job queue list --json
+midas job queue remove 2
+midas job queue run-due --json
+```
+
+Only `agent status --refresh` asks enabled Omarchy collectors for new limits. Each collector
+gets six seconds. A failed refresh adds a warning and leaves cached data available. Omarchy
+owns the cache. The budget and job commands always use local snapshots.
+
+**Reading a budget.** JSON contains `as_of`, `estimate` and `plans[]`. Times are Unix seconds
+and proportions are fractions. Plans identify the provider, optional plan name, premium flag,
+reserve, readiness, staleness and `windows[]`. Each window includes its label, `used`, `unused`,
+`reserve`, `in_flight`, `available`, nullable `resets_at`, and `scope` with `kind` equal to
+`plan` or `model` and a model name for the latter. A past reset displays zero used.
+Available headroom accounts for both the reserve and policy hard limit, then subtracts
+outstanding estimates. Providers can report different sets of windows.
+
+Each job call holds five percentage points in each applicable window until the attempt ends.
+The check includes calls on other branches and in other repositories sharing the state directory.
+Unknown default models count against all their provider's windows. Starts, resumes and required
+reviews that would cross a limit stop as `limited`, even with `--agent`. For example, 80% used
+and a 15% reserve leave room for one estimated call. Foreground jobs warn about missing or stale
+limits. Actual charges can exceed estimates, and interactive sessions can spend quota independently.
+
+**Queue behavior.** Add accepts the same brief or offline SWA form as `job start`. It saves a
+copy of the resolved brief and branch in SQLite for this project. The default is read-only.
+Writing tests requires explicit `workspace-write`, allowed paths, a non-primary branch and a
+trusted verification profile. Full access is unavailable. The current base policy and normal job
+gates apply at dispatch. No work starts on add. List returns pending entries in insertion order.
+Add returns one entry with `id`, `brief`, `permission` and nullable `agent`. Remove returns
+`{removed: id}` or exits 2 for an unknown ID.
+
+Run-due selects at most one eligible item per invocation, oldest first. It requires all of the following.
+
+- No running midas job and at least 2 GiB and 20% of total RAM available according to Linux
+  `MemAvailable`. Unknown memory defers the run.
+- Fresh, complete, ready limits fetched after the provider's last finished job. A matching
+  window must reset within six hours with at least 30% unused. An unknown model cannot
+  qualify on a model-only window.
+- At least ten percentage points left before the cutoff in every applicable window. This
+  covers the estimate plus a five-point margin. Independent reviewers need the same fresh
+  headroom, even when their own reset is later.
+
+Deferral exits 0 with `{ran: false, reason}`. A launch returns the ordinary job manifest with
+`queue_id` and uses ordinary job exit codes. The item leaves the queue atomically when its job
+starts. Use `job status` after a crash to recover interrupted supervisors, then inspect the
+handoff before an explicit foreground resume.
+
+### Example systemd user timer
+
+These example files are documentation only. Adjust the project path, executable and PATH for
+the account running the service. The timer never refreshes collectors or starts a daemon.
+
+`midas-backfill.service`
+
+```ini
+[Unit]
+Description=Run one eligible midas brief
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Projects/example
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.cargo/bin/midas job queue run-due --json
+```
+
+`midas-backfill.timer`
+
+```ini
+[Unit]
+Description=Check for unused subscription allowance
+
+[Timer]
+OnStartupSec=5min
+OnUnitInactiveSec=15min
+Unit=midas-backfill.service
+
+[Install]
+WantedBy=timers.target
+```
 
 ## Agent permission profiles
 
@@ -349,13 +440,19 @@ earlier patches and required reviews. These files can contain private source and
 Jobs survive checkout removal and have no automatic expiry.
 
 With `--json`, listing returns an array, logs return `{id, log}`, and single-job results
-return the manifest. The following fields describe the latest attempt.
+return the manifest. Most fields describe the latest attempt. The `usage` array spans attempts.
+Each call lists `attempt`, `role`, `agent`, `model` and `tokens`. Counts come from the provider's
+JSON result or Codex turn completion. The value is `"unknown"` when counts are unavailable,
+otherwise an object with `input_tokens`, `output_tokens`, nullable `cached_input_tokens` and
+nullable `cache_creation_input_tokens`. Providers differ on whether input includes cached tokens.
+Avoid summing the cache fields into a cross-provider total.
 
 | Fields | Meaning |
 | --- | --- |
 | `id`, `brief`, `repository`, `worktree`, `branch` | Local ID, resolved brief and checkout identity |
 | `base_sha`, `policy_sha`, `result_tree`, `patch_sha256` | Starting commit, policy commit and nullable snapshot IDs |
 | `agent`, `model`, `permission`, `contributors`, `attempt`, `duration_ms` | Selected provider, optional model, permissions, providers used, attempt number and elapsed time |
+| `queue_id`, `usage`, `warnings` | Optional originating queue ID, per-call usage and cleanup warnings |
 | `limits`, `units` | Requested memory budgets in bytes and attempted scope names and ownership labels |
 | `status`, `reason`, `answer`, `review` | Current state, detail, bounded answer and optional reviewer report |
 | `changed_paths`, `scope_drift`, `checks` | Path lists and ordered `{command, exit_code, duration_ms}` results |
