@@ -67,6 +67,8 @@ enum Commands {
     },
     /// Build a bounded offline brief for a task, job or Swarm ticket.
     Context(cmd::job::context::Args),
+    /// Summarize local jobs, human outcomes and verification costs.
+    Stats(cmd::job::stats::Args),
     /// Inspect subscription windows, reserves and in-flight job estimates.
     Budget,
     /// Run and inspect durable local agent jobs.
@@ -191,6 +193,7 @@ fn main() {
         }
         Commands::Agent { cmd } => cmd::agent::run(&ctx, cmd),
         Commands::Context(args) => cmd::job::context::show(&ctx, args),
+        Commands::Stats(args) => cmd::job::stats::show(&ctx, args),
         Commands::Budget => cmd::job::budget::show(&ctx),
         Commands::Task { cmd } => cmd::job::task::run(&ctx, cmd),
         Commands::Job { cmd } => cmd::job::run(&ctx, cmd),

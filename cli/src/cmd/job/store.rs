@@ -81,6 +81,35 @@ pub(super) fn publication_error(error: anyhow::Error) -> CliError {
 }
 
 impl Store {
+    /// Analytics and explanation must not initialize state, migrate, or recover jobs.
+    pub fn read_only(env: &Env) -> Result<Option<Self>> {
+        if env.state_home().is_none() {
+            return Ok(None);
+        }
+        let root = state_root(env)?;
+        let file = root.join("state.sqlite3");
+        if !file.try_exists()? {
+            return Ok(None);
+        }
+        ensure!(!file.is_symlink(), "state.sqlite3 must not be a symlink");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let mut db = rt.block_on(SqliteConnection::connect_with(
+            &SqliteConnectOptions::new()
+                .filename(file)
+                .read_only(true)
+                .busy_timeout(std::time::Duration::from_millis(250)),
+        ))?;
+        let version: i64 =
+            rt.block_on(sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut db))?;
+        ensure!(
+            (1..=3).contains(&version),
+            "unsupported job database version {version}, upgrade midas"
+        );
+        Ok(Some(Self { root, db, rt }))
+    }
+
     pub fn open(root: PathBuf) -> Result<Self> {
         private_dir(&root.join("jobs"))?;
         let file = root.join("state.sqlite3");

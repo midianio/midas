@@ -3,6 +3,7 @@ pub(crate) mod budget;
 pub(crate) mod context;
 mod queue;
 mod run;
+pub(crate) mod stats;
 pub(super) mod store;
 pub(crate) mod task;
 mod workspace;
@@ -115,6 +116,7 @@ struct CallUsage {
 
 #[derive(Serialize, Deserialize)]
 struct Job {
+    category: Option<crate::agent::classify::Task>,
     #[serde(default)]
     no_context: bool,
     #[serde(skip_serializing_if = "Option::is_none")]

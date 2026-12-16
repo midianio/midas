@@ -320,6 +320,7 @@ pub(super) fn begin(
         );
 
         let mut job = Job {
+            category: Some(classify(&brief.goal, "").task),
             no_context,
             task,
             usage: vec![],

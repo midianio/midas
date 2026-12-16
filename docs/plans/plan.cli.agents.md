@@ -564,6 +564,14 @@ See the [task guide](../../cli/README.md#local-tasks-and-claims) for the CLI and
   otherwise eligible work. Persist `--no-context` across backfill and resumes to prevent
   inadvertently restoring material the caller chose to omit. Reviewers keep independent inputs.
 
+- `stats --by agent,category` reads machine-wide non-running jobs through a read-only
+  connection without migrations or recovery. Attribute each job to its final writer and
+  original goal category, classifying legacy goals on read. Count verification failures and
+  scope drift by affected attempt across all those jobs. For accepted jobs sum recorded
+  attempt durations and cumulative writer plus reviewer input/output once per job, then
+  average over acceptances. Do not add cache subcounts twice. Return null without a denominator
+  or for token averages with any unmetered acceptance, and show metered coverage.
+
 ## Ported, changed, dropped
 
 | air feature | In midas |

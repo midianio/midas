@@ -1,5 +1,6 @@
 //! Every checkout, provider executable, quota file and state database is disposable.
 mod context;
+mod stats;
 mod task;
 use super::*;
 use serde_json::Value;
