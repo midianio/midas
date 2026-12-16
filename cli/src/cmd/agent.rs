@@ -681,7 +681,9 @@ fn config_check(ctx: &Ctx) -> CliResult {
         "effective": settings.as_ref().map(|s| json!({
             "strategy": s.strategy(),
             "stale_after_seconds": s.stale_after_secs(),
-            "memory_max_bytes": s.memory_max_bytes(),
+            "memory_max_bytes": s.limits().memory_max,
+            "memory_high_bytes": s.limits().memory_high,
+            "slice_memory_max_bytes": s.limits().slice_memory_max,
         })),
     });
     ctx.out.data(&value, |st| {
@@ -753,10 +755,14 @@ fn config_check(ctx: &Ctx) -> CliResult {
                 .ram_mb
                 .map(|mb| format!("{mb} MiB RAM"))
                 .unwrap_or_else(|| "RAM unknown".into());
-            let mem = s
-                .memory_max_bytes()
-                .map(|b| format!("{:.1}G per job", b as f64 / (1u64 << 30) as f64))
-                .unwrap_or_else(|| "no memory ceiling".into());
+            let limits = s.limits();
+            let gib = |bytes| bytes as f64 / (1u64 << 30) as f64;
+            let mem = format!(
+                "{:.2}G high / {:.2}G max per job, {:.2}G slice",
+                gib(limits.memory_high),
+                gib(limits.memory_max),
+                gib(limits.slice_memory_max)
+            );
             o.push_str(&format!("      machine: {ram} · {mem}\n"));
         }
         for w in &warnings {

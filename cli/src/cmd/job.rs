@@ -101,6 +101,10 @@ struct Job {
     project: PathBuf,
     #[serde(default)]
     local_state: Option<String>,
+    #[serde(default)]
+    limits: Option<crate::agent::config::Limits>,
+    #[serde(default)]
+    units: Vec<crate::agent::resources::Unit>,
     contributors: Vec<AgentId>,
     branch: String,
     base_sha: String,

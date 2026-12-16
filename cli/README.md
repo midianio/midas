@@ -291,7 +291,18 @@ report and current base policy. The provider stays the same unless changed with 
 If the supervisor died before checkpointing, inspect the checkout first. Resume snapshots the
 remaining edits before proceeding. If a check or reviewer changed files after the checkpoint,
 inspect them and use `midas job resume J123 --adopt-changes` for a writing job. The original
-patch stays in the attempt alongside the adopted snapshot. HEAD and branch must still match. No background daemon, resource queue or systemd unit is used.
+patch stays in the attempt alongside the adopted snapshot. HEAD and branch must still match. No job daemon runs between attempts.
+
+**Job resources.** On Linux the agent, required reviewer and each `heavy = true` verification
+command run as transient user scopes in `midas.slice`. Light checks run directly. Set
+`memory_high`, `memory_max` and `slice_memory_max` in base `[agents.resources]` or local
+`[resources]` using K/M/G/T sizes. The tighter value wins per key. Defaults are 75% of the
+per-step maximum, a quarter of RAM and half of RAM respectively. `midas agent config check --json`
+shows effective bytes. Use one state directory per user manager. The slice takes the tightest
+active cap on each start. Parallel agents are allowed. Only heavy profiles wait for a shared
+lock, visible in `job status` and cancellable with `job cancel`. If systemd setup fails,
+midas warns and uses ordinary process groups without memory limits. It never retries a started
+command. The job manifest records requested limits and attempted scope identities.
 
 **Human decision.** The job stops at `ready-for-review`. Inspect the patch and commit it yourself
 in the job checkout. Acceptance checks the job branch tip against the verified tree and requires

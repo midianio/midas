@@ -16,6 +16,7 @@ pub mod config;
 pub mod council;
 pub mod exec;
 pub mod quota;
+pub mod resources;
 pub mod route;
 pub mod skills;
 

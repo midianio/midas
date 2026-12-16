@@ -112,6 +112,19 @@ impl Store {
         Ok(Self { root, db, rt })
     }
 
+    /// Serialize only cap updates. A later starter cannot loosen an active repo's limit.
+    pub fn cap_slice(&mut self) -> Result<()> {
+        let lock = File::options()
+            .create(true)
+            .append(true)
+            .open(self.root.join("slice.lock"))?;
+        lock.lock()?;
+        let cap: i64 = self.rt.block_on(sqlx::query_scalar(
+            "SELECT min(json_extract(document,'$.limits.slice_memory_max')) FROM jobs WHERE json_extract(document,'$.status')='running'"
+        ).fetch_one(&mut self.db))?;
+        crate::agent::resources::cap_slice(cap.try_into()?)
+    }
+
     pub fn dir(&self, job: &Job) -> PathBuf {
         self.root.join("jobs").join(&job.id)
     }
@@ -151,6 +164,9 @@ impl Store {
             // The old owner may have finished while we acquired the lock.
             let mut job = self.load(id)?;
             if job.status == Status::Running {
+                for (i, unit) in job.units.iter().enumerate() {
+                    unit.stop(&job.id, job.attempt, i)?;
+                }
                 job.status = Status::Interrupted;
                 job.reason =
                     "supervisor exited before completion; inspect the checkout before resuming"

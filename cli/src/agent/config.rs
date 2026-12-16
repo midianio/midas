@@ -143,6 +143,8 @@ pub struct ResourcePolicy {
     pub memory_high: Option<String>,
     /// systemd `MemoryMax` per job, e.g. `"8G"`.
     pub memory_max: Option<String>,
+    pub slice_memory_max: Option<String>,
+    // Accepted for compatibility with Phase 1 configuration. Never gate by job count.
     pub max_parallel_jobs: Option<u32>,
 }
 
@@ -185,6 +187,7 @@ impl SharedAgents {
         for (key, value) in [
             ("memory_high", &self.resources.memory_high),
             ("memory_max", &self.resources.memory_max),
+            ("slice_memory_max", &self.resources.slice_memory_max),
         ] {
             if let Some(v) = value {
                 parse_memory(v).with_context(|| format!("[agents.resources] {key}"))?;
@@ -300,8 +303,11 @@ pub struct QuotaCfg {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalResources {
+    pub memory_high: Option<String>,
     /// This machine's per-job memory ceiling; the tighter of this and the shared policy applies.
     pub memory_max: Option<String>,
+    pub slice_memory_max: Option<String>,
+    // Accepted for compatibility with Phase 1 configuration. Never gate by job count.
     pub max_parallel_jobs: Option<u32>,
 }
 
@@ -349,8 +355,14 @@ impl LocalConfig {
         if self.quota.stale_after_seconds == Some(0) {
             bail!("[quota] stale_after_seconds must be greater than 0");
         }
-        if let Some(v) = &self.resources.memory_max {
-            parse_memory(v).context("[resources] memory_max")?;
+        for (key, value) in [
+            ("memory_high", &self.resources.memory_high),
+            ("memory_max", &self.resources.memory_max),
+            ("slice_memory_max", &self.resources.slice_memory_max),
+        ] {
+            if let Some(v) = value {
+                parse_memory(v).with_context(|| format!("[resources] {key}"))?;
+            }
         }
         if self.resources.max_parallel_jobs == Some(0) {
             bail!("[resources] max_parallel_jobs must be at least 1");
@@ -744,6 +756,14 @@ impl Settings {
 
     pub fn resolve(shared: LoadedShared, local: LoadedLocal, detection: Detection) -> Settings {
         let mut warnings = shared.warnings.clone();
+        if shared.config.resources.max_parallel_jobs.is_some()
+            || local.config.resources.max_parallel_jobs.is_some()
+        {
+            warnings.push(
+                "max_parallel_jobs is ignored, use slice_memory_max for a shared memory budget"
+                    .into(),
+            );
+        }
         if local.path.is_none() {
             warnings.push(format!(
                 "no {LOCAL_NAME} — using auto-detected CLIs with safe defaults (Claude and Codex premium with 15% reserve, CLI default models)"
@@ -818,21 +838,42 @@ impl Settings {
             .unwrap_or(DEFAULT_STALE_AFTER_SECS)
     }
 
-    /// The per-job memory ceiling in bytes: the tighter of the shared policy and the local limit,
-    /// else a quarter of this machine's RAM. Reported now; enforced when jobs run as systemd units.
-    pub fn memory_max_bytes(&self) -> Option<u64> {
-        let shared = self.shared.config.resources.memory_max.as_deref();
-        let local = self.local.config.resources.memory_max.as_deref();
-        let parsed: Vec<u64> = [shared, local]
-            .into_iter()
-            .flatten()
-            .filter_map(|s| parse_memory(s).ok())
-            .collect();
-        parsed
-            .into_iter()
-            .min()
-            .or_else(|| self.detection.ram_mb.map(|mb| mb * 1024 * 1024 / 4))
+    pub fn limits(&self) -> Limits {
+        let shared = &self.shared.config.resources;
+        let local = &self.local.config.resources;
+        let tighter = |a: &Option<String>, b: &Option<String>| {
+            [a, b]
+                .into_iter()
+                .flatten()
+                .map(|v| parse_memory(v).expect("validated resource size"))
+                .min()
+        };
+        let ram = self
+            .detection
+            .ram_mb
+            .unwrap_or(16384)
+            .max(1)
+            .saturating_mul(1 << 20);
+        let slice = tighter(&shared.slice_memory_max, &local.slice_memory_max).unwrap_or(ram / 2);
+        let max = tighter(&shared.memory_max, &local.memory_max)
+            .unwrap_or(ram / 4)
+            .min(slice);
+        let high = tighter(&shared.memory_high, &local.memory_high)
+            .unwrap_or(max - max / 4)
+            .min(max);
+        Limits {
+            memory_high: high,
+            memory_max: max,
+            slice_memory_max: slice,
+        }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limits {
+    pub memory_high: u64,
+    pub memory_max: u64,
+    pub slice_memory_max: u64,
 }
 
 #[cfg(test)]
@@ -1010,7 +1051,7 @@ memory_max = "6G"
             "not installed → not enabled"
         );
         // No limits configured: a quarter of RAM.
-        assert_eq!(s.memory_max_bytes(), Some(4 << 30));
+        assert_eq!(s.limits().memory_max, 4 << 30);
     }
 
     #[test]
@@ -1037,11 +1078,46 @@ memory_max = "6G"
         assert_eq!(s.agent(AgentId::Grok).reserve, DEFAULT_PREMIUM_RESERVE);
         assert!(!s.agent(AgentId::Codex).enabled);
         assert!(s.agent(AgentId::Grok).enabled);
-        assert_eq!(
-            s.memory_max_bytes(),
-            Some(6 << 30),
-            "the tighter limit wins"
+        assert_eq!(s.limits().memory_max, 6 << 30, "the tighter limit wins");
+    }
+
+    #[test]
+    fn resource_limits_tighten_independently_and_clamp_high() {
+        let mut shared = shared_default();
+        shared.config = parse_shared(
+            "[agents.resources]\nmemory_high='4G'\nmemory_max='8G'\nslice_memory_max='10G'",
+        )
+        .unwrap();
+        let local =
+            parse_local("[resources]\nmemory_high='6G'\nmemory_max='5G'\nslice_memory_max='9G'")
+                .unwrap();
+        let mut s = Settings::resolve(
+            shared,
+            LoadedLocal {
+                config: local,
+                path: None,
+            },
+            Detection::default(),
         );
+        assert_eq!(
+            s.limits(),
+            Limits {
+                memory_high: 4 << 30,
+                memory_max: 5 << 30,
+                slice_memory_max: 9 << 30
+            }
+        );
+        s.local.config.resources.memory_high = Some("512M".into());
+        s.local.config.resources.memory_max = Some("12G".into());
+        assert_eq!(s.limits().memory_high, 512 << 20);
+        assert_eq!(s.limits().memory_max, 8 << 30);
+        s.shared.config.resources.slice_memory_max = Some("256M".into());
+        assert_eq!(s.limits().memory_high, 256 << 20);
+        assert_eq!(s.limits().memory_max, 256 << 20);
+        for key in ["memory_high", "slice_memory_max"] {
+            assert!(parse_local(&format!("[resources]\n{key}='0G'")).is_err());
+            assert!(parse_shared(&format!("[agents.resources]\n{key}='infinity'")).is_err());
+        }
     }
 
     fn sh_git(dir: &Path, args: &[&str]) {

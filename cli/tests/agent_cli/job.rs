@@ -11,6 +11,9 @@ commands=["echo custom"]
 
 fn fixture(policy: &str) -> Sandbox {
     let s = Sandbox::new();
+    for tool in ["systemctl", "systemd-run"] {
+        executable(&s, tool, "exit 1");
+    }
     for id in ["codex", "grok", "claude", "agy"] {
         s.fake(id, "exit 88");
     }
@@ -806,4 +809,258 @@ fn concurrent_starts_share_one_new_checkout_and_slot() {
         serde_json::from_slice(&fs::read(s.project.join(".git/midas-instances.json")).unwrap())
             .unwrap();
     assert_eq!(reg["instances"].as_array().unwrap().len(), 1);
+}
+
+fn executable(s: &Sandbox, tool: &str, script: &str) {
+    let path = s.bin.join(tool);
+    fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn fake_systemd(s: &Sandbox) {
+    executable(
+        s,
+        "systemctl",
+        r#"
+echo "$*" >> "$HOME/ctl"
+test "$1" = --user || exit 88
+case "$2" in
+  set-property) test "$3" = --runtime && test "$4" = midas.slice ;;
+  show) if test -e "$HOME/foreign"; then echo unrelated; else cat "$HOME/$5"; fi ;;
+  stop) test -e "$HOME/$3" && rm "$HOME/$3" ;;
+  *) exit 90 ;;
+esac"#,
+    );
+    executable(
+        s,
+        "systemd-run",
+        r#"
+echo "$*" >> "$HOME/units"
+test "$1" = --user || exit 88
+while test "$#" -gt 0; do
+  case "$1" in
+    --unit=*) unit=${1#--unit=} ;;
+    --description=*) label=${1#--description=} ;;
+    --) shift; break ;;
+  esac
+  shift
+done
+echo "$label" > "$HOME/$unit"
+exec "$@"
+"#,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn scopes_cover_writer_heavy_checks_and_reviewer_with_effective_memory_limits() {
+    let s = fixture(
+        r#"
+[agents.verify.default]
+heavy=true
+commands=['test "$MIDAS_JOB_ATTEMPT" = 1 && test -n "$MIDAS_JOB_ID"', 'echo "$HOME"']
+[agents.review]
+required=true
+[agents.resources]
+memory_high="2G"
+memory_max="5G"
+slice_memory_max="10G"
+"#,
+    );
+    fake_systemd(&s);
+    let path = s.project.join("midas.local.toml");
+    fs::write(
+        &path,
+        format!(
+            "{}\n[resources]\nmemory_high='3G'\nmemory_max='4G'\nslice_memory_max='8G'",
+            fs::read_to_string(&path).unwrap()
+        ),
+    )
+    .unwrap();
+    let v = start(&s, 0);
+    let scopes = fs::read_to_string(s.home.join("units")).unwrap();
+    let ctl = fs::read_to_string(s.home.join("ctl")).unwrap();
+    assert!(ctl.starts_with("--user set-property --runtime midas.slice MemoryMax=8589934592"));
+    assert_eq!(scopes.lines().count(), 4);
+    assert_eq!(ctl.matches("--user stop ").count(), 4);
+    assert_eq!(v["units"].as_array().unwrap().len(), 4);
+    for (i, line) in scopes.lines().enumerate() {
+        let name = v["units"][i]["name"].as_str().unwrap();
+        assert!(name.starts_with(&format!("midas-{}-1-", v["id"].as_str().unwrap())));
+        assert!(line.contains("--scope") && line.contains("--slice=midas.slice"));
+        assert!(line.contains("--property=MemoryHigh=2147483648"));
+        assert!(line.contains("--property=MemoryMax=4294967296"));
+        assert!(line.contains(name) && ctl.contains(&format!("--user stop {name}")));
+    }
+    assert!(fs::read_to_string(s.home.join("brief"))
+        .unwrap()
+        .contains("implement the fix"));
+    assert!(s.log().contains("codex exec -s read-only"));
+    assert!(fs::read_to_string(dir(&s, &v).join("output.log"))
+        .unwrap()
+        .contains(s.home.to_str().unwrap()));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn scoped_failures_do_not_replay_and_foreign_labels_never_stop() {
+    let s = fixture(VERIFY);
+    fake_systemd(&s);
+    s.fake("claude", "echo partial > old; exit 1");
+    let v = start(&s, 2);
+    assert_eq!(s.log().lines().count(), 1);
+    assert_eq!(v["status"], "failed");
+    assert!(fs::read_to_string(s.home.join("ctl"))
+        .unwrap()
+        .contains("--user stop midas-"));
+
+    let s = fixture(VERIFY);
+    fake_systemd(&s);
+    write(&s.home, "foreign", "");
+    let v = start(&s, 2);
+    assert!(v["reason"].as_str().unwrap().contains("unowned"));
+    assert!(!fs::read_to_string(s.home.join("ctl"))
+        .unwrap()
+        .contains(" stop "));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_launcher_falls_back_once_and_light_checks_stay_plain() {
+    for setup in [true, false] {
+        let s = fixture(VERIFY);
+        if setup {
+            fake_systemd(&s);
+            executable(&s, "systemd-run", "echo failed >> \"$HOME/units\"; exit 1");
+        }
+        let out = cmd(&s)
+            .args([
+                "start",
+                "SWA-1",
+                "--goal",
+                "fix",
+                "--allow",
+                "src/",
+                "--branch",
+                "feat/work",
+                "-a",
+                "claude",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("without memory limits"));
+        assert_eq!(s.log().lines().count(), 1);
+        assert_eq!(json(&out)["checks"][0]["exit_code"], 0);
+        if setup {
+            assert_eq!(
+                fs::read_to_string(s.home.join("units"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+fn start_branch(s: &Sandbox, branch: &str) -> Value {
+    result(
+        s,
+        &[
+            "start", "SWA-1", "--goal", "fix", "--allow", "src/", "--branch", branch, "-a",
+            "claude",
+        ],
+        0,
+    )
+}
+
+#[test]
+fn heavy_profiles_serialize_without_serializing_agents() {
+    let s = fixture(
+        r#"
+[agents.verify.default]
+heavy=true
+commands=['mkdir "$HOME/build" && sleep 0.25', 'rmdir "$HOME/build"']
+[agents.resources]
+max_parallel_jobs=1
+"#,
+    );
+    s.fake(
+        "claude",
+        r#"
+mkdir src; echo work >src/result
+touch "$HOME/agent-$MIDAS_JOB_ID"
+for i in $(seq 1 120); do
+  set -- "$HOME"/agent-J*
+  test "$#" = 2 && exit 0
+  sleep 0.05
+done
+exit 1"#,
+    );
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| start_branch(&s, "feat/one"));
+        let b = start_branch(&s, "feat/two");
+        for v in [a.join().unwrap(), b] {
+            assert_eq!(v["checks"].as_array().unwrap().len(), 2);
+            assert!(fs::read_to_string(dir(&s, &v).join("events.jsonl"))
+                .unwrap()
+                .contains("queued"));
+        }
+    });
+}
+
+#[test]
+fn heavy_wait_can_be_cancelled_without_launching_a_build() {
+    let s = fixture("[agents.verify.default]\nheavy=true\ncommands=['touch $HOME/unwanted']");
+    result(&s, &["status"], 0);
+    let file = fs::File::create(s.home.join("state/midas/heavy.lock")).unwrap();
+    file.lock().unwrap();
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| start(&s, 2));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            let jobs = result(&s, &["status"], 0);
+            if jobs[0]["reason"] == "waiting for heavy verification" {
+                result(&s, &["cancel", jobs[0]["id"].as_str().unwrap()], 0);
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        assert_eq!(running.join().unwrap()["status"], "cancelled");
+    });
+    assert!(!s.home.join("unwanted").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cancel_during_verification_or_review_stops_only_owned_scopes() {
+    for review in [true, false] {
+        let s = fixture(if review {
+            "[agents.verify.default]\ncommands=['true']\n[agents.review]\nrequired=true"
+        } else {
+            "[agents.verify.default]\nheavy=true\ncommands=['touch $HOME/active; sleep 12']"
+        });
+        fake_systemd(&s);
+        if review {
+            s.fake("codex", "touch $HOME/active; sleep 12");
+        }
+        std::thread::scope(|scope| {
+            let running = scope.spawn(|| start(&s, 2));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while !s.home.join("active").exists() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            let jobs = result(&s, &["status"], 0);
+            let v = result(&s, &["cancel", jobs[0]["id"].as_str().unwrap()], 0);
+            assert_eq!(v["status"], "cancelled");
+            assert_eq!(v, running.join().unwrap());
+            let ctl = fs::read_to_string(s.home.join("ctl")).unwrap();
+            assert_eq!(ctl.matches("--user stop ").count(), 2);
+            assert!(!ctl.contains("stop midas.slice"));
+        });
+    }
 }

@@ -165,7 +165,7 @@ fn run(
             .step(format!("Saving {} to {}", report.kind, dir.display()));
         let parent = dir.parent().unwrap().to_owned();
         let interrupted = interrupt_flag();
-        report.execute(&workspace, &env, &input.prompt, interrupted.clone())?;
+        report.execute(&workspace, &env, &input.prompt, interrupted.clone(), None)?;
         if let Err(e) = crate::agent::council::prune(&parent) {
             ctx.out.warn(format!("council retention: {e}"));
         }

@@ -60,7 +60,7 @@ allow_skill_overrides = []    # names of built-in skills the project may replace
 [agents.resources]            # consumed from Phase 4
 memory_high = "6G"
 memory_max = "8G"
-max_parallel_jobs = 3
+slice_memory_max = "16G"
 ```
 
 **`midas.local.toml`, git-ignored: one person's setup.** Which CLIs and plans they have, models,
@@ -91,7 +91,8 @@ stale_after_seconds = 900
 
 [resources]
 memory_max = "6G"             # the tighter of this and the shared limit applies
-max_parallel_jobs = 2
+memory_high = "4G"
+slice_memory_max = "12G"
 ```
 
 The file is looked up at the project root, then the primary checkout (ignored files do not follow
@@ -309,6 +310,27 @@ examples and recovery steps. All seven commands support `--json`.
 - Heavy steps (`heavy = true` profiles) go through a queue.
 - `midas dev` previews that sit idle stop unless pinned. Cleanup runs on handoff.
 - Without systemd, jobs run as plain process groups with a warning.
+
+#### Decisions
+
+- Use synchronous `systemd-run --user --scope` for the writer, independent reviewer and each
+  heavy command. Scopes inherit stdin, cwd, PATH and the CLI environment without copying
+  secrets onto argv. Disable systemd argument expansion so shell commands reach the shell intact.
+  Light verification remains a supervised process group. Memory controls provide no sandbox.
+- Use the smaller shared/local value for each memory setting. Default to one quarter of RAM per
+  step and half for the slice (assume 16 GiB if unknown). Default high to 75% of max and clamp
+  high ≤ max ≤ slice. Keep Phase 1 `max_parallel_jobs` parseable with a warning, never enforce it.
+- Serialize runtime slice updates with a file lock and take the lowest cap across running SQLite
+  jobs sharing the state directory. A tighter cap can persist until the next start. Never stop
+  the slice. Store exact scope names and random description labels before launch. Verify both
+  before stopping residual processes after each step or recovering a supervisor crash.
+- A private, exclusive launch marker distinguishes manager failure from a real command exit.
+  Warn and use the existing process-group runner only when setup fails before work starts.
+  A timeout, interrupt or failed work command never triggers replay.
+- One advisory lock per state directory covers a heavy profile including all its commands.
+  The OS releases it on exit. Poll every 75 ms for cancellation, recheck the tree on admission,
+  and start command timeouts only then. No FIFO guarantee or resident queue process. The shared
+  flow lock protects registration so unrelated branches can start concurrently.
 
 ### Phase 5: subscription budget
 

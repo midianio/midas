@@ -183,16 +183,18 @@ impl Member {
         if inv.stdin.is_some() {
             inv.stdin = Some(prompt);
         }
-        let outcome = ProcessRunner {
+        let mut runner = ProcessRunner {
             interrupted: run.interrupted.clone(),
             echo: None,
-        }
-        .run(
-            inv,
-            &run.workspace.root,
-            &exec::child_env(run.env, self.agent, Permission::ReadOnly),
-            run.timeout,
-        );
+        };
+        let env = exec::child_env(run.env, self.agent, Permission::ReadOnly);
+        let outcome = if let Some(step) = run.step {
+            step.run(inv, env, |cmd, env| {
+                Ok(runner.run(cmd, &run.workspace.root, env, run.timeout))
+            })?
+        } else {
+            runner.run(inv, &run.workspace.root, &env, run.timeout)
+        };
         inv.stdin = None;
         self.read_only_violation = run.changed();
         self.exit_code = Some(outcome.code());
@@ -314,6 +316,7 @@ impl Workspace {
 
 struct Run<'a> {
     workspace: &'a Workspace,
+    step: Option<&'a super::resources::Step>,
     baseline: String,
     env: &'a Env,
     dir: &'a Path,
@@ -337,6 +340,7 @@ impl Report {
         env: &Env,
         prompt: &str,
         interrupted: Arc<AtomicBool>,
+        step: Option<&super::resources::Step>,
     ) -> Result<()> {
         let dir = self
             .artifact_dir
@@ -344,6 +348,7 @@ impl Report {
             .context("dry-run has no artifact directory")?;
         let run = Run {
             workspace,
+            step,
             env,
             dir,
             interrupted,

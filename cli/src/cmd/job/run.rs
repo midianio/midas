@@ -4,7 +4,7 @@ use crate::agent::classify::classify;
 use crate::agent::config::{Env, Settings, SharedAgents};
 use crate::agent::council::Workspace;
 use crate::agent::exec::{self, ProcessRunner};
-use crate::agent::{quota, route, AgentId, Permission};
+use crate::agent::{quota, resources, route, AgentId, Permission};
 use crate::cmd::agent;
 use crate::core::{exit::CliResult, CliError, Ctx};
 use crate::flow::instance::Repo;
@@ -176,7 +176,6 @@ pub(super) fn start(ctx: &Ctx, env: &Env, root: PathBuf, args: Start) -> CliResu
     let worktree = match existing {
         Some(path) => path,
         None => {
-            let _registration = lock(&store.root, &repo.common_dir)?;
             workspace::create(&repo, &name, &policy_sha, &store.root, &project).map_err(expected)?
         }
     };
@@ -209,6 +208,8 @@ pub(super) fn start(ctx: &Ctx, env: &Env, root: PathBuf, args: Start) -> CliResu
         repository: repo.main_worktree,
         project,
         local_state: None,
+        limits: None,
+        units: vec![],
         contributors: vec![],
         branch: name,
         base_sha,
@@ -312,6 +313,8 @@ fn launch(
         job.contributors.push(job.agent);
     }
     job.local_state = Some(workspace::local_state(job)?);
+    job.limits = Some(settings.limits());
+    job.units.clear();
     job.reason = "agent".into();
     store.save(job, "started")?;
     ctx.out.step(format!(
@@ -322,7 +325,18 @@ fn launch(
     ));
     let interrupted = agent::interrupt_flag();
     let started = Instant::now();
+    let systemd = preflight.is_none()
+        && match store.cap_slice() {
+            Ok(()) => true,
+            Err(e) => {
+                ctx.out.warn(format!(
+                    "{e:#} — using plain process groups without memory limits"
+                ));
+                false
+            }
+        };
     let mut run = Run {
+        systemd,
         ctx,
         env,
         store,
@@ -396,6 +410,7 @@ fn final_status(
 }
 
 struct Run<'a> {
+    systemd: bool,
     ctx: &'a Ctx,
     env: &'a Env,
     store: &'a mut Store,
@@ -406,18 +421,68 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
-    fn process(&mut self, job: &Job, inv: &Invocation) -> Result<exec::Outcome> {
+    fn step(&mut self, job: &mut Job, scoped: bool) -> Result<resources::Step> {
+        let number = job.units.len();
+        let unit = if self.systemd && scoped {
+            let unit = resources::Unit::new(&job.id, job.attempt, number)?;
+            job.units.push(unit.clone());
+            self.store.save(job, "unit")?;
+            Some(unit)
+        } else {
+            None
+        };
+        Ok(resources::Step {
+            unit,
+            limits: self.settings.limits(),
+            dir: self.attempt.clone(),
+            out: self.ctx.out,
+            job: job.id.clone(),
+            attempt: job.attempt,
+            number,
+        })
+    }
+
+    fn process(&mut self, job: &mut Job, inv: &Invocation, scoped: bool) -> Result<exec::Outcome> {
+        let step = self.step(job, scoped)?;
         let mut runner = ProcessRunner {
             interrupted: self.interrupted.clone(),
             echo: Some(self.ctx.out),
         };
-        Ok(runner.run_logged(
+        step.run(
             inv,
-            &job.worktree,
-            &exec::child_env(self.env, job.agent, job.permission),
-            Duration::from_secs(self.settings.shared.config.routing.timeout_seconds),
-            &self.log,
-        )?)
+            exec::child_env(self.env, job.agent, job.permission),
+            |cmd, env| {
+                Ok(runner.run_logged(
+                    cmd,
+                    &job.worktree,
+                    env,
+                    Duration::from_secs(self.settings.shared.config.routing.timeout_seconds),
+                    &self.log,
+                )?)
+            },
+        )
+    }
+
+    fn queue(&mut self, job: &mut Job) -> Result<File> {
+        job.reason = "waiting for heavy verification".into();
+        self.store.save(job, "queued")?;
+        let file = File::options()
+            .create(true)
+            .append(true)
+            .open(self.store.root.join("heavy.lock"))?;
+        loop {
+            ensure!(
+                !self.interrupted.load(Ordering::SeqCst),
+                "interrupted while queued"
+            );
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    std::thread::sleep(Duration::from_millis(75))
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 
     fn execute(
@@ -448,7 +513,7 @@ impl Run<'_> {
             for (path, data) in &inv.files {
                 fs::write(path, data)?;
             }
-            let out = self.process(job, &inv)?;
+            let out = self.process(job, &inv, true)?;
             job.answer = out.answer(&inv).chars().take(16384).collect();
             if inv.result_file.is_some() && !job.answer.is_empty() {
                 writeln!(self.log, "{}", job.answer)?;
@@ -501,7 +566,19 @@ impl Run<'_> {
         );
         let checkpoint = exec::tree_state(&job.worktree).context("cannot verify checkpoint")?;
         if let Some(profile) = &job.brief.verification {
-            for cmd in &self.settings.shared.config.verify[profile].commands {
+            let profile = &self.settings.shared.config.verify[profile];
+            let _lease = if profile.heavy {
+                Some(self.queue(job)?)
+            } else {
+                None
+            };
+            workspace::check_local(job)?;
+            workspace::unchanged(job, &self.attempt)?;
+            ensure!(
+                exec::tree_state(&job.worktree).as_ref() == Some(&checkpoint),
+                "checkout changed before verification"
+            );
+            for cmd in &profile.commands {
                 job.reason = format!("verifying {cmd}");
                 self.store.save(job, "verifying")?;
                 writeln!(self.log, "\n$ {cmd}")?;
@@ -512,7 +589,7 @@ impl Run<'_> {
                     files: vec![],
                     result_file: None,
                 };
-                let out = self.process(job, &inv)?;
+                let out = self.process(job, &inv, profile.heavy)?;
                 job.checks.push(Check {
                     command: cmd.clone(),
                     exit_code: out.code(),
@@ -570,7 +647,14 @@ impl Run<'_> {
                 format!("reviewer {reviewer}: {}", usage.status_text),
             ));
         }
-        review.execute(&workspace, self.env, &prompt, self.interrupted.clone())?;
+        let step = self.step(job, true)?;
+        review.execute(
+            &workspace,
+            self.env,
+            &prompt,
+            self.interrupted.clone(),
+            Some(&step),
+        )?;
         workspace::check_local(job)?;
         let member = &review.members[0];
         job.review = Some(format!(
