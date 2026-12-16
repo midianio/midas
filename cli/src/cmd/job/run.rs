@@ -280,7 +280,7 @@ pub(super) fn begin(
     selection: Selection,
     dispatch: Option<super::queue::Dispatch>,
 ) -> CliResult {
-    store.maintain(ctx);
+    store.maintain(ctx, env);
     let project_key = prep.scope.register(store).map_err(expected)?;
     let Prepared {
         scope: _,

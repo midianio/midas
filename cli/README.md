@@ -560,7 +560,8 @@ job, attempts, events, outcome, artifact records and `jobs/<id>/` directory. A t
 protects the job, even after the task closes. Cleanup skips busy jobs, pending reviews and
 all resumable states, including cancellation, interruption, failure, auth and quota stops.
 Tasks, queued briefs and checkouts never expire. Failed directory cleanup retries on a later write.
-Read-only stats and routing explanations never run cleanup.
+An unsafe directory produces a warning and leaves that job for a later pass. Nested agent
+previews, read-only stats and routing explanations never run retention cleanup.
 
 With `--json`, listing returns an array, logs return `{id, log}`, and single-job results
 return the manifest. Most fields describe the latest attempt. The `usage` array spans attempts.

@@ -133,7 +133,7 @@ pub(super) fn run(ctx: &Ctx, env: &Env, root: PathBuf, cmd: Command) -> CliResul
                 permission,
                 agent: args.agent,
             };
-            store.maintain(ctx);
+            store.maintain(ctx, env);
             let id = store.enqueue(key, serde_json::to_string(&item).map_err(CliError::tool)?)?;
             let entry = Entry { id, item };
             ctx.out.data(&entry, |_| entry.line());

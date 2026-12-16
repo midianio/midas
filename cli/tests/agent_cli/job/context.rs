@@ -519,7 +519,15 @@ fn preview_expires_old_history_and_rebuilds_stale_symbols_without_touching_the_q
         r#"UPDATE jobs SET updated=unixepoch('now','-31 days');
         UPDATE context_symbols_v2 SET names='["fake"]', cached_at=unixepoch('now','-31 days')"#,
     );
-    assert!(dir(&s, &job).exists());
+    for (var, args) in [
+        ("MIDAS_AGENT_DEPTH", vec![id]),
+        ("AI_ROUTER_DEPTH", vec!["SWA-1", "--goal", "inspect"]),
+    ] {
+        command(&s).env(var, "1").args(args).assert().success();
+        assert!(dir(&s, &job).exists());
+        state_sql(&s, "CREATE TEMP TABLE verify(n CHECK(n>0));
+            INSERT INTO verify SELECT count(*) FROM context_symbols_v2 WHERE cached_at < unixepoch('now','-30 days')");
+    }
     let preview = context(&s, &["SWA-1", "--goal", "inspect", "--allow", "src/"]);
     assert!(preview["text"].as_str().unwrap().contains("inspectCache"));
     assert!(!dir(&s, &job).exists());
@@ -528,4 +536,55 @@ fn preview_expires_old_history_and_rebuilds_stale_symbols_without_touching_the_q
         result(&s, &["queue", "list"], 0).as_array().unwrap().len(),
         1
     );
+}
+
+#[test]
+fn unsafe_job_directory_warns_without_blocking_other_history_or_cache_expiry() {
+    let s = fixture("");
+    let mut jobs = vec![];
+    for _ in 0..2 {
+        let job = result(
+            &s,
+            &[
+                "start",
+                "SWA-1",
+                "--goal",
+                "inspect",
+                "--permission",
+                "read-only",
+                "-a",
+                "codex",
+            ],
+            0,
+        );
+        result(&s, &["accept", job["id"].as_str().unwrap()], 0);
+        jobs.push(job);
+    }
+    let unsafe_dir = dir(&s, &jobs[0]);
+    let saved = s.home.join("saved");
+    fs::rename(&unsafe_dir, &saved).unwrap();
+    std::os::unix::fs::symlink(&saved, &unsafe_dir).unwrap();
+    state_sql(
+        &s,
+        "UPDATE jobs SET updated=0; INSERT INTO context_symbols_v2 VALUES('expired','[]',0)",
+    );
+    command(&s)
+        .args(["SWA-1", "--goal", "inspect"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(jobs[0]["id"].as_str().unwrap()))
+        .stderr(predicate::str::contains("invalid job directory"));
+    assert!(unsafe_dir.is_symlink());
+    assert!(saved.join("output.log").is_file());
+    assert!(!dir(&s, &jobs[1]).exists());
+    state_sql(
+        &s,
+        "CREATE TEMP TABLE verify(n CHECK(n=0));
+        INSERT INTO verify SELECT count(*) FROM context_symbols_v2 WHERE blob='expired';
+        INSERT INTO verify SELECT count(*)-1 FROM jobs",
+    );
+    fs::remove_file(&unsafe_dir).unwrap();
+    fs::rename(saved, &unsafe_dir).unwrap();
+    context(&s, &["SWA-1", "--goal", "inspect"]);
+    assert!(!unsafe_dir.exists());
 }

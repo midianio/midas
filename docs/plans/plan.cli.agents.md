@@ -256,6 +256,10 @@ examples and recovery steps. All seven commands support `--json`.
   previews, remove eligible SQL history transactionally. Schema v4 records directories
   pending deletion so a crash or filesystem failure can be retried without guessing which
   directories are safe. No daemon or checkout removal.
+- Answer review #4 and #7. Check both agent depth variables at the shared cleanup
+  entry point. Nested previews skip retention. If a job directory cannot be inspected or
+  locked safely, warn with its ID and leave that job for a later pass. Other jobs and
+  expired symbols still commit. Database failures roll back the whole transaction.
 - SQLite is authoritative. A per-job OS lock protects each writer through export. Inspection
   repairs missing or torn JSONL from ordered SQL events. A running row without an owner becomes
   interrupted, so recovery works after a crash without probing or signalling saved PIDs.

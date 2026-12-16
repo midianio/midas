@@ -1,21 +1,49 @@
 //! Expire settled history without running recovery or touching any checkout.
 use super::{store, Store};
-use crate::{agent::quota, core::Ctx};
+use crate::{
+    agent::{config::Env, exec, quota},
+    core::Ctx,
+};
 use anyhow::{ensure, Result};
 use sqlx::Connection;
 use std::fs;
 
 pub(super) const WINDOW: i64 = 30 * 86_400;
 
+enum JobDir {
+    Missing,
+    Busy,
+    Locked(fs::File),
+}
+
+// Inspect the entry itself so even a dangling symlink fails the owner check.
+fn probe(dir: &std::path::Path) -> Result<JobDir> {
+    match dir.symlink_metadata() {
+        Ok(_) => Ok(store::owner(dir)?.map_or(JobDir::Busy, JobDir::Locked)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(JobDir::Missing),
+        Err(e) => Err(e.into()),
+    }
+}
+
 impl Store {
-    pub(super) fn maintain(&mut self, ctx: &Ctx) {
-        if let Err(e) = self.prune(quota::now_epoch() - WINDOW) {
-            ctx.out
-                .warn(format!("local history cleanup deferred: {e:#}"));
+    pub(super) fn maintain(&mut self, ctx: &Ctx, env: &Env) {
+        if exec::depth(env) >= 1 {
+            return;
+        }
+        match self.prune(quota::now_epoch() - WINDOW) {
+            Ok(warnings) => {
+                for warning in warnings {
+                    ctx.out.warn(warning);
+                }
+            }
+            Err(e) => ctx
+                .out
+                .warn(format!("local history cleanup deferred: {e:#}")),
         }
     }
 
-    fn prune(&mut self, cutoff: i64) -> Result<()> {
+    fn prune(&mut self, cutoff: i64) -> Result<Vec<String>> {
+        let mut warnings = vec![];
         let jobs = self.root.join("jobs");
         let pending: Vec<String> = self.rt.block_on(async {
             let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
@@ -41,13 +69,14 @@ impl Store {
                 }
                 let dir = jobs.join(&id);
                 // Never wait for an owner while holding the SQL write lock.
-                let _owner = if dir.try_exists()? {
-                    let Some(lock) = store::owner(&dir)? else {
+                let _owner = match probe(&dir) {
+                    Ok(JobDir::Busy) => continue,
+                    Ok(JobDir::Missing) => None,
+                    Ok(JobDir::Locked(lock)) => Some(lock),
+                    Err(e) => {
+                        warnings.push(format!("skipping cleanup of {id}: {e:#}"));
                         continue;
-                    };
-                    Some(lock)
-                } else {
-                    None
+                    }
                 };
                 sqlx::query("INSERT INTO expired_job_dirs VALUES(?)")
                     .bind(&id)
@@ -71,35 +100,35 @@ impl Store {
         })?;
         // Filesystem work happens only after commit. A failed removal or crash
         // leaves the ID queued for the next writer, never an orphan scan.
-        let mut error = None;
         for id in pending {
             if let Err(e) = self.remove_expired(&id) {
-                error = Some(e);
+                warnings.push(format!("directory cleanup deferred for {id}: {e:#}"));
             }
         }
-        error.map_or(Ok(()), Err)
+        Ok(warnings)
     }
 
     fn remove_expired(&mut self, id: &str) -> Result<()> {
         ensure!(store::valid_job_id(id), "invalid expired job ID");
         let dir = self.root.join("jobs").join(id);
-        if dir.try_exists()? {
-            let Some(_owner) = store::owner(&dir)? else {
-                return Ok(());
-            };
-            let expired: bool = self.rt.block_on(
-                sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM expired_job_dirs d WHERE d.id=?
+        match probe(&dir)? {
+            JobDir::Busy => return Ok(()),
+            JobDir::Missing => {}
+            JobDir::Locked(_owner) => {
+                let expired: bool = self.rt.block_on(
+                    sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM expired_job_dirs d WHERE d.id=?
                  AND NOT EXISTS(SELECT 1 FROM jobs WHERE id=d.id)
                  AND NOT EXISTS(SELECT 1 FROM tasks WHERE job_id=d.id))",
-                )
-                .bind(id)
-                .fetch_one(&mut self.db),
-            )?;
-            if !expired {
-                return Ok(());
+                    )
+                    .bind(id)
+                    .fetch_one(&mut self.db),
+                )?;
+                if !expired {
+                    return Ok(());
+                }
+                fs::remove_dir_all(dir)?;
             }
-            fs::remove_dir_all(dir)?;
         }
         self.rt.block_on(
             sqlx::query("DELETE FROM expired_job_dirs WHERE id=?")

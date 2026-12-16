@@ -252,7 +252,7 @@ pub fn run(ctx: &Ctx, cmd: JobCmd) -> CliResult {
     }
     let mut store = Store::open(root)?;
     if matches!(cmd, JobCmd::Accept { .. } | JobCmd::Resume { .. }) {
-        store.maintain(ctx);
+        store.maintain(ctx, &env);
     }
     match cmd {
         JobCmd::Start(_) | JobCmd::Queue { .. } => unreachable!(),
