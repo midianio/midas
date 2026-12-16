@@ -819,6 +819,8 @@ fn executable(s: &Sandbox, tool: &str, script: &str) {
 
 #[cfg(target_os = "linux")]
 fn fake_systemd(s: &Sandbox) {
+    s.no_systemd
+        .store(false, std::sync::atomic::Ordering::Relaxed);
     executable(
         s,
         "systemctl",
@@ -826,9 +828,9 @@ fn fake_systemd(s: &Sandbox) {
 echo "$*" >> "$HOME/ctl"
 test "$1" = --user || exit 88
 case "$2" in
-  set-property) test "$3" = --runtime && test "$4" = midas.slice ;;
-  show) if test -e "$HOME/foreign"; then echo unrelated; else cat "$HOME/$5"; fi ;;
-  stop) test -e "$HOME/$3" && rm "$HOME/$3" ;;
+  set-property) test "$3" = --runtime && case "$4" in midas-p*.slice) exit 0;; *) exit 1;; esac ;;
+  show) if test -e "$HOME/foreign"; then echo unrelated; elif test -f "$HOME/$5"; then cat "$HOME/$5"; if test -e "$HOME/oom"; then echo oom-kill; fi; else echo not-found; fi ;;
+  stop) test ! -e "$HOME/fail-stop" && test -e "$HOME/$3" && rm "$HOME/$3" ;;
   *) exit 90 ;;
 esac"#,
     );
@@ -881,14 +883,16 @@ slice_memory_max="10G"
     let v = start(&s, 0);
     let scopes = fs::read_to_string(s.home.join("units")).unwrap();
     let ctl = fs::read_to_string(s.home.join("ctl")).unwrap();
-    assert!(ctl.starts_with("--user set-property --runtime midas.slice MemoryMax=8589934592"));
+    assert!(ctl
+        .starts_with("--user set-property --runtime midas-p8589934592.slice MemoryMax=8589934592"));
     assert_eq!(scopes.lines().count(), 4);
     assert_eq!(ctl.matches("--user stop ").count(), 4);
     assert_eq!(v["units"].as_array().unwrap().len(), 4);
     for (i, line) in scopes.lines().enumerate() {
         let name = v["units"][i]["name"].as_str().unwrap();
         assert!(name.starts_with(&format!("midas-{}-1-", v["id"].as_str().unwrap())));
-        assert!(line.contains("--scope") && line.contains("--slice=midas.slice"));
+        assert!(line.contains("--scope") && line.contains("--slice=midas-p8589934592.slice"));
+        assert!(line.contains("--property=TimeoutStopSec=5s"));
         assert!(line.contains("--property=MemoryHigh=2147483648"));
         assert!(line.contains("--property=MemoryMax=4294967296"));
         assert!(line.contains(name) && ctl.contains(&format!("--user stop {name}")));
@@ -918,8 +922,8 @@ fn scoped_failures_do_not_replay_and_foreign_labels_never_stop() {
     let s = fixture(VERIFY);
     fake_systemd(&s);
     write(&s.home, "foreign", "");
-    let v = start(&s, 2);
-    assert!(v["reason"].as_str().unwrap().contains("unowned"));
+    let v = start(&s, 0);
+    assert!(v["warnings"][0].as_str().unwrap().contains("unowned"));
     assert!(!fs::read_to_string(s.home.join("ctl"))
         .unwrap()
         .contains(" stop "));
@@ -1211,17 +1215,23 @@ exit 9"#,
 
 #[test]
 fn background_dev_inherits_the_attempt_and_survives_agent_group_cleanup_until_handoff() {
-    let s = fixture(&format!(
-        r#"{VERIFY}
+    for scoped in [false, cfg!(target_os = "linux")] {
+        let s = fixture(&format!(
+            r#"[agents.verify.default]
+commands=['test ! -e "$HOME/units" || ls "$HOME"/*.scope']
 [dev]
 processes=[{{name="fake",cmd="touch $HOME/preview; sleep 8"}}]
 "#
-    ));
-    let bin = assert_cmd::cargo::cargo_bin("midas");
-    s.fake(
-        "claude",
-        &format!(
-            r#"
+        ));
+        #[cfg(target_os = "linux")]
+        if scoped {
+            fake_systemd(&s);
+        }
+        let bin = assert_cmd::cargo::cargo_bin("midas");
+        s.fake(
+            "claude",
+            &format!(
+                r#"
 mkdir src; touch src/result
 '{}' dev --pin >"$HOME/dev.log" 2>&1 &
 for i in $(seq 1 120); do
@@ -1229,13 +1239,17 @@ for i in $(seq 1 120); do
   sleep 0.05
 done
 exit 8"#,
-            bin.display()
-        ),
-    );
-    let v = start(&s, 0);
-    assert_eq!(v["status"], "ready-for-review");
-    let log = fs::read_to_string(s.home.join("dev.log")).unwrap();
-    assert!(log.contains("job handoff"), "{log}");
+                bin.display()
+            ),
+        );
+        let v = start(&s, 0);
+        assert_eq!(v["status"], "ready-for-review");
+        let log = fs::read_to_string(s.home.join("dev.log")).unwrap();
+        assert!(log.contains("job handoff"), "{log}");
+        if scoped {
+            assert!(v["units"][0]["name"].is_string());
+        }
+    }
 }
 
 #[test]
@@ -1273,7 +1287,7 @@ exit 8"#,
 #[cfg(target_os = "linux")]
 #[test]
 fn interrupt_and_crash_recovery_keep_the_attempt_and_clean_registered_scopes() {
-    for signal in ["INT", "KILL"] {
+    for (signal, fail_stop) in [("INT", false), ("KILL", false), ("KILL", true)] {
         let s = fixture(&format!(
             r#"{VERIFY}
 [dev]
@@ -1296,6 +1310,9 @@ kill -{signal} "$PPID"
 sleep 2"#
             ),
         );
+        if fail_stop {
+            write(&s.home, "fail-stop", "");
+        }
         let out = dev_command(&s, &s.project).output().unwrap();
         assert!(out.status.success(), "{out:?}");
         if signal == "INT" {
@@ -1312,7 +1329,14 @@ sleep 2"#
         assert!(fs::read_to_string(s.home.join("ctl"))
             .unwrap()
             .contains(&format!("--user stop {first_unit}")));
-        assert!(!s.home.join(first_unit).exists());
+        assert_eq!(s.home.join(first_unit).exists(), fail_stop);
+        if fail_stop {
+            assert!(v["warnings"][0]
+                .as_str()
+                .unwrap()
+                .contains("could not stop"));
+            fs::remove_file(s.home.join("fail-stop")).unwrap();
+        }
         s.fake(
             "claude",
             "grep interrupted src/result && echo resumed >>src/result",
@@ -1334,7 +1358,7 @@ sleep 2"#
 
 #[cfg(target_os = "linux")]
 #[test]
-fn looser_policy_cannot_raise_the_slice_cap_under_a_running_job() {
+fn different_policies_use_isolated_slices_and_restore_each_cap() {
     let s = fixture(&format!(
         "{VERIFY}\n[agents.resources]\nslice_memory_max='4G'"
     ));
@@ -1356,6 +1380,10 @@ esac"#,
     std::thread::scope(|scope| {
         let first = scope.spawn(|| start_branch(&s, "feat/first"));
         wait_for_file(&s.home.join("first"));
+        start_branch(&s, "feat/same");
+        assert!(!fs::read_to_string(s.home.join("ctl"))
+            .unwrap()
+            .contains("infinity"));
         write(
             &s.project,
             "midas.toml",
@@ -1371,11 +1399,20 @@ esac"#,
     let ctl = fs::read_to_string(s.home.join("ctl")).unwrap();
     let caps: Vec<_> = ctl
         .lines()
-        .filter_map(|line| {
-            line.strip_prefix("--user set-property --runtime midas.slice MemoryMax=")
-        })
+        .filter_map(|line| line.strip_prefix("--user set-property --runtime "))
         .collect();
-    assert_eq!(caps, ["4294967296", "4294967296", "8589934592"]);
+    assert_eq!(
+        caps,
+        [
+            "midas-p4294967296.slice MemoryMax=4294967296",
+            "midas-p4294967296.slice MemoryMax=4294967296",
+            "midas-p8589934592.slice MemoryMax=8589934592",
+            "midas-p8589934592.slice MemoryMax=infinity",
+            "midas-p4294967296.slice MemoryMax=infinity",
+            "midas-p8589934592.slice MemoryMax=8589934592",
+            "midas-p8589934592.slice MemoryMax=infinity"
+        ]
+    );
 }
 
 #[test]
@@ -1512,4 +1549,99 @@ processes=[{{name="fake",port={},cmd="touch $HOME/ready; sleep 6"}}]"#,
         String::from_utf8_lossy(&out.stderr).contains("idle timeout"),
         "{out:?}"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn scope_stop_errors_are_events_and_oom_is_diagnosed() {
+    for oom in [false, true] {
+        let s = fixture(VERIFY);
+        fake_systemd(&s);
+        write(&s.home, "fail-stop", "");
+        if oom {
+            write(&s.home, "oom", "");
+            s.fake("claude", "exit 137");
+        }
+        let v = start(&s, if oom { 2 } else { 0 });
+        assert_eq!(v["reason"].as_str().unwrap().contains("oom_kill"), oom);
+        assert!(v["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("could not stop"));
+        assert!(fs::read_to_string(dir(&s, &v).join("events.jsonl"))
+            .unwrap()
+            .contains("cleanup-warning"));
+        assert_eq!(result(&s, &["status", v["id"].as_str().unwrap()], 0), v);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn no_systemd_switch_prevents_even_the_fake_manager_from_running() {
+    let s = fixture(VERIFY);
+    fake_systemd(&s);
+    s.no_systemd
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(start(&s, 0)["units"], serde_json::json!([]));
+    assert!(!s.home.join("ctl").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "opt in on a disposable systemd user manager with memory delegation"]
+fn real_user_manager_applies_scope_limits_and_stops_residuals() {
+    let s=fixture(&format!("{VERIFY}\n[agents.resources]\nmemory_high='128M'\nmemory_max='256M'\nslice_memory_max='512M'"));
+    for name in ["systemctl", "systemd-run"] {
+        std::os::unix::fs::symlink(
+            format!("/usr/bin/{name}"),
+            s.bin.join(format!("{name}-real")),
+        )
+        .unwrap();
+        fs::rename(s.bin.join(format!("{name}-real")), s.bin.join(name)).unwrap();
+    }
+    s.fake(
+        "claude",
+        r#"
+set -e
+cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
+test "$(cat "$cg/memory.max")" = 268435456
+test "$(cat "$cg/memory.high")" = 134217728
+test "$(cat "$cg/../memory.max")" = 536870912
+setsid sh -c 'trap "" TERM; sleep 30' </dev/null >/dev/null 2>&1 &
+mkdir src; touch src/result"#,
+    );
+    let mut c = cmd(&s);
+    c.env_remove("MIDAS_NO_SYSTEMD");
+    for key in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+        if let Some(v) = std::env::var_os(key) {
+            c.env(key, v);
+        }
+    }
+    let out = c
+        .args([
+            "start",
+            "SWA-1",
+            "--goal",
+            "scope",
+            "--branch",
+            "feat/scope",
+            "--allow",
+            "src/",
+            "-a",
+            "claude",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let job = json(&out);
+    assert_eq!(job["warnings"], serde_json::json!([]));
+    let status = std::process::Command::new("/usr/bin/systemctl")
+        .args([
+            "--user",
+            "is-active",
+            job["units"][0]["name"].as_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!status.status.success());
 }

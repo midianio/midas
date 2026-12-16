@@ -320,10 +320,21 @@ examples and recovery steps. All seven commands support `--json`.
 - Use the smaller shared/local value for each memory setting. Default to one quarter of RAM per
   step and half for the slice (assume 16 GiB if unknown). Default high to 75% of max and clamp
   high ≤ max ≤ slice. Keep Phase 1 `max_parallel_jobs` parseable with a warning, never enforce it.
-- Serialize runtime slice updates with a file lock and take the lowest cap across running SQLite
-  jobs sharing the state directory. A tighter cap can persist until the next start. Never stop
-  the slice. Store exact scope names and random description labels before launch. Verify both
-  before stopping residual processes after each step or recovering a supervisor crash.
+- Review #2 and #4. Use dedicated `midas-p<bytes>.slice` children of `midas.slice` so equal
+  policies share a cap and a tighter one cannot squeeze live jobs. Serialize changes and restore
+  the child to infinity after its last running job, including crash recovery. Never change the parent.
+  Record names and random labels before launch. Stop owned scopes only after preview handoff
+  so inherited previews survive between steps in both modes. Other detached scope members may
+  also persist until handoff.
+- Review #3 and #5. Allow five seconds for scope stop and ten for the client. Keep failed
+  units available for a Result probe before stopping them so an observed OOM reaches the reason.
+  Stop errors produce warnings and a cleanup-warning event without replacing command results.
+- Review #6, #7 and #15. Immediately release a successful owner probe. Crash inspection marks
+  interrupted without waiting on a preview lease. Resume waits up to five seconds for pending
+  teardown to avoid racing an old preview. Test both contended leases and failed manager stops.
+- Review #14. Disable manager access when `MIDAS_NO_SYSTEMD` is set, including recovery.
+  Sandboxes default to this switch and opt into fakes explicitly. Keep the disposable
+  real-manager test ignored because it needs user units and cgroup delegation.
 - A private, exclusive launch marker distinguishes manager failure from a real command exit.
   Warn and use the existing process-group runner only when setup fails before work starts.
   A timeout, interrupt or failed work command never triggers replay.
@@ -348,7 +359,7 @@ examples and recovery steps. All seven commands support `--json`.
   unreaped through the final Unix group signal and forget them immediately after reaping.
 - Exercise SIGINT and abrupt death through a disposable midas-owned supervisor. The fake
   verifies its direct parent before signalling. Fake user units and two overlapping jobs with
-  different pinned policies test cleanup and slice tightening without touching the user manager.
+  different pinned policies test cleanup and slice isolation without touching the user manager.
 
 - Review #11. Read complete registry snapshots without a lock. Bound edits to a two-second
   lock wait and publish by rename so a stalled writer cannot block readers or expose partial JSON.

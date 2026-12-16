@@ -3860,6 +3860,7 @@ mod agent_cli {
         home: PathBuf,
         usage: PathBuf,
         log: PathBuf,
+        no_systemd: std::sync::atomic::AtomicBool,
     }
 
     impl Sandbox {
@@ -3875,6 +3876,7 @@ mod agent_cli {
                 home: base.join("home"),
                 usage: base.join("usage"),
                 log: base.join("calls.log"),
+                no_systemd: std::sync::atomic::AtomicBool::new(true),
                 _keep: keep,
             }
         }
@@ -3929,11 +3931,16 @@ mod agent_cli {
             c.env_clear()
                 .env("PATH", format!("{}:{system_path}", self.bin.display()))
                 .env("HOME", &self.home)
+                .env("XDG_CONFIG_HOME", self.home.join(".config"))
+                .env("XDG_STATE_HOME", self.home.join(".local/state"))
                 .env("TMPDIR", &self.home)
                 .env("GIT_CEILING_DIRECTORIES", self._keep.path())
                 .arg("--root")
                 .arg(&self.project)
                 .current_dir(&self.project);
+            if self.no_systemd.load(std::sync::atomic::Ordering::Relaxed) {
+                c.env("MIDAS_NO_SYSTEMD", "1");
+            }
             c
         }
 

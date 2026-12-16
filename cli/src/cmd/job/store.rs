@@ -112,17 +112,46 @@ impl Store {
         Ok(Self { root, db, rt })
     }
 
-    /// Serialize only cap updates. A later starter cannot loosen an active repo's limit.
-    pub fn cap_slice(&mut self) -> Result<()> {
+    /// A policy owns a child slice. Serialize setup and the last user's restoration.
+    pub fn cap_slice(&mut self, bytes: u64, restore: bool) -> Result<()> {
         let lock = File::options()
             .create(true)
             .append(true)
             .open(self.root.join("slice.lock"))?;
         lock.lock()?;
-        let cap: i64 = self.rt.block_on(sqlx::query_scalar(
-            "SELECT min(json_extract(document,'$.limits.slice_memory_max')) FROM jobs WHERE json_extract(document,'$.status')='running'"
-        ).fetch_one(&mut self.db))?;
-        crate::agent::resources::cap_slice(cap.try_into()?)
+        if restore {
+            let busy: bool = self.rt.block_on(sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE json_extract(document,'$.status')='running' AND json_extract(document,'$.slice_active') AND json_extract(document,'$.limits.slice_memory_max')=?)"
+            ).bind(i64::try_from(bytes)?).fetch_one(&mut self.db))?;
+            if busy {
+                return Ok(());
+            }
+        }
+        crate::agent::resources::cap_slice(bytes, restore)
+    }
+
+    pub fn stop_units(&mut self, job: &mut Job) -> bool {
+        let mut oom = false;
+        for (i, unit) in job.units.iter().enumerate() {
+            if let Err(e) = unit.stop(&job.id, job.attempt, i, &mut oom) {
+                job.warnings.push(format!("scope cleanup: {e:#}"));
+            }
+        }
+        oom
+    }
+
+    pub fn finish(&mut self, job: &mut Job, kind: &str) -> Result<()> {
+        let restore = std::mem::take(&mut job.slice_active);
+        self.save(job, kind)?;
+        if let Some(limits) = job.limits.filter(|_| restore) {
+            if let Err(e) = self.cap_slice(limits.slice_memory_max, true) {
+                job.warnings.push(format!("slice cleanup: {e:#}"));
+            }
+        }
+        if !job.warnings.is_empty() {
+            self.save(job, "cleanup-warning")?;
+        }
+        Ok(())
     }
 
     pub fn dir(&self, job: &Job) -> PathBuf {
@@ -166,16 +195,19 @@ impl Store {
             if job.status == Status::Running {
                 let attempt = dir.join(format!("attempt-{}", job.attempt));
                 if attempt.is_dir() {
-                    super::stop_previews(&attempt)?;
+                    if let Err(e) = super::stop_previews(&attempt, false) {
+                        job.warnings.push(format!("preview cleanup: {e:#}"));
+                    }
                 }
-                for (i, unit) in job.units.iter().enumerate() {
-                    unit.stop(&job.id, job.attempt, i)?;
-                }
+                let oom = self.stop_units(&mut job);
                 job.status = Status::Interrupted;
                 job.reason =
                     "supervisor exited before completion; inspect the checkout before resuming"
                         .into();
-                self.save(&job, "interrupted")?;
+                if oom {
+                    job.reason.push_str(" (oom_kill)");
+                }
+                self.finish(&mut job, "interrupted")?;
             } else {
                 self.export(&job)?;
             }
@@ -189,7 +221,7 @@ impl Store {
         let now = quota::now_epoch();
         let doc = serde_json::to_string(job)?;
         let body = json!({"v":1, "job":job.id, "type":kind, "at":now, "attempt":job.attempt,
-            "agent":job.agent,"status":job.status,"reason":job.reason,"patch_sha256":job.patch_sha256});
+            "agent":job.agent,"warnings":job.warnings,"status":job.status,"reason":job.reason,"patch_sha256":job.patch_sha256});
         self.rt.block_on(async {
             let mut tx = self.db.begin().await?;
             sqlx::query("INSERT INTO jobs VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET updated=excluded.updated, document=excluded.document")
@@ -312,11 +344,18 @@ mod tests {
         fs::write(&path, "bad data").unwrap();
         fs::remove_file(dir.join("manifest.json")).unwrap();
         drop(lock);
-        assert_eq!(store.inspect("J1").unwrap().status, Status::Interrupted);
+        let attempt = dir.join("attempt-1");
+        private_dir(&attempt).unwrap();
+        let lease = super::super::preview_lease(&attempt).unwrap();
+        lease.lock_shared().unwrap();
+        let recovered = store.inspect("J1").unwrap();
+        assert_eq!(recovered.status, Status::Interrupted);
+        assert!(recovered.warnings[0].contains("preview still stopping"));
+        drop(lease);
         assert!(dir.join("manifest.json").is_file());
         let lines = fs::read_to_string(&path).unwrap();
         assert!(lines.starts_with(&first));
-        assert_eq!(lines.lines().count(), 2);
+        assert_eq!(lines.lines().count(), 3);
         fs::write(&path, &lines[..lines.len() - 3]).unwrap();
         store.inspect("J1").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), lines);

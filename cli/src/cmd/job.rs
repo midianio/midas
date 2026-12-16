@@ -105,6 +105,10 @@ struct Job {
     limits: Option<crate::agent::config::Limits>,
     #[serde(default)]
     units: Vec<crate::agent::resources::Unit>,
+    #[serde(default)]
+    slice_active: bool,
+    #[serde(default)]
+    warnings: Vec<String>,
     contributors: Vec<AgentId>,
     branch: String,
     base_sha: String,
@@ -146,6 +150,9 @@ impl Job {
         use std::fmt::Write;
         let mut text = format!("# {}\n\n{}\n\nWorktree `{}`\n\nBase `{}` · policy `{}` · attempt {}\n\nChanged files: {}\n\nScope drift: {}\n",
             self.line(),self.brief.goal,self.worktree.display(),self.base_sha,self.policy_sha,self.attempt,self.changed_paths.join(", "),self.scope_drift.join(", "));
+        for warning in &self.warnings {
+            let _ = writeln!(text, "\nWarning: {warning}");
+        }
         if !self.answer.is_empty() {
             let _ = writeln!(text, "\n## Agent\n\n{}\n", self.answer);
         }
@@ -366,11 +373,17 @@ impl PreviewLink {
     }
 
     pub(super) fn finished(&self) -> bool {
-        self.dir.join("stop-previews").exists()
-            || !matches!(
-                self.owner.try_lock_shared(),
-                Err(std::fs::TryLockError::WouldBlock)
-            )
+        if self.dir.join("stop-previews").exists() {
+            return true;
+        }
+        match self.owner.try_lock_shared() {
+            Ok(()) => {
+                let _ = self.owner.unlock();
+                true
+            }
+            Err(std::fs::TryLockError::WouldBlock) => false,
+            Err(_) => true,
+        }
     }
 }
 
@@ -383,17 +396,34 @@ fn preview_lease(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
         .open(dir.join("previews.lock"))
 }
 
-fn stop_previews(attempt: &std::path::Path) -> anyhow::Result<()> {
+fn stop_previews(attempt: &std::path::Path, wait: bool) -> anyhow::Result<()> {
     std::fs::write(attempt.join("stop-previews"), b"")?;
     let lease = preview_lease(attempt)?;
     let start = std::time::Instant::now();
     loop {
         match lease.try_lock() {
             Ok(()) => return Ok(()),
-            Err(std::fs::TryLockError::WouldBlock) if start.elapsed().as_secs() < 5 => {
+            Err(std::fs::TryLockError::WouldBlock) if wait && start.elapsed().as_secs() < 5 => {
                 std::thread::sleep(std::time::Duration::from_millis(50))
             }
+            Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!("preview still stopping"),
             Err(e) => return Err(e.into()),
         }
     }
+}
+
+#[test]
+fn preview_probe_releases_the_job_owner_immediately() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_owned();
+    let owner = store::owner(&dir).unwrap().unwrap();
+    let link = PreviewLink {
+        owner: std::fs::File::open(dir.join("owner.lock")).unwrap(),
+        _lease: preview_lease(&dir).unwrap(),
+        dir: dir.clone(),
+    };
+    assert!(!link.finished());
+    drop(owner);
+    assert!(link.finished());
+    assert!(store::owner(&dir).unwrap().is_some());
 }

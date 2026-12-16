@@ -210,6 +210,8 @@ pub(super) fn start(ctx: &Ctx, env: &Env, root: PathBuf, args: Start) -> CliResu
         local_state: None,
         limits: None,
         units: vec![],
+        warnings: vec![],
+        slice_active: false,
         contributors: vec![],
         branch: name,
         base_sha,
@@ -315,6 +317,8 @@ fn launch(
     job.local_state = Some(workspace::local_state(job)?);
     job.limits = Some(settings.limits());
     job.units.clear();
+    job.warnings.clear();
+    job.slice_active = preflight.is_none() && resources::available();
     job.reason = "agent".into();
     store.save(job, "started")?;
     ctx.out.step(format!(
@@ -326,9 +330,10 @@ fn launch(
     let interrupted = agent::interrupt_flag();
     let started = Instant::now();
     let systemd = preflight.is_none()
-        && match store.cap_slice() {
+        && match store.cap_slice(settings.limits().slice_memory_max, false) {
             Ok(()) => true,
             Err(e) => {
+                job.slice_active = false;
                 ctx.out.warn(format!(
                     "{e:#} — using plain process groups without memory limits"
                 ));
@@ -366,11 +371,12 @@ fn launch(
         drop(done);
         result
     });
-    let cleanup = super::stop_previews(&run.attempt);
+    let cleanup = super::stop_previews(&run.attempt, true);
     if let Err(e) = &cleanup {
-        ctx.out
-            .warn(format!("preview teardown still pending: {e:#}"));
+        job.warnings
+            .push(format!("preview teardown still pending: {e:#}"));
     }
+    let oom = run.store.stop_units(job);
     let result = result.and_then(|outcome| {
         if outcome.0 == Status::ReadyForReview {
             cleanup.context("preview teardown still pending")?;
@@ -388,6 +394,13 @@ fn launch(
         cancel.exists(),
         interrupted.load(Ordering::SeqCst),
     );
+    if oom {
+        if job.status == Status::ReadyForReview {
+            job.status = Status::Failed;
+            job.reason = "scope failed".into();
+        }
+        job.reason.push_str(" (oom_kill in job scope)");
+    }
     if job.status != Status::ReadyForReview {
         let handoff = format!("{}\n\nResume explicitly with `midas job resume {}`. Inspect the saved patch and previous edits before continuing.\n\n{}",job.report(),job.id,serde_json::to_string_pretty(&job.brief).map_err(CliError::tool)?);
         fs::write(run.attempt.join("handoff.md"), &handoff)?;
@@ -397,7 +410,10 @@ fn launch(
         fs::remove_file(dir.join("handoff.md"))?;
     }
     writeln!(run.log, "{}", job.line())?;
-    store.save(job, "finished")?;
+    store.finish(job, "finished")?;
+    for warning in &job.warnings {
+        ctx.out.warn(warning);
+    }
     ctx.out.data(job, |_| job.line());
     match job.status {
         Status::ReadyForReview => Ok(()),
@@ -452,7 +468,6 @@ impl Run<'_> {
             out: self.ctx.out,
             job: job.id.clone(),
             attempt: job.attempt,
-            number,
         })
     }
 
@@ -726,6 +741,7 @@ pub(super) fn resume(
     workspace::validate_config(&job.worktree, &job.project).map_err(expected)?;
     let settings = workspace::settings(&repo, &job.project, env, shared).map_err(expected)?;
     let previous = dir.join(format!("attempt-{}", job.attempt));
+    super::stop_previews(&previous, true).map_err(expected)?;
     if adopt_changes {
         if job.permission == Permission::ReadOnly || job.result_tree.is_none() {
             return Err(CliError::expected(

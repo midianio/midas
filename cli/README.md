@@ -319,12 +319,14 @@ inspect them and use `midas job resume J123 --adopt-changes` for a writing job. 
 patch stays in the attempt alongside the adopted snapshot. HEAD and branch must still match. No job daemon runs between attempts.
 
 **Job resources.** On Linux the agent, required reviewer and each `heavy = true` verification
-command run as transient user scopes in `midas.slice`. Light checks run directly. Set
+command run as transient user scopes under `midas.slice`. Light checks run directly. Set
 `memory_high`, `memory_max` and `slice_memory_max` in base `[agents.resources]` or local
 `[resources]` using K/M/G/T sizes. The tighter value wins per key. Defaults are 75% of the
 per-step maximum, a quarter of RAM and half of RAM respectively. `midas agent config check --json`
-shows effective bytes. Use one state directory per user manager. The slice takes the tightest
-active cap on each start. Parallel agents are allowed. Only heavy profiles wait for a shared
+shows effective bytes. Use one state directory per user manager. Each distinct cap has its own
+child slice, restored to infinity after the last job. Scopes stay available through preview
+handoff. Stop failures appear in job warnings and events. Set `MIDAS_NO_SYSTEMD=1` to disable
+manager access. Parallel agents are allowed. Only heavy profiles wait for a shared
 lock, visible in `job status` and cancellable with `job cancel`. If systemd setup fails,
 midas warns and uses ordinary process groups without memory limits. It never retries a started
 command. The job manifest records requested limits and attempted scope identities.

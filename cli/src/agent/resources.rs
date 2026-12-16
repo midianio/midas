@@ -16,6 +16,12 @@ use std::{
     time::Duration,
 };
 
+pub fn available() -> bool {
+    cfg!(target_os = "linux")
+        && std::env::var_os("MIDAS_NO_SYSTEMD").is_none()
+        && crate::proc::on_path("systemd-run").is_some()
+}
+
 fn control(args: &[&str]) -> Outcome {
     ProcessRunner {
         interrupted: Arc::new(AtomicBool::new(false)),
@@ -34,24 +40,31 @@ fn control(args: &[&str]) -> Outcome {
         },
         Path::new("."),
         &[],
-        Duration::from_secs(4),
+        Duration::from_secs(if args[0] == "stop" { 10 } else { 4 }),
     )
 }
 
-pub fn cap_slice(bytes: u64) -> Result<()> {
-    ensure!(
-        cfg!(target_os = "linux") && crate::proc::on_path("systemd-run").is_some(),
-        "systemd-run unavailable"
-    );
+fn slice(bytes: u64) -> String {
+    format!("midas-p{bytes}.slice")
+}
+
+pub fn cap_slice(bytes: u64, restore: bool) -> Result<()> {
+    ensure!(available(), "systemd-run unavailable or disabled");
+    let name = slice(bytes);
+    let value = if restore {
+        "infinity".to_owned()
+    } else {
+        bytes.to_string()
+    };
     let result = control(&[
         "set-property",
         "--runtime",
-        "midas.slice",
-        &format!("MemoryMax={bytes}"),
+        &name,
+        &format!("MemoryMax={value}"),
     ]);
     ensure!(
         result.code() == 0,
-        "cannot cap midas.slice (systemctl exit {}) {}",
+        "cannot set {name} memory cap (systemctl exit {}) {}",
         result.code(),
         result
             .spawn_error
@@ -78,7 +91,8 @@ impl Unit {
     }
 
     /// A name by itself cannot prove ownership. A collected scope needs no stop.
-    pub fn stop(&self, job: &str, attempt: u32, step: usize) -> Result<()> {
+    pub fn stop(&self, job: &str, attempt: u32, step: usize, oom: &mut bool) -> Result<()> {
+        ensure!(available(), "systemd cleanup unavailable or disabled");
         ensure!(
             self.name == format!("midas-{job}-{attempt}-{step}.scope")
                 && self
@@ -89,11 +103,11 @@ impl Unit {
         );
         let show = control(&[
             "show",
-            "--property=LoadState,Description",
+            "--property=LoadState,Description,Result",
             "--value",
             &self.name,
         ]);
-        if show.stdout.lines().any(|line| line == "not-found") || show.stdout.trim().is_empty() {
+        if show.stdout.lines().any(|line| line == "not-found") {
             return Ok(());
         }
         ensure!(
@@ -101,6 +115,7 @@ impl Unit {
             "refusing to stop unowned {}",
             self.name
         );
+        *oom |= show.stdout.lines().any(|line| line == "oom-kill");
         let stopped = control(&["stop", &self.name]);
         ensure!(stopped.code() == 0, "could not stop {}", self.name);
         Ok(())
@@ -114,7 +129,6 @@ pub struct Step {
     pub out: Output,
     pub job: String,
     pub attempt: u32,
-    pub number: usize,
 }
 
 impl Step {
@@ -136,9 +150,10 @@ impl Step {
             "--user".into(),
             "--scope".into(),
             "--quiet".into(),
-            "--collect".into(),
+            "--property=TimeoutStopSec=5s".into(),
+            "--property=OOMPolicy=stop".into(),
             "--expand-environment=no".into(),
-            "--slice=midas.slice".into(),
+            format!("--slice={}", slice(self.limits.slice_memory_max)),
             format!("--unit={}", unit.name),
             format!("--description={}", unit.label),
             format!("--property=MemoryHigh={}", self.limits.memory_high),
@@ -162,9 +177,9 @@ impl Step {
             files: vec![],
             result_file: None,
         };
-        let result = launch(&wrapped, &env);
-        unit.stop(&self.job, self.attempt, self.number)?;
-        let result = result?;
+        // A preview can remain in this scope after the command leader exits.
+        // Handoff closes preview admission before stopping any residual scope.
+        let result = launch(&wrapped, &env)?;
         if result.interrupted || result.timed_out || claim.try_exists()? {
             return Ok(result);
         }
