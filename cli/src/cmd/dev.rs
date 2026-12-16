@@ -50,8 +50,14 @@ pub(super) mod preview;
 
 #[derive(clap::Args)]
 pub struct Options {
-    /// Run named processes, or use pin/unpin to control this project's live previews.
+    /// Run named processes.
     only: Vec<String>,
+    /// Pin all live previews in this project.
+    #[arg(long, conflicts_with_all=["unpin_running","only","pin","job","kill_ports","no_watch","idle_seconds"])]
+    pin_running: bool,
+    /// Restart the idle timer on all live previews in this project.
+    #[arg(long, conflicts_with_all=["only","pin","job","kill_ports","no_watch","idle_seconds"])]
+    unpin_running: bool,
     /// Disable watch and restart.
     #[arg(long)]
     no_watch: bool,
@@ -81,22 +87,19 @@ pub fn run(ctx: &Ctx, opts: Options) -> CliResult {
         }
     };
 
-    if let [action] = only.as_slice() {
-        if matches!(action.as_str(), "pin" | "unpin") {
-            let pinned = action == "pin";
-            let count =
-                preview::pin(&root, pinned).map_err(|e| CliError::expected(e.to_string()))?;
-            ctx.out.data(
-                &serde_json::json!({"pinned":pinned,"previews":count}),
-                |_| {
-                    format!(
-                        "{count} preview(s) {}pinned",
-                        if pinned { "" } else { "un" }
-                    )
-                },
-            );
-            return Ok(());
-        }
+    if opts.pin_running || opts.unpin_running {
+        let pinned = opts.pin_running;
+        let count = preview::pin(&root, pinned).map_err(|e| CliError::expected(e.to_string()))?;
+        ctx.out.data(
+            &serde_json::json!({"pinned":pinned,"previews":count}),
+            |_| {
+                format!(
+                    "{count} preview(s) {}pinned",
+                    if pinned { "" } else { "un" }
+                )
+            },
+        );
+        return Ok(());
     }
     let branch = crate::proc::capture(
         "git",
@@ -177,9 +180,18 @@ pub fn run(ctx: &Ctx, opts: Options) -> CliResult {
     // that died hard leaves `target/debug/server` orphaned on 8080.
     let others = other_worktrees(&root);
     ensure_ports_free(ctx, &procs, opts.kill_ports, &root, &others)?;
-    let mut preview =
-        preview::Preview::start(&root, &opts, procs.iter().filter_map(|p| p.port).collect())
-            .map_err(|e| CliError::expected(format!("{e:#}")))?;
+    let mut preview = match preview::Preview::start(
+        &root,
+        &opts,
+        procs.iter().filter_map(|p| p.port).collect(),
+    ) {
+        Ok(p) => Some(p),
+        Err(e) if opts.job.is_some() => return Err(CliError::expected(format!("{e:#}"))),
+        Err(e) => {
+            ctx.out.warn(format!("preview tracking disabled ({e:#})"));
+            None
+        }
+    };
 
     // Preflight: a JS process whose deps aren't installed dies with `vite: command not found` (127).
     // Install them once, up front, so `midas dev` works straight after `midas touch project`.
@@ -217,6 +229,13 @@ pub fn run(ctx: &Ctx, opts: Options) -> CliResult {
             route = None;
         }
     }
+    if let Some(p) = &mut preview {
+        let declared = procs.iter().any(|p| p.name != "db" && p.port.is_some());
+        if p.auto_pin(opts.pin, route.is_some(), declared) {
+            ctx.out
+                .warn("preview pinned because no proxy route or observable app port is available");
+        }
+    }
     if !url.is_empty() {
         ctx.out.success(format!("serving {url}"));
     }
@@ -252,7 +271,12 @@ pub fn run(ctx: &Ctx, opts: Options) -> CliResult {
 
     for (i, p) in procs.iter().enumerate() {
         let prefix = make_prefix(&p.name, width, COLORS[i % COLORS.len()], color);
-        if preview.stop_reason().is_some() || shutdown.load(Ordering::SeqCst) {
+        if preview
+            .as_mut()
+            .and_then(preview::Preview::stop_reason)
+            .is_some()
+            || shutdown.load(Ordering::SeqCst)
+        {
             break;
         }
         let mut child = match spawn(p, &root, &envs[i]) {
@@ -303,7 +327,8 @@ pub fn run(ctx: &Ctx, opts: Options) -> CliResult {
         // to date before the app starts — but only when data-isolated (paired pscale branch).
         if i == 0 {
             if let Some(port) = tunnel_port {
-                if wait_for_port(port, Duration::from_secs(20), &shutdown, &mut preview) {
+                match wait_for_port(port, Duration::from_secs(20), &shutdown, &mut preview) {
+                PortWait::Ready => {
                     if manifest.dev.migrate {
                         if isolated {
                             if let Err(e) =
@@ -330,10 +355,11 @@ pub fn run(ctx: &Ctx, opts: Options) -> CliResult {
                             }
                         }
                     }
-                } else {
-                    ctx.out.warn(format!(
+                }
+                PortWait::Stopping => break,
+                PortWait::Timeout => ctx.out.warn(format!(
                         "tunnel port :{port} not ready after 20s — starting anyway (skipped migrations)"
-                    ));
+                    )),
                 }
             }
         }
@@ -353,11 +379,13 @@ pub fn run(ctx: &Ctx, opts: Options) -> CliResult {
 
         // Drain change events into per-process debounce deadlines.
         while let Ok(idx) = watch_rx.try_recv() {
-            preview.active();
+            if let Some(p) = &mut preview {
+                p.active();
+            }
             restart_at[idx] = Some(Instant::now() + DEBOUNCE);
         }
 
-        if let Some(reason) = preview.stop_reason() {
+        if let Some(reason) = preview.as_mut().and_then(preview::Preview::stop_reason) {
             ctx.out.step(format!("stopping preview ({reason})"));
             break;
         }
@@ -365,6 +393,16 @@ pub fn run(ctx: &Ctx, opts: Options) -> CliResult {
         for (idx, (name, child)) in children.iter_mut().enumerate() {
             if reported[idx] {
                 continue;
+            }
+            #[cfg(unix)]
+            {
+                if !crate::agent::exec::exited(child).unwrap_or(false) {
+                    all_done = false;
+                    continue;
+                }
+                // Hold the leader unreaped through the grace period to prevent PID reuse.
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGTERM) };
+                thread::sleep(Duration::from_millis(150));
             }
             match crate::agent::exec::poll(child) {
                 Ok(Some(status)) => {
@@ -637,7 +675,7 @@ fn ensure_ports_free(
             msg.push_str(&format!("  :{port} ({name}) — {}\n", describe(holders)));
         }
         msg.push_str(
-            "stop them, or use `midas dev --kill-ports` for this project’s live midas previews",
+            "stop each listener through its owner. Orphaned listeners must be freed manually",
         );
         return Err(CliError::expected(msg));
     }
@@ -830,24 +868,35 @@ fn make_prefix(name: &str, width: usize, color: &str, enabled: bool) -> String {
     }
 }
 
+enum PortWait {
+    Ready,
+    Timeout,
+    Stopping,
+}
+
 /// Poll until the tunnel port accepts a TCP connection (or timeout / shutdown).
 fn wait_for_port(
     port: u16,
     timeout: Duration,
     shutdown: &AtomicBool,
-    preview: &mut preview::Preview,
-) -> bool {
+    preview: &mut Option<preview::Preview>,
+) -> PortWait {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if shutdown.load(Ordering::SeqCst) || preview.stop_reason().is_some() {
-            return false;
+        if shutdown.load(Ordering::SeqCst)
+            || preview
+                .as_mut()
+                .and_then(preview::Preview::stop_reason)
+                .is_some()
+        {
+            return PortWait::Stopping;
         }
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return true;
+            return PortWait::Ready;
         }
         thread::sleep(Duration::from_millis(200));
     }
-    false
+    PortWait::Timeout
 }
 
 /// Per-platform "who is on this TCP port". `listening` is the cheap universal probe (a loopback
@@ -1429,4 +1478,22 @@ mod procgroup {
             unsafe { CloseHandle(self.job) };
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn interrupted_tunnel_wait_is_not_a_timeout() {
+    assert!(matches!(
+        wait_for_port(
+            0,
+            Duration::from_secs(20),
+            &AtomicBool::new(true),
+            &mut None
+        ),
+        PortWait::Stopping
+    ));
+    assert!(matches!(
+        wait_for_port(0, Duration::ZERO, &AtomicBool::new(false), &mut None),
+        PortWait::Timeout
+    ));
 }

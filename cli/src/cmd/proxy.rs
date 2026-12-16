@@ -286,7 +286,9 @@ async fn serve(mut client: tokio::net::TcpStream) {
         let _ = client.write_all(&response(200, "midas-proxy\n")).await;
         return;
     }
-    let routes = routes();
+    let Ok(routes) = tokio::task::spawn_blocking(routes).await else {
+        return;
+    };
     let Some(route) = host.as_deref().and_then(|h| lookup(&routes, h)) else {
         let _ = client
             .write_all(&response(404, &not_found(host.as_deref(), &routes)))
@@ -294,8 +296,9 @@ async fn serve(mut client: tokio::net::TcpStream) {
         return;
     };
     let port = route.port;
-    if !route.root.as_os_str().is_empty() {
-        super::dev::preview::request(&route.root, route.pid);
+    if !route.root.as_os_str().is_empty() && record_activity(route, Instant::now()) {
+        let route = route.clone();
+        tokio::task::spawn_blocking(move || super::dev::preview::request(&route.root, route.pid));
     }
     let Ok(mut upstream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else {
         let body = format!(
@@ -383,6 +386,39 @@ fn not_found(host: Option<&str>, routes: &[Route]) -> String {
         }
     }
     body
+}
+
+fn record_activity(route: &Route, now: Instant) -> bool {
+    use std::{
+        collections::HashMap,
+        sync::{LazyLock, Mutex},
+    };
+    static RECENT: LazyLock<Mutex<HashMap<(String, u32), Instant>>> =
+        LazyLock::new(Default::default);
+    let mut recent = RECENT.lock().unwrap();
+    recent.retain(|_, t| now.saturating_duration_since(*t) < Duration::from_millis(500));
+    let key = (route.host.clone(), route.pid);
+    if recent.contains_key(&key) {
+        return false;
+    }
+    recent.insert(key, now);
+    true
+}
+
+#[test]
+fn proxy_activity_is_throttled_per_route() {
+    let mut r = Route {
+        host: "test".into(),
+        port: 0,
+        pid: 1,
+        root: PathBuf::new(),
+    };
+    let now = Instant::now();
+    assert!(record_activity(&r, now));
+    assert!(!record_activity(&r, now));
+    r.pid = 2;
+    assert!(record_activity(&r, now));
+    assert!(record_activity(&r, now + Duration::from_secs(1)));
 }
 
 #[cfg(test)]

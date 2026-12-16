@@ -221,7 +221,8 @@ Nested launches need `--allow-nested` and cannot exceed their parent’s permiss
 
 ## Preview lifetime
 
-`midas dev` stops after 30 idle minutes by default. Watched file changes and connections through
+Job previews stop after 30 idle minutes by default. Human sessions start pinned unless a proxy
+route or Linux app port can track activity. Explicitly unpin to enable the timer anyway. Watched file changes and connections through
 the midas proxy reset the timer. Linux also samples established TCP connections on declared
 ports once per second. A long-lived WebSocket can keep a preview active. Short direct requests
 can be missed. Logs do not count. Pin a session for long builds or work without these signals.
@@ -229,12 +230,12 @@ can be missed. Logs do not count. Pin a session for long builds or work without 
 ```sh
 midas dev web --idle-seconds 900
 midas dev --pin
-midas dev pin
-midas dev unpin
+midas dev --pin-running
+midas dev --unpin-running
 midas dev --job J123
 ```
 
-Run pin or unpin from another terminal in the same project to affect its live previews.
+Run either control flag from another terminal in the same project to affect its live previews.
 Unpin gives a fresh idle interval. `--kill-ports` asks a matching midas supervisor here to
 release a declared port. Other listeners must be stopped by their owners.
 

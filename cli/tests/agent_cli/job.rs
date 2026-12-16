@@ -1102,22 +1102,28 @@ processes=[{name="fake",cmd="touch $HOME/started; for i in $(seq 1 60); do echo 
 "#,
     );
     let dev = || dev_command(&s, &s.project);
-    assert_eq!(dev().arg("pin").output().unwrap().status.code(), Some(2));
+    assert_eq!(
+        dev().arg("--pin-running").output().unwrap().status.code(),
+        Some(2)
+    );
     let mut child = dev().args(["--idle-seconds", "1"]).spawn().unwrap();
     wait_for_file(&s.home.join("started"));
-    let pin = dev().args(["pin", "--json"]).output().unwrap();
+    let pin = dev().args(["--pin-running", "--json"]).output().unwrap();
     assert!(pin.status.success(), "{pin:?}");
     assert_eq!(json(&pin)["pinned"], true);
     std::thread::sleep(std::time::Duration::from_millis(1350));
     assert!(child.try_wait().unwrap().is_none());
-    let unpin = dev().args(["unpin", "--json"]).output().unwrap();
+    let unpin = dev().args(["--unpin-running", "--json"]).output().unwrap();
     assert_eq!(json(&unpin)["pinned"], false);
     let out = child.wait_with_output().unwrap();
     assert!(
         out.status.success() && String::from_utf8_lossy(&out.stderr).contains("idle timeout"),
         "{out:?}"
     );
-    assert_eq!(dev().arg("unpin").output().unwrap().status.code(), Some(2));
+    assert_eq!(
+        dev().arg("--unpin-running").output().unwrap().status.code(),
+        Some(2)
+    );
 }
 
 #[test]
@@ -1184,6 +1190,12 @@ exit 9"#,
             );
             if let Some(mut child) = separate.take() {
                 assert!(child.try_wait().unwrap().is_none());
+                assert!(dev_command(&s, &wt)
+                    .arg("--unpin-running")
+                    .output()
+                    .unwrap()
+                    .status
+                    .success());
                 let out = child.wait_with_output().unwrap();
                 assert!(String::from_utf8_lossy(&out.stderr).contains("idle timeout"));
             }
@@ -1405,4 +1417,99 @@ fn failed_registration_rolls_back_only_a_new_branch() {
             existing
         );
     }
+}
+
+#[test]
+fn human_preview_without_ports_is_pinned_and_pin_is_a_process_name() {
+    let s = fixture(
+        r#"[dev]
+processes=[{name="pin",cmd="sleep 1.3; echo completed"},{name="unpin",cmd="exit 9"}]"#,
+    );
+    let out = dev_command(&s, &s.project)
+        .args(["pin", "--idle-seconds", "1"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("completed"),
+        "{out:?}"
+    );
+    assert_eq!(err.matches("preview pinned").count(), 1);
+    assert!(!err.contains("started unpin"));
+    for key in ["MIDAS_JOB_ID", "XDG_STATE_HOME"] {
+        let out = dev_command(&s, &s.project)
+            .env(key, &s.project)
+            .arg("unpin")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("tracking disabled"),
+            "{out:?}"
+        );
+    }
+    assert!(!dev_command(&s, &s.project)
+        .args(["--job", "Jdead"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+}
+
+#[test]
+fn exited_launcher_gives_its_helper_a_term_grace_and_dead_sessions_are_pruned() {
+    let s = fixture(
+        r#"[dev]
+processes=[{name="fake",cmd="(trap 'touch $HOME/terminated; exit 0' TERM; touch $HOME/ready; sleep 5) & while ! test -e $HOME/ready; do sleep 0.01; done; exit 0"}]"#,
+    );
+    let out = dev_command(&s, &s.project).output().unwrap();
+    assert!(
+        out.status.success() && s.home.join("terminated").exists(),
+        "{out:?}"
+    );
+    let base = fs::read_dir(s.home.join("state/midas/previews"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let dead = base.join("midas-dev-dead");
+    write(&dead, "owner.lock", "");
+    write(&dead, "ready", "");
+    dev_command(&s, &s.project)
+        .arg("--pin-running")
+        .output()
+        .unwrap();
+    assert!(!dead.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn established_declared_port_keeps_preview_alive_until_disconnect() {
+    use std::net::{TcpListener, TcpStream};
+    let addr = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let s = fixture(&format!(
+        r#"[dev]
+processes=[{{name="fake",port={},cmd="touch $HOME/ready; sleep 6"}}]"#,
+        addr.port()
+    ));
+    let mut child = dev_command(&s, &s.project)
+        .args(["--idle-seconds", "1"])
+        .spawn()
+        .unwrap();
+    wait_for_file(&s.home.join("ready"));
+    let socket = TcpListener::bind(addr).unwrap();
+    let client = TcpStream::connect(addr).unwrap();
+    let pair = socket.accept().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert!(child.try_wait().unwrap().is_none());
+    drop((pair, client, socket));
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("idle timeout"),
+        "{out:?}"
+    );
 }

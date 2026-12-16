@@ -965,8 +965,8 @@ fn dev_fails_fast_when_a_declared_port_is_busy() {
         "names the busy port and process: {stderr}"
     );
     assert!(
-        stderr.contains("--kill-ports"),
-        "points at the reclaim flag: {stderr}"
+        !stderr.contains("--kill-ports") && stderr.contains("freed manually"),
+        "explains orphan cleanup: {stderr}"
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -1021,7 +1021,7 @@ fn main() {
 fn dev_fails_fast_when_a_project_leftover_holds_a_port() {
     let dev_home = tempfile::tempdir().unwrap();
     // No `port` in midas.toml — the same shape midian ships. A leftover listener whose
-    // cwd is the project must still fail the run and point at --kill-ports.
+    // cwd is the project must still fail the run without suggesting automatic reclaim.
     let dir = tempfile::tempdir().unwrap();
     let (port, mut holder) = spawn_port_holder(dir.path());
     fs::write(
@@ -1047,8 +1047,8 @@ fn dev_fails_fast_when_a_project_leftover_holds_a_port() {
         "names the leftover port: {stderr}"
     );
     assert!(
-        stderr.contains("--kill-ports"),
-        "points at the reclaim flag: {stderr}"
+        !stderr.contains("--kill-ports") && stderr.contains("freed manually"),
+        "explains orphan cleanup: {stderr}"
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(

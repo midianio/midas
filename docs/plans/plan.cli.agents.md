@@ -334,8 +334,8 @@ examples and recovery steps. All seven commands support `--json`.
 - Use a 30-minute monotonic preview timeout so a break is harmless but an abandoned session
   frees its resources. Count watch events, matched proxy connections and, on Linux, established
   connections on declared ports sampled once per second. Ignore noisy logs. Override with
-  `midas dev --idle-seconds N`, start pinned with `--pin`, or use `midas dev pin` and
-  `midas dev unpin` for the current project's live sessions. Unpin resets the timer.
+  `midas dev --idle-seconds N`, start pinned with `--pin`, or use `midas dev --pin-running` and
+  `midas dev --unpin-running` for the current project's live sessions. Unpin resets the timer.
 - Store private per-session labels and live locks under `previews/` in the state directory.
   Inherit job ID and attempt from job commands or use `midas dev --job ID` in that checkout.
   A shared lease and stop marker let handoff wait up to five seconds for the attached
@@ -356,6 +356,18 @@ examples and recovery steps. All seven commands support `--json`.
   only a newly created branch still at its starting SHA and not checked out elsewhere.
 - Review #18. Reject explicit high above max within either file. Still clamp across files and
   slice limits so a valid tighter local maximum can safely override a shared high.
+
+- Review #1, #9 and #15. Auto-pin human sessions with one notice when neither a registered
+  proxy nor an observable Linux app port exists. A tunnel alone says nothing about browsing.
+  Log the stop reason before teardown. If registration fails, warn and run untracked unless
+  the user explicitly required a job attachment. Test a live TCP connection across idle expiry.
+- Review #8 and #10. Give helpers 150 ms after TERM on leader exit while holding the leader
+  unreaped. Direct owners to release busy ports manually because a PID cannot prove ownership.
+- Review #13. Offload route reads and preview touches to blocking workers. Coalesce touches
+  per host and owner for 500 ms. Prune abandoned sessions only after registration completed
+  and the lock is free so cleanup cannot race startup.
+- Review #16 and #17. Use explicit live-session flags to leave process names available.
+  Distinguish tunnel shutdown from timeout so Ctrl-C never promises to start more processes.
 
 ### Phase 5: subscription budget
 

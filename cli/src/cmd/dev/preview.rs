@@ -39,8 +39,13 @@ fn sessions(root: &Path) -> Result<Vec<PathBuf>> {
         let Ok(file) = File::open(path.join("owner.lock")) else {
             continue;
         };
-        if matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock)) {
-            live.push(path);
+        match file.try_lock_shared() {
+            Err(fs::TryLockError::WouldBlock) => live.push(path),
+            // The ready marker distinguishes a crash from the gap before initial lock acquisition.
+            Ok(()) if path.join("ready").exists() => {
+                let _ = fs::remove_dir_all(path);
+            }
+            _ => {}
         }
     }
     Ok(live)
@@ -98,6 +103,7 @@ pub struct Preview {
     activity: Option<SystemTime>,
     ports: Vec<u16>,
     sample: Instant,
+    forced_pin: bool,
 }
 
 impl Preview {
@@ -143,6 +149,7 @@ impl Preview {
             activity: None,
             ports,
             sample: Instant::now(),
+            forced_pin: false,
         };
         for port in &preview.ports {
             fs::write(preview.dir.join(format!("port-{port}")), b"")?;
@@ -153,7 +160,18 @@ impl Preview {
         if let Some(id) = id {
             fs::write(preview.dir.join("job"), id)?;
         }
+        fs::write(preview.dir.join("ready"), b"")?;
         Ok(preview)
+    }
+
+    pub fn auto_pin(&mut self, pinned: bool, proxy: bool, declared: bool) -> bool {
+        let observable =
+            cfg!(target_os = "linux") && declared && File::open("/proc/net/tcp").is_ok();
+        if pinned || self.link.is_some() || proxy || observable {
+            return false;
+        }
+        self.forced_pin = fs::write(self.dir.join("pinned"), b"").is_err();
+        true
     }
 
     pub fn active(&mut self) {
@@ -170,7 +188,7 @@ impl Preview {
         let activity = fs::metadata(self.dir.join("activity"))
             .and_then(|m| m.modified())
             .ok();
-        if activity != self.activity || self.dir.join("pinned").exists() {
+        if self.forced_pin || activity != self.activity || self.dir.join("pinned").exists() {
             self.activity = activity;
             self.active();
         }
