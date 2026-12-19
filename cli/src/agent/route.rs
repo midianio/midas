@@ -135,9 +135,12 @@ fn pct(x: f64) -> i64 {
     (x * 100.0).round() as i64
 }
 
-/// Burn-rate pacing over windows with a known length and reset: positive when quota is going
-/// unused and about to expire ("use it before it resets"), negative when burning ahead of pace.
-fn pacing_delta(windows: &[&Window], now: i64) -> (f64, Vec<String>) {
+/// Burn-rate pacing over windows with a known length and reset, paced against the plan's
+/// effective ceiling (hard_limit.min(1.0 - reserve)) rather than 100%: positive when behind
+/// the target curve toward ceiling, negative when burning ahead of pace or already at/past the
+/// reserve ceiling.
+fn pacing_delta(windows: &[&Window], now: i64, ceiling: f64) -> (f64, Vec<String>) {
+    let cap = ceiling.max(0.01);
     let mut deltas = Vec::new();
     let mut notes = Vec::new();
     for w in windows {
@@ -150,19 +153,26 @@ fn pacing_delta(windows: &[&Window], now: i64) -> (f64, Vec<String>) {
         let (dur, rem) = (dur as f64, rem as f64);
         let elapsed = (1.0 - rem / dur).clamp(0.05, 1.0);
         let used = w.used_at(now);
+        let target = elapsed * cap;
+        let usable_left = (cap - used).max(0.0);
         let mut weight = 1.0;
-        if dur >= 5.0 * 86_400.0 && rem < 86_400.0 && used < 0.70 {
+        if dur >= 5.0 * 86_400.0 && rem < 86_400.0 && used < cap * 0.75 {
             weight = 1.35;
             notes.push(format!(
-                "{} resets in {} with {}% unused",
+                "{} resets in {} with {}% usable left",
                 w.label,
                 human_duration(rem as i64),
-                pct(1.0 - used)
+                pct(usable_left)
             ));
-        } else if used >= 0.75 && rem > 0.5 * dur {
-            notes.push(format!("{} burning fast ({}% used)", w.label, pct(used)));
+        } else if used >= cap * 0.75 && rem > 0.5 * dur {
+            notes.push(format!(
+                "{} burning fast ({}% used of {}% ceiling)",
+                w.label,
+                pct(used),
+                pct(cap)
+            ));
         }
-        deltas.push(((elapsed - used) * weight).clamp(-1.0, 1.0));
+        deltas.push((((target - used) / cap) * weight).clamp(-1.0, 1.0));
     }
     if deltas.is_empty() {
         (0.0, notes)
@@ -334,13 +344,24 @@ fn score_agent(
         let used: Vec<f64> = windows.iter().map(|w| w.used_at(now)).collect();
         let peak = used.iter().copied().fold(0.0, f64::max);
         let mean = used.iter().sum::<f64>() / used.len() as f64;
-        // The bottleneck window dominates.
-        let headroom = (1.0 - (0.70 * peak + 0.30 * mean)).max(0.0);
-        reasons.push(format!(
-            "headroom {}% (peak {}%)",
-            pct(1.0 - peak),
-            pct(peak)
-        ));
+        // The bottleneck window dominates, measured against this plan's usable ceiling (1 - reserve).
+        let cap = hard.max(0.01);
+        let weighted_used = 0.70 * peak + 0.30 * mean;
+        let headroom = ((cap - weighted_used) / cap).clamp(0.0, 1.0);
+        if c.settings.reserve > 0.0 {
+            reasons.push(format!(
+                "headroom {}% usable (peak {}%, {}% reserve)",
+                pct((cap - peak).max(0.0)),
+                pct(peak),
+                pct(c.settings.reserve)
+            ));
+        } else {
+            reasons.push(format!(
+                "headroom {}% (peak {}%)",
+                pct(1.0 - peak),
+                pct(peak)
+            ));
+        }
 
         if usage.stale {
             // Old numbers can only cost points; they never earn a use-it-or-lose-it bonus.
@@ -350,8 +371,8 @@ fn score_agent(
                 None => "usage data is stale".into(),
             });
         } else {
-            let (delta, notes) = pacing_delta(&windows, now);
-            pacing = delta * quota_max * if spread { 0.24 } else { 0.16 };
+            let (delta, notes) = pacing_delta(&windows, now, hard);
+            pacing = delta * quota_max * if spread { 0.28 } else { 0.22 };
             reasons.extend(notes);
         }
         if let Some(share) = token_share.filter(|_| spread) {
@@ -921,5 +942,80 @@ mod tests {
         assert_eq!(d.fallback_order, [AgentId::Claude]);
         req.forced = Some(AgentId::Claude);
         assert_eq!(route(&candidates, &req).unwrap().selected, AgentId::Claude);
+    }
+
+    #[test]
+    fn pacing_targets_reserve_ceiling_not_full_exhaustion() {
+        // Halfway through a 7-day window (3.5 days left) with a 20% reserve (ceiling = 80%):
+        // on-pace target is 40%. At 45% used the plan is ahead of pace (negative pacing),
+        // whereas naive 100%-target pacing would have boosted it (+5%).
+        let mut s = settings();
+        s.reserve = 0.20;
+        let ahead = Candidate {
+            settings: s.clone(),
+            usage: usage(
+                AgentId::Grok,
+                vec![window("Weekly (7-day)", 0.45, 3 * DAY + DAY / 2)],
+            ),
+        };
+        let d = route(&BTreeMap::from([(AgentId::Grok, ahead)]), &request("hello")).unwrap();
+        let score = d.score(AgentId::Grok).unwrap();
+        assert!(
+            score.pacing < 0.0,
+            "45% used at mid-week with 80% ceiling should cool off, got {}",
+            score.pacing
+        );
+
+        // Near reset (12h left, ~93% elapsed) at 78% used with 20% reserve (ceiling = 80%,
+        // target ~74%): must NOT get a "use it before it resets" push into the reserve.
+        let near_cap = Candidate {
+            settings: s,
+            usage: usage(AgentId::Grok, vec![window("Weekly (7-day)", 0.78, DAY / 2)]),
+        };
+        let d = route(
+            &BTreeMap::from([(AgentId::Grok, near_cap)]),
+            &request("hello"),
+        )
+        .unwrap();
+        let score = d.score(AgentId::Grok).unwrap();
+        assert!(
+            score.pacing <= 0.0,
+            "78% used against 80% ceiling should not earn a burn-more bonus, got {}",
+            score.pacing
+        );
+        assert!(
+            !score.reasons.iter().any(|r| r.contains("resets in")),
+            "should not nag to spend inside the final quarter of the ceiling: {:?}",
+            score.reasons
+        );
+    }
+
+    #[test]
+    fn pacing_boosts_plan_behind_weekly_curve_over_freshly_reset_plan() {
+        // Two plans with identical settings and similar usage, one resetting in 1 day (way behind
+        // its weekly pace) and one resetting in 6 days (just reset).
+        let mut s = settings();
+        s.reserve = 0.15;
+        let behind = Candidate {
+            settings: s.clone(),
+            usage: usage(AgentId::Claude, vec![window("Weekly (7-day)", 0.20, DAY)]),
+        };
+        let fresh = Candidate {
+            settings: s,
+            usage: usage(
+                AgentId::Codex,
+                vec![window("Weekly (7-day)", 0.05, 6 * DAY)],
+            ),
+        };
+        let c = BTreeMap::from([(AgentId::Claude, behind), (AgentId::Codex, fresh)]);
+        let d = route(&c, &request("hello")).unwrap();
+        let claude = d.score(AgentId::Claude).unwrap();
+        let codex = d.score(AgentId::Codex).unwrap();
+        assert!(
+            claude.pacing > codex.pacing + 3.0,
+            "behind-pace plan should get a stronger pacing boost: claude={} codex={}",
+            claude.pacing,
+            codex.pacing
+        );
     }
 }
