@@ -197,8 +197,9 @@ Run-due selects at most one eligible item per invocation, oldest first. It requi
   headroom, even when their own reset is later.
 
 Unreadable entries appear in the list as `{id, reason}`. Dispatch skips invalid or currently
-unrunnable items and leaves them pending. Both deferrals and launched jobs report any such
-entries in `skipped` as an array of `{id, reason}`.
+unrunnable items and leaves them pending. Whether the run defers or launches a job, the
+summary lists each skipped item and its reason. JSON includes these in `skipped` as an array
+of `{id, reason}`.
 Deferral exits 0 with `{ran: false, reason, skipped}`. A launch returns the ordinary job manifest with
 `queue_id` and uses ordinary job exit codes. The item leaves the queue atomically when its job
 starts. Dispatch rechecks load and plan windows after checkout under the admission lock.
@@ -336,7 +337,7 @@ midas dev web --idle-seconds 900
 midas dev --pin
 midas dev --pin-running
 midas dev --unpin-running
-midas dev --job J123
+midas dev --job J18f9a2b3c4d5e6f01a2b
 ```
 
 Run either control flag from another terminal in the same project to affect its live previews.
@@ -419,9 +420,9 @@ For goal text, `add` also accepts `--allow` (repeatable), `--branch` and `--veri
 ```sh
 midas task add "Fix parser tests" --swa SWA-123 --allow cli/tests/ --branch fix/parser-tests
 midas job start --task 4 --permission workspace-write --json
-midas job report J123
+midas job report J18f9a2b3c4d5e6f01a2b
 # After reviewing and committing the verified edits in the job checkout
-midas job accept J123
+midas job accept J18f9a2b3c4d5e6f01a2b
 ```
 
 Substitute the returned task and job IDs. A task without allowed paths defaults to read-only.
@@ -433,7 +434,7 @@ takeover. While the job still holds its owner lock, `remove`, `block-on` and `un
 to displace it even if a heartbeat is late.
 
 A verified job moves the task to `review`, keeping dependents blocked until human acceptance.
-`job accept` closes it. `job accept J123 --reject --reason "Missing test"` reopens it.
+`job accept` closes it. `job accept J18f9a2b3c4d5e6f01a2b --reject --reason "Missing test"` reopens it.
 If the branch is gone, reject without `--commit` to record revision `unknown`.
 Failure, cancellation and interruption release the claim. After a crash it expires automatically
 or job recovery releases it earlier. Inspect leftover edits before resuming. Task claims cover
@@ -450,7 +451,18 @@ acceptance. Exit 0 means success, including an empty ready list. Exit 1 indicate
 
 ## Durable local jobs
 
-Start from a clean Git worktree. Save a JSON brief outside the checkout, for example in
+Start from a clean Git worktree. Pass a goal directly to run without a ticket or brief file.
+An inline goal without a label or allowed paths defaults to read-only. Repeat `--allow` for
+each repository-relative glob or directory. With allowed paths, the base policy sets the
+default permission. Use `--permission` to request a specific mode.
+
+```sh
+midas job start --goal "Explain how empty values are parsed"
+midas job start --goal "Fix empty values" --allow cli/src/ --allow 'cli/tests/*.rs' \
+  --permission workspace-write --branch fix/empty-values
+```
+
+For a reusable brief, save JSON outside the checkout, for example in
 `../parser.json`. A writing job needs a goal, at least one allowed path and a verification
 profile defined on the base branch. Only the goal and allowed paths are required in the file
 when the base defines `[agents.verify.default]`. Unknown keys are errors.
@@ -486,15 +498,18 @@ and base ceiling. Full access requires confirmation on every attempt (`--yes` wi
 
 The command stays in the foreground. It prints the job ID and progress on stderr and streams
 agent stderr and verification output to `output.log`. The decoded final answer follows at exit.
-In another terminal, use the printed ID for `J123` below. Logs show a snapshot of all attempts. Cancel requests go to the current supervisor.
+When the job stops, the summary shows the checkout and commands to review and accept the job
+or resume it. It also points to `handoff.md` when available.
+In another terminal, substitute the printed ID for `J18f9a2b3c4d5e6f01a2b` below. Logs show a
+snapshot of all attempts. Cancel requests go to the current supervisor.
 
 ```sh
 midas job status --json
-midas job status J123
-midas job logs J123
-midas job report J123
-midas job cancel J123
-midas job resume J123 --agent claude
+midas job status J18f9a2b3c4d5e6f01a2b
+midas job logs J18f9a2b3c4d5e6f01a2b
+midas job report J18f9a2b3c4d5e6f01a2b
+midas job cancel J18f9a2b3c4d5e6f01a2b
+midas job resume J18f9a2b3c4d5e6f01a2b --agent claude
 ```
 
 **Gates.** Before launching, midas pins the base policy from the primary repo's
@@ -522,7 +537,7 @@ evidence (up to 1,536 estimated tokens total). By default the writer also receiv
 [bounded brief](#context-and-outcome-learning) with attempt outcomes and the last checks. The provider stays the same unless changed with `--agent`.
 If the supervisor died before checkpointing, inspect the checkout first. Resume snapshots the
 remaining edits before proceeding. If a check or reviewer changed files after the checkpoint,
-inspect them and use `midas job resume J123 --adopt-changes` for a writing job. The original
+inspect them and use `midas job resume J18f9a2b3c4d5e6f01a2b --adopt-changes` for a writing job. The original
 patch stays in the attempt alongside the adopted snapshot. HEAD and branch must still match. No job daemon runs between attempts.
 
 **Job resources.** On Linux the agent, required reviewer and each `heavy = true` verification
@@ -545,8 +560,8 @@ Read-only jobs use the original HEAD. Rejection preserves edits and records the 
 If the tip cannot be resolved and you omit `--commit`, rejection records `unknown`.
 
 ```sh
-midas job accept J123 --reason "Reviewed and tested"
-midas job accept J456 --reject --reason "Missing the empty-input case"
+midas job accept J18f9a2b3c4d5e6f01a2b --reason "Reviewed and tested"
+midas job accept J18f9a2b3d7e803c42b6c --reject --reason "Missing the empty-input case"
 ```
 
 **State and JSON.** SQLite at `$XDG_STATE_HOME/midas/state.sqlite3` (default
@@ -601,7 +616,7 @@ supervisor interrupt. Successful inspection and acknowledged cancellation exit 0
 
 ```sh
 midas context 4 --budget 1200
-midas context J123 --budget 2500 --json
+midas context J18f9a2b3c4d5e6f01a2b --budget 2500 --json
 midas context SWA-123 --goal "Fix the parser regression" --allow cli/src/ --budget 1800
 ```
 
@@ -648,7 +663,7 @@ future attempts. Independent reviewers retain their separate inputs.
 ```sh
 midas job start --task 4 --no-context
 midas job queue add SWA-123 --goal "Review parser tests" --no-context
-midas job resume J123 --no-context
+midas job resume J18f9a2b3c4d5e6f01a2b --no-context
 ```
 
 ### Measure outcomes and inspect routing

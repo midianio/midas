@@ -124,7 +124,7 @@ pub(super) fn run(ctx: &Ctx, env: &Env, root: PathBuf, cmd: Command) -> CliResul
                 ));
             }
             let brief = args
-                .load(&source)
+                .load(Some(&source))
                 .map_err(|e| CliError::usage(format!("{e:#}")))?;
             let prepared = jobs::prepare(ctx, env, &store.root, brief, Some(permission))?;
             let item = Item {
@@ -168,10 +168,22 @@ pub(super) fn run(ctx: &Ctx, env: &Env, root: PathBuf, cmd: Command) -> CliResul
     Ok(())
 }
 
+pub(super) fn with_skips(mut summary: String, skipped: &[Skip]) -> String {
+    use std::fmt::Write;
+    for skip in skipped {
+        let _ = write!(
+            summary,
+            "\nSkipped queue item {} · {}",
+            skip.id, skip.reason
+        );
+    }
+    summary
+}
+
 fn deferred(ctx: &Ctx, reason: &str, skipped: &[Skip]) -> CliResult {
     ctx.out.data(
         &serde_json::json!({"ran":false,"reason":reason,"skipped":skipped}),
-        |_| format!("Deferred · {reason}"),
+        |_| with_skips(format!("Deferred · {reason}"), skipped),
     );
     Ok(())
 }
@@ -269,8 +281,10 @@ fn run_due(ctx: &Ctx, env: &Env, store: &mut Store, entries: Vec<Record>) -> Cli
                 }
             }
         };
-        ctx.out
-            .warn(format!("Skipping queue item {} · {}", skip.id, skip.reason));
+        if ctx.out.is_json() {
+            ctx.out
+                .warn(format!("Skipping queue item {} · {}", skip.id, skip.reason));
+        }
         skipped.push(skip);
     }
     deferred(ctx, "no runnable item with fresh spare allowance", &skipped)

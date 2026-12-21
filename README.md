@@ -60,6 +60,7 @@ midas agent review --base main  # one independent read-only review of main...HEA
 git diff | midas agent council --skill code-review --stdin  # parallel review of unstaged edits
 midas agent status              # installed agent CLIs, plans, quota windows               — shipped
 midas agent config check        # validate midas.toml [agents] + midas.local.toml          — shipped
+midas job start --goal "Explain how the parser handles empty values"  # read-only
 midas job start ../brief.json --branch fix/parser  # local foreground job, stops for human review
 midas job status --json         # inspect jobs across checkouts
 midas task add "Check parser behavior" --swa SWA-123  # coordinate agent sub-work for a Swarm ticket
@@ -67,7 +68,7 @@ midas task ready --json         # list unblocked work without a live claim
 midas context 1 --budget 1200   # preview the saved task using committed files
 midas context SWA-123 --goal "Check parser behavior" --budget 2500 --json
 midas job start --task 1        # include context by default, or pass --no-context
-midas context J123              # use the job ID from job status
+midas context J18f9a2b3c4d5e6f01a2b  # use the job ID from job status
 midas stats --by agent,category --json  # this project’s human outcomes, costs, failed checks and drift
 midas budget                    # plan windows, reservations and available headroom
 midas job queue list            # pending local backfill

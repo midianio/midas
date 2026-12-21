@@ -19,7 +19,7 @@ use store::Store;
 
 #[derive(Subcommand)]
 pub enum JobCmd {
-    /// Run a local task, JSON brief or offline SWA label in the foreground.
+    /// Run an inline goal, local task, JSON brief or offline SWA label in the foreground.
     Start(run::Start),
     /// Defer low-priority briefs until a subscription reset and an idle machine.
     Queue {
@@ -179,6 +179,45 @@ struct Job {
 }
 
 impl Job {
+    fn next_steps(&self, store: &Store) -> String {
+        use std::fmt::Write;
+        let mut text = String::new();
+        if matches!(
+            self.status,
+            Status::Running | Status::Accepted | Status::Rejected
+        ) {
+            return text;
+        }
+        let _ = write!(
+            text,
+            "\nWorktree · {}\nReport · midas job report {}",
+            self.worktree.display(),
+            self.id
+        );
+        if self.status == Status::ReadyForReview {
+            if self.permission != Permission::ReadOnly {
+                text.push_str("\nCommit the reviewed changes in the worktree before accepting.");
+            }
+            let _ = write!(text, "\nAccept · midas job accept {}", self.id);
+        } else {
+            let handoff = store.dir(self).join("handoff.md");
+            if handoff.is_file() {
+                let _ = write!(text, "\nHandoff · {}", handoff.display());
+            }
+            let _ = write!(text, "\nResume · midas job resume {}", self.id);
+        }
+        text
+    }
+
+    fn show_stop(&self, ctx: &Ctx, store: &Store, skipped: &[queue::Skip]) {
+        let steps = self.next_steps(store);
+        ctx.out
+            .data(self, |_| queue::with_skips(self.line() + &steps, skipped));
+        if ctx.out.is_json() && !steps.is_empty() {
+            ctx.out.hint(steps.trim_start());
+        }
+    }
+
     fn ensure_cleaned_up(&self) -> CliResult {
         if !self.cleanup_pending.is_empty() {
             return Err(CliError::expected(format!(
@@ -190,12 +229,15 @@ impl Job {
         Ok(())
     }
 
-    fn line(&self) -> String {
+    fn identity(&self) -> String {
         let status = serde_json::to_value(self.status).unwrap();
+        format!("{} · {}", self.id, status.as_str().unwrap())
+    }
+
+    fn line(&self) -> String {
         format!(
-            "{} · {} · {} · {} · {}",
-            self.id,
-            status.as_str().unwrap(),
+            "{} · {} · {} · {}",
+            self.identity(),
             self.branch,
             self.agent,
             self.reason
@@ -250,6 +292,20 @@ fn expected(e: anyhow::Error) -> CliError {
     CliError::expected(format!("{e:#}"))
 }
 
+// Read the current state on refusal, including when another writer won the lock.
+fn job_error(store: &mut Store, id: &str, error: CliError) -> CliError {
+    let Ok(job) = store.load(id) else {
+        return error;
+    };
+    let context = format!("{} · Worktree · {}", job.identity(), job.worktree.display());
+    match error {
+        CliError::Expected(message) => CliError::expected(format!("{message}\n{context}")),
+        CliError::Usage(message) => CliError::usage(format!("{message}\n{context}")),
+        CliError::Tool(error) => CliError::tool(error.context(context)),
+        other => other,
+    }
+}
+
 pub fn run(ctx: &Ctx, cmd: JobCmd) -> CliResult {
     let env = Env::from_process();
     let root = store::state_root(&env)?;
@@ -280,14 +336,20 @@ pub fn run(ctx: &Ctx, cmd: JobCmd) -> CliResult {
             agent,
             adopt_changes,
             no_context,
-        } => return run::resume(ctx, &env, &mut store, &id, agent, adopt_changes, no_context),
+        } => {
+            return run::resume(ctx, &env, &mut store, &id, agent, adopt_changes, no_context)
+                .map_err(|error| job_error(&mut store, &id, error))
+        }
         JobCmd::Cancel { id } => return cancel(ctx, &mut store, &id),
         JobCmd::Accept {
             id,
             commit,
             reject,
             reason,
-        } => return accept(ctx, &mut store, &id, commit, reject, reason),
+        } => {
+            return accept(ctx, &mut store, &id, commit, reject, reason)
+                .map_err(|error| job_error(&mut store, &id, error))
+        }
         JobCmd::Status { id: None } => {
             let jobs = store
                 .ids()?
@@ -304,7 +366,7 @@ pub fn run(ctx: &Ctx, cmd: JobCmd) -> CliResult {
         }
         JobCmd::Status { id: Some(id) } => {
             let job = store.inspect(&id).map_err(expected)?;
-            ctx.out.data(&job, |_| job.line());
+            ctx.out.data(&job, |_| job.line() + &job.next_steps(&store));
         }
         JobCmd::Logs { id } => {
             let job = store.load(&id).map_err(expected)?;
@@ -335,7 +397,7 @@ fn cancel(ctx: &Ctx, store: &mut Store, id: &str) -> CliResult {
         std::thread::sleep(std::time::Duration::from_millis(75));
         let current = store.inspect(id).map_err(expected)?;
         if current.attempt != job.attempt || current.status != Status::Running {
-            ctx.out.data(&current, |_| current.line());
+            current.show_stop(ctx, store, &[]);
             return if current.status == Status::Cancelled && current.attempt == job.attempt {
                 Ok(())
             } else {
@@ -359,7 +421,7 @@ fn accept(
     reason: Option<String>,
 ) -> CliResult {
     let job = store.load(id).map_err(expected)?;
-    let _owner = store::writer(&store.dir(&job)).map_err(expected)?;
+    let _owner = store::writer(&store.dir(&job), id).map_err(expected)?;
     let mut job = store.load(id).map_err(expected)?;
     if job.status != Status::ReadyForReview {
         return Err(CliError::expected(

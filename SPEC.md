@@ -150,7 +150,7 @@ CLI standard, [`standards/cli/`](./standards/cli/)).
 | `midas agent run·explain·status·config check` | Route a headless prompt to an installed CLI (claude · codex · grok · agy) by task fit and quota, explain the choice without launching, inspect usage (`--refresh` runs collectors), or validate shared and local settings. | **built** |
 | `midas agent council·review` | Run a read-only panel with optional synthesis or ask one independent reviewer to inspect `<base>...HEAD`. Both support `--dry-run`. | **built** |
 | `midas budget` | Show cached subscription windows, reset times, reserves and available headroom after in-flight and pending job estimates. | **built** |
-| `midas job <verb>` | Run, inspect and resume local jobs with verification and human review. `job queue run-due` starts at most one queued job when the machine is idle and quota permits. | **built** |
+| `midas job <verb>` | Run, inspect and resume local jobs with verification and human review. `job start --goal TEXT [--allow GLOB]…` starts without a ticket or brief file. `job queue run-due` starts at most one queued job when the machine is idle and quota permits. | **built** |
 | `midas task <verb>` · `midas context <id>` · `midas stats` | Track local tasks, dependencies and claims, preview a bounded brief, or inspect project outcomes and costs. | **built** |
 | `midas setup` / `midas teardown` | Bootstrap / tear down local dev (deps, pscale proxy, env, hooks). | later |
 | `midas gen types` | Regenerate the TS client from the backend OpenAPI. | later |

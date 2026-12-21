@@ -4582,7 +4582,8 @@ mod agent_cli {
     fn status_lists_agents_and_windows() {
         let s = Sandbox::new();
         s.fake("codex", "exit 0");
-        s.local(&["codex"], &[]);
+        s.fake("agy", "exit 0");
+        s.local(&["codex", "agy"], &[]);
         s.usage_file("codex", 0.25);
         let out = s
             .midas()
@@ -4606,6 +4607,7 @@ mod agent_cli {
             .assert()
             .success()
             .stdout(predicate::str::contains("Weekly (7-day)"))
+            .stdout(predicate::str::is_match(r"agy\s+ready · write-only \(not used for read-only jobs, councils or reviews\)").unwrap())
             .stdout(predicate::str::contains("25%"));
     }
 

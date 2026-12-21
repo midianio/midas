@@ -56,13 +56,19 @@ pub(super) fn valid_job_id(id: &str) -> bool {
     id.starts_with('J') && id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
-pub(in crate::cmd) struct Owner(File);
+pub(in crate::cmd) struct Owner {
+    file: File,
+    holder: Option<PathBuf>,
+}
 
 impl Drop for Owner {
     fn drop(&mut self) {
+        if let Some(path) = &self.holder {
+            let _ = fs::remove_file(path);
+        }
         // A child forked on another thread can keep the open file description
         // (and its flock) alive until exec. Release it before closing our copy.
-        let _ = self.0.unlock();
+        let _ = self.file.unlock();
     }
 }
 
@@ -80,21 +86,41 @@ pub(in crate::cmd) fn owner(dir: &Path) -> Result<Option<Owner>> {
     ensure!(dir.symlink_metadata()?.is_dir(), "invalid job directory");
     let file = lock_file(&dir.join("owner.lock"))?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(Owner(file))),
+        Ok(()) => Ok(Some(Owner { file, holder: None })),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
 
+// Diagnostics only. Windows can prevent reads of owner.lock while it is locked.
+// Replace any stale record under the lock, never use a PID to decide ownership.
+pub(super) fn job_owner(dir: &Path, id: &str) -> Result<Option<Owner>> {
+    let Some(mut lock) = owner(dir)? else {
+        return Ok(None);
+    };
+    let path = dir.join("holder.json");
+    let mut record = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(&mut record, &(id, std::process::id()))?;
+    record.persist(&path)?;
+    lock.holder = Some(path);
+    Ok(Some(lock))
+}
+
+pub(super) fn holder(dir: &Path) -> Option<String> {
+    let (id, pid): (String, u32) =
+        serde_json::from_slice(&fs::read(dir.join("holder.json")).ok()?).ok()?;
+    valid_job_id(&id).then(|| format!("{id} (PID {pid})"))
+}
+
 /// A short inspection/export can overlap a human command. Bound the wait for a live job.
-pub(super) fn writer(dir: &Path) -> Result<Owner> {
+pub(super) fn writer(dir: &Path, id: &str) -> Result<Owner> {
     for _ in 0..25 {
-        if let Some(lock) = owner(dir)? {
+        if let Some(lock) = job_owner(dir, id)? {
             return Ok(lock);
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    bail!("job is running")
+    bail!("job is running · {}", holder(dir).as_deref().unwrap_or(id))
 }
 
 pub(super) fn publication_error(error: anyhow::Error) -> CliError {
@@ -419,7 +445,8 @@ impl Store {
             job.ensure_cleaned_up()?;
             ensure!(
                 job.status != Status::Running,
-                "another job owns this checkout"
+                "another job owns this checkout · {}",
+                holder(&self.dir(&job)).unwrap_or(id)
             );
         }
         Ok(())
@@ -666,11 +693,26 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let lock = owner(temp.path()).unwrap().unwrap();
         // Like a child between fork and exec, keep the same open file description alive.
-        let inherited = lock.0.try_clone().unwrap();
+        let inherited = lock.file.try_clone().unwrap();
         assert!(owner(temp.path()).unwrap().is_none());
         drop(lock);
         assert!(owner(temp.path()).unwrap().is_some());
         drop(inherited);
+    }
+
+    #[test]
+    fn holder_record_is_replaced_under_lock_and_cleared_on_release() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        fs::write(dir.join("holder.json"), r#"["J1",123]"#).unwrap();
+        let live = job_owner(dir, "J2").unwrap().unwrap();
+        assert!(job_owner(dir, "J3").unwrap().is_none());
+        assert_eq!(
+            holder(dir),
+            Some(format!("J2 (PID {})", std::process::id()))
+        );
+        drop(live);
+        assert!(holder(dir).is_none());
     }
 
     #[test]
@@ -681,7 +723,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(30));
             drop(inspector);
         });
-        assert!(writer(temp.path()).is_ok());
+        assert!(writer(temp.path(), "J1").is_ok());
         release.join().unwrap();
     }
 

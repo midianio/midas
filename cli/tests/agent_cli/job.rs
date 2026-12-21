@@ -59,13 +59,19 @@ fn fixture(policy: &str) -> Sandbox {
     s
 }
 
-fn cmd(s: &Sandbox) -> Command {
+fn human_cmd(s: &Sandbox) -> Command {
     let mut c = s.midas();
     c.env("MIDAS_TEST_PROC_ROOT", &s.home)
         .env("XDG_STATE_HOME", s.home.join("state"))
         .env("XDG_CONFIG_HOME", s.home.join("config"))
         .env("GIT_ALLOW_PROTOCOL", "file")
-        .args(["job", "--json"]);
+        .arg("job");
+    c
+}
+
+fn cmd(s: &Sandbox) -> Command {
+    let mut c = human_cmd(s);
+    c.arg("--json");
     c
 }
 
@@ -107,6 +113,144 @@ fn dir(s: &Sandbox, v: &Value) -> PathBuf {
 }
 fn checkout(v: &Value) -> PathBuf {
     PathBuf::from(v["worktree"].as_str().unwrap())
+}
+
+#[test]
+fn inline_goal_without_scope_defaults_to_read_only_and_prints_review_commands() {
+    let s = fixture("");
+    s.fake("claude", "cat");
+    let out = human_cmd(&s)
+        .args(["start", "--goal", "Explain the parser"])
+        .assert()
+        .success();
+    let job = &result(&s, &["status"], 0)[0];
+    let id = job["id"].as_str().unwrap();
+    assert_eq!(job["permission"], "read-only");
+    assert_eq!(job["brief"]["goal"], "Explain the parser");
+    assert_eq!(job["brief"]["allowed_paths"], serde_json::json!([]));
+    assert!(job["brief"]["swa"].is_null());
+    assert_eq!(checkout(job), s.project.canonicalize().unwrap());
+    out.stdout(predicate::str::contains(
+        job["worktree"].as_str().unwrap().to_owned(),
+    ))
+    .stdout(predicate::str::contains(format!("midas job report {id}")))
+    .stdout(predicate::str::contains(format!("midas job accept {id}")))
+    .stdout(predicate::str::contains("handoff.md").not());
+}
+
+#[test]
+fn inline_goals_preserve_explicit_permissions_and_writing_safeguards() {
+    let s = fixture(VERIFY);
+    let args = ["start", "--goal", "fix", "--permission", "workspace-write"];
+    cmd(&s)
+        .args(args)
+        .args(["--allow", "src/"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("primary"));
+    cmd(&s)
+        .args(args)
+        .args(["--branch", "feat/work"])
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("--allow"));
+    for invalid in [
+        vec!["start", "--goal", "  "],
+        vec!["start", "--goal", "x", "--allow", "../"],
+        vec!["start", "brief.json", "--goal", "x"],
+    ] {
+        cmd(&s).args(invalid).assert().code(3);
+    }
+    assert!(s.log().is_empty());
+    let read = result(
+        &s,
+        &[
+            "start",
+            "--goal",
+            "inspect",
+            "--allow",
+            "src/",
+            "--permission",
+            "read-only",
+            "--verify",
+            "custom",
+            "-a",
+            "codex",
+        ],
+        0,
+    );
+    assert_eq!(read["permission"], "read-only");
+    assert_eq!(checkout(&read), s.project.canonicalize().unwrap());
+    let write = cmd(&s)
+        .args(args)
+        .args(["--allow", "src/", "--allow", "tests/*.rs"])
+        .args(["--branch", "feat/work", "-a", "claude"])
+        .assert()
+        .success();
+    let job = json(write.get_output());
+    let id = job["id"].as_str().unwrap();
+    write.stderr(predicate::str::contains(format!("midas job accept {id}")));
+    assert_eq!(job["permission"], "workspace-write");
+    assert!(job["brief"]["swa"].is_null());
+    assert_eq!(
+        job["brief"]["allowed_paths"],
+        serde_json::json!(["src/", "tests/*.rs"])
+    );
+    assert_eq!(job["changed_paths"], serde_json::json!(["src/result"]));
+    assert_ne!(checkout(&job), s.project.canonicalize().unwrap());
+    assert_eq!(job["checks"][0]["exit_code"], 0);
+}
+
+#[test]
+fn stopped_job_prints_handoff_and_resume_then_requires_a_human_commit() {
+    let s = fixture(VERIFY);
+    s.fake("claude", "mkdir src; touch src/result; exit 1");
+    let stopped = human_cmd(&s)
+        .args([
+            "start",
+            "--goal",
+            "fix",
+            "--allow",
+            "src/",
+            "--branch",
+            "feat/work",
+            "-a",
+            "claude",
+        ])
+        .assert()
+        .code(2);
+    let job = &result(&s, &["status"], 0)[0];
+    let id = job["id"].as_str().unwrap();
+    let path = job["worktree"].as_str().unwrap();
+    stopped
+        .stdout(predicate::str::contains(path.to_owned()))
+        .stdout(predicate::str::contains(
+            dir(&s, job).join("handoff.md").display().to_string(),
+        ))
+        .stdout(predicate::str::contains(format!("midas job resume {id}")));
+    cmd(&s)
+        .args(["accept", id])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("failed"))
+        .stderr(predicate::str::contains(path.to_owned()));
+    s.fake("claude", "echo done");
+    human_cmd(&s)
+        .args(["resume", id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(path.to_owned()))
+        .stdout(predicate::str::contains("Commit the reviewed changes"))
+        .stdout(predicate::str::contains(format!("midas job accept {id}")))
+        .stdout(predicate::str::contains("handoff.md").not());
+    for action in ["accept", "resume"] {
+        cmd(&s)
+            .args([action, id])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("ready-for-review"))
+            .stderr(predicate::str::contains(path.to_owned()));
+    }
 }
 
 #[test]
@@ -629,7 +773,9 @@ fn resume_refuses_new_edits_and_a_moved_branch() {
         .args(["resume", id])
         .assert()
         .code(2)
-        .stderr(predicate::str::contains("checkpoint"));
+        .stderr(predicate::str::contains("checkpoint"))
+        .stderr(predicate::str::contains("blocked: auth"))
+        .stderr(predicate::str::contains(wt.display().to_string()));
     git(&wt, &["add", "human"], None);
     git(&wt, &["commit", "-qm", "human"], None);
     cmd(&s)
@@ -721,7 +867,13 @@ fn cancellation_streams_before_exit_kills_the_owned_group_and_can_resume() {
         };
         let id = live["id"].as_str().unwrap();
         assert_eq!(live["status"], "running");
-        cmd(&s).args(["resume", id]).assert().code(2);
+        cmd(&s)
+            .args(["resume", id])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains(format!(
+                "job is running · {id} (PID "
+            )));
         cmd(&s)
             .args([
                 "start",
@@ -735,8 +887,15 @@ fn cancellation_streams_before_exit_kills_the_owned_group_and_can_resume() {
             ])
             .assert()
             .code(2)
-            .stderr(predicate::str::contains("owns this checkout"));
-        let cancelled = result(&s, &["cancel", id], 0);
+            .stderr(predicate::str::contains(format!(
+                "owns this checkout · {id} (PID "
+            )));
+        let cancel = cmd(&s)
+            .args(["cancel", id])
+            .assert()
+            .success()
+            .stderr(predicate::str::contains(format!("midas job resume {id}")));
+        let cancelled = json(cancel.get_output());
         assert_eq!(cancelled["status"], "cancelled");
         assert_eq!(cancelled, start.join().unwrap());
         cmd(&s).args(["cancel", id]).assert().code(2);
@@ -2271,6 +2430,36 @@ fn queue_refuses_unusable_snapshots_other_models_and_a_second_tight_window() {
     );
     assert!(!s.project.join(".git/refs/heads/feat/later").exists());
     assert!(s.log().is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn human_queue_output_explains_skips_on_deferral_and_dispatch() {
+    let s = fixture("");
+    result(
+        &s,
+        &["queue", "add", "SWA-1", "--goal", "wait", "-a", "claude"],
+        0,
+    );
+    let run = || {
+        human_cmd(&s)
+            .args(["queue", "run-due", "--quiet"])
+            .assert()
+            .success()
+    };
+    let skipped = "Skipped queue item 1 · no eligible reset window with fresh spare allowance";
+    run()
+        .stdout(predicate::str::contains("Deferred"))
+        .stdout(predicate::str::contains(skipped));
+    usage_snapshot(&s, "codex", 1800, 0.25);
+    result(
+        &s,
+        &["queue", "add", "SWA-2", "--goal", "run", "-a", "codex"],
+        0,
+    );
+    run()
+        .stdout(predicate::str::contains("ready-for-review"))
+        .stdout(predicate::str::contains(skipped));
 }
 
 #[cfg(target_os = "linux")]

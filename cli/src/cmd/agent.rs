@@ -651,6 +651,9 @@ fn status(ctx: &Ctx, refresh: bool) -> CliResult {
             };
             let plan = s.plan.clone().unwrap_or_else(|| u.plan.clone());
             let mut tags = vec![state.to_string()];
+            if id == AgentId::Agy {
+                tags.push("write-only (not used for read-only jobs, councils or reviews)".into());
+            }
             if !plan.is_empty() {
                 tags.push(plan);
             }

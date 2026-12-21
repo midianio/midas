@@ -234,8 +234,8 @@ local authority; the JSONL files are an export. No midas daemon runs when idle.
 See the [job guide](../../cli/README.md#durable-local-jobs) for brief and output schemas,
 examples and recovery steps. All seven commands support `--json`.
 
-- `midas job start <brief|SWA-123>`: reuse or create the worktree through `midas flow`, refuse a
-  writing job in the primary checkout, record the manifest and brief, stream the log.
+- `midas job start` reuses or creates the worktree through `midas flow`, refuses a
+  writing job in the primary checkout, records the manifest and brief, and streams the log.
 - On finish: snapshot the patch, compare changes to the allowed paths, run the verification
   profile and review gate, and stop at "ready for review".
 - A missing auth prerequisite ends as `blocked: auth` with evidence, not a stall.
@@ -274,7 +274,8 @@ examples and recovery steps. All seven commands support `--json`.
   preview and retention probes must stay nonblocking and respect live owners.
 - `status [ID]`, `logs ID` and `report ID` use machine-local history independent of the repo
   so a removed worktree never prevents inspection.
-- Start with strict JSON or `SWA-123 --brief FILE` / `SWA-123 --goal TEXT --allow GLOB`. The SWA
+- Start with `--goal TEXT` and optional repeatable `--allow GLOB`, strict JSON, or an
+  offline label with `SWA-123 --brief FILE` or `SWA-123 --goal TEXT --allow GLOB`. The SWA
   ID is metadata only. A writing brief requires explicit allowed paths and a named base verify
   profile (default `default`) so omissions cannot silently skip gates. Read-only jobs can run
   without a profile when no default exists. Globs are repo-relative, `*` stays in a component,
@@ -577,7 +578,7 @@ budget semantics, job integration and metric definitions.
 
 ```sh
 midas context 4 --budget 1200
-midas context J123 --budget 2500 --json
+midas context J18f9a2b3c4d5e6f01a2b --budget 2500 --json
 midas context SWA-123 --goal "Refactor the parser" --allow cli/src/
 midas job start --task 4 --no-context
 midas stats --by agent,category --json

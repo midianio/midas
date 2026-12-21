@@ -22,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[derive(Args)]
 pub struct Start {
     /// Path to a JSON brief or SWA-123 (a label only, never fetched).
-    #[arg(required_unless_present = "task", conflicts_with = "task")]
+    #[arg(required_unless_present_any = ["task", "goal"], conflicts_with = "task")]
     source: Option<String>,
     /// Claim a ready local task and use its saved brief.
     #[arg(long,conflicts_with_all=["brief","goal"])]
@@ -39,7 +39,7 @@ pub struct Options {
     /// Supply a JSON brief for an SWA label.
     #[arg(long, conflicts_with = "goal")]
     brief: Option<PathBuf>,
-    /// Goal for an offline SWA job without a brief file.
+    /// Inline job goal instead of a JSON brief.
     #[arg(long)]
     goal: Option<String>,
     /// Allowed repo-relative glob or directory ending in / (repeatable).
@@ -78,10 +78,13 @@ impl Brief {
 }
 
 impl Options {
-    pub(super) fn load(&self, source: &str) -> Result<Brief> {
-        let label = swa(source);
+    pub(super) fn load(&self, source: Option<&str>) -> Result<Brief> {
+        let label = source.filter(|s| swa(s));
         let mut brief: Brief = if let Some(goal) = &self.goal {
-            ensure!(label, "--goal requires an SWA label");
+            ensure!(
+                source.is_none() || label.is_some(),
+                "--goal cannot be combined with a brief file"
+            );
             Brief {
                 goal: goal.clone(),
                 allowed_paths: self.allow.clone(),
@@ -93,21 +96,21 @@ impl Options {
             }
         } else {
             ensure!(
-                label || self.brief.is_none(),
+                label.is_some() || self.brief.is_none(),
                 "--brief requires an SWA label"
             );
-            let path = if label {
+            let path = if label.is_some() {
                 self.brief
                     .as_deref()
                     .context("SWA labels require --brief FILE or --goal TEXT (offline)")?
             } else {
-                Path::new(source)
+                Path::new(source.context("provide a brief, SWA label, --goal or --task")?)
             };
             serde_json::from_slice(
                 &fs::read(path).with_context(|| format!("read brief {}", path.display()))?,
             )?
         };
-        if label {
+        if let Some(source) = label {
             ensure!(
                 brief.swa.as_ref().is_none_or(|id| id == source),
                 "conflicting SWA labels"
@@ -172,22 +175,18 @@ pub(super) fn start(ctx: &Ctx, env: &Env, root: PathBuf, args: Start) -> CliResu
     let (brief, link) = if let Some(id) = args.task {
         let (mut brief, link) = task::load(ctx, env, &root, id)?;
         options.overrides(&mut brief);
-        if brief.allowed_paths.is_empty() {
-            permission.get_or_insert(Permission::ReadOnly);
-        }
         (brief, Some(link))
     } else {
-        let source = args
-            .source
-            .as_deref()
-            .ok_or_else(|| CliError::usage("provide a brief, SWA label or --task"))?;
         (
             options
-                .load(source)
+                .load(args.source.as_deref())
                 .map_err(|e| CliError::usage(format!("{e:#}")))?,
             None,
         )
     };
+    if args.source.is_none() && brief.allowed_paths.is_empty() {
+        permission.get_or_insert(Permission::ReadOnly);
+    }
     let mut prep = prepare(ctx, env, &root, brief, permission)?;
     prep.task = link;
     prep.no_context = options.no_context;
@@ -301,7 +300,15 @@ pub(super) fn begin(
         Some(path) => path.clone(),
         None => workspace::new_path(&repo, &name).map_err(expected)?,
     };
-    let _checkout = lock(&store.root, &worktree)?;
+    let id = format!(
+        "J{:x}{:x}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(CliError::tool)?
+            .as_nanos(),
+        std::process::id()
+    );
+    let _checkout = lock(&store.root, &worktree, &id)?;
     store.check_checkout(&worktree).map_err(expected)?;
     let created = if existing.is_none() {
         Some(
@@ -326,15 +333,6 @@ pub(super) fn begin(
             ));
         }
         let base_sha = workspace::git(&worktree, &["rev-parse", "HEAD"])?;
-        let id = format!(
-            "J{:x}{:x}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(CliError::tool)?
-                .as_nanos(),
-            std::process::id()
-        );
-
         let mut job = Job {
             project_key: Some(project_key),
             category: Some(classify(&brief.goal, "").task),
@@ -387,8 +385,8 @@ pub(super) fn begin(
         }
         builder.create(&dir)?;
         new_dir = Some(dir.clone());
-        let _owner =
-            store::owner(&dir)?.ok_or_else(|| CliError::expected("job already running"))?;
+        let _owner = store::job_owner(&dir, &job.id)?
+            .ok_or_else(|| CliError::expected(format!("job {} already running", job.id)))?;
         if let Some(d) = dispatch {
             job.skipped = d.skipped;
         }
@@ -418,11 +416,17 @@ pub(super) fn begin(
     result
 }
 
-fn lock(state: &Path, path: &Path) -> Result<store::Owner, CliError> {
+fn lock(state: &Path, path: &Path, id: &str) -> Result<store::Owner, CliError> {
     let hash = Sha256::digest(path.as_os_str().as_encoded_bytes());
     let dir = state.join("locks").join(format!("{hash:x}"));
     store::private_dir(&dir)?;
-    store::owner(&dir)?.ok_or_else(|| CliError::expected("another job owns this checkout"))
+    store::job_owner(&dir, id)?.ok_or_else(|| {
+        let holder = store::holder(&dir).unwrap_or_else(|| "holder unknown".into());
+        CliError::expected(format!(
+            "another job owns this checkout · {holder} · {}",
+            path.display()
+        ))
+    })
 }
 
 type Selection = (AgentId, Option<String>);
@@ -663,7 +667,7 @@ fn launch(
     for warning in &job.warnings {
         ctx.out.warn(warning);
     }
-    ctx.out.data(job, |_| job.line());
+    job.show_stop(ctx, run.store, if queued { &job.skipped } else { &[] });
     match job.status {
         Status::ReadyForReview => Ok(()),
         Status::Interrupted => Err(CliError::Interrupted),
@@ -1029,7 +1033,7 @@ pub(super) fn resume(
 ) -> CliResult {
     let job = store.inspect(id).map_err(expected)?;
     let dir = store.dir(&job);
-    let _owner = store::writer(&dir).map_err(expected)?;
+    let _owner = store::writer(&dir, id).map_err(expected)?;
     let mut job = store.load(id).map_err(expected)?;
     job.ensure_cleaned_up()?;
     if !matches!(
@@ -1041,7 +1045,7 @@ pub(super) fn resume(
     if let Some(link) = &job.task {
         job.brief.swa = link.ready(store)?.swa;
     }
-    let _checkout = lock(&store.root, &job.worktree)?;
+    let _checkout = lock(&store.root, &job.worktree, &job.id)?;
     store.check_checkout(&job.worktree).map_err(expected)?;
     workspace::validate(&job).map_err(expected)?;
     workspace::check_local(&job).map_err(expected)?;
