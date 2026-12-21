@@ -236,21 +236,6 @@ pub(super) fn defer(
     .then_some("window no longer due"))
 }
 
-pub(super) fn review_fits(
-    store: &mut Store,
-    settings: &Settings,
-    agent: AgentId,
-    model: Option<&str>,
-) -> Result<bool> {
-    let now = quota::now_epoch();
-    Ok(Plan::read(settings, agent, Some(store), now)?.backfill(
-        model,
-        now,
-        store.last_call(agent)?,
-        false,
-    ))
-}
-
 fn run_due(ctx: &Ctx, env: &Env, store: &mut Store, entries: Vec<Record>) -> CliResult {
     if entries.is_empty() {
         return deferred(ctx, "queue empty", &[]);
@@ -341,7 +326,7 @@ fn dispatch(ctx: &Ctx, env: &Env, store: &mut Store, entry: Entry, skipped: &[Sk
                 env,
                 store,
                 prep,
-                (score.agent, score.model, None),
+                vec![(score.agent, score.model)],
                 Some(Dispatch {
                     id,
                     skipped: skipped.to_vec(),

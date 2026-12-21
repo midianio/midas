@@ -413,6 +413,19 @@ pub(super) fn interrupt_flag() -> Arc<AtomicBool> {
     interrupted
 }
 
+/// Direct commands publish usage for job admission, but never require a
+/// writable store or an affordable plan. Keep state out of the observed tree.
+fn track_calls(
+    env: &Env,
+    workspace: &Workspace,
+) -> impl Fn(AgentId, Option<&str>) -> Option<super::job::store::DirectCall> {
+    use super::job::store;
+    let root = store::state_root(env)
+        .ok()
+        .filter(|root| !root.starts_with(&workspace.top));
+    move |agent, model| store::DirectCall::start(root.clone()?, agent, model).ok()
+}
+
 fn run_agent(ctx: &Ctx, args: RunArgs) -> CliResult {
     let process_env = Env::from_process();
     exec::nested_guard(&process_env, args.allow_nested).map_err(CliError::expected)?;
@@ -480,6 +493,7 @@ fn run_agent(ctx: &Ctx, args: RunArgs) -> CliResult {
         &mut runner,
         &mut || exec::tree_state(cwd),
         &mut |line| ctx.out.warn(format!("falling back — {line}")),
+        track_calls(&r.env, &r.workspace),
     );
     let _ = std::fs::remove_dir_all(&scratch);
     let report = report?;

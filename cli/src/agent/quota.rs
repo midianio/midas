@@ -22,7 +22,7 @@ use std::sync::OnceLock;
 pub enum Scope {
     /// The whole subscription.
     Plan,
-    /// One model family: the label's non-period words, lowercased (`fable`, `gpt astra`).
+    /// One or more slash-separated model families, lowercased (`fable`, `claude/gpt`).
     Model(String),
 }
 
@@ -51,13 +51,14 @@ impl Window {
     }
 
     /// Whether this window constrains a run that uses `model`. A plan window always does; a model
-    /// window only when the model's name contains every word of the window's.
+    /// window matches all words of any one family.
     pub fn applies_to(&self, model: Option<&str>) -> bool {
         match (&self.scope, model) {
             (Scope::Plan, _) => true,
             (Scope::Model(name), Some(m)) => {
                 let m = m.to_lowercase();
-                name.split(' ').all(|part| m.contains(part))
+                name.split('/')
+                    .any(|family| family.split_whitespace().all(|part| m.contains(part)))
             }
             (Scope::Model(_), None) => false,
         }
@@ -115,15 +116,25 @@ pub fn window_scope(label: &str) -> Scope {
         let rest = t.trim_start_matches(|c: char| c.is_ascii_digit());
         rest.is_empty() || GENERIC.contains(&rest)
     };
+    if label.trim().eq_ignore_ascii_case("spend limit") {
+        return Scope::Plan;
+    }
     let low = label.to_lowercase();
-    let leftover: Vec<&str> = low
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|t| !t.is_empty() && !is_generic(t))
-        .collect();
-    if leftover.is_empty() {
+    let families = low
+        .split('/')
+        .map(|family| {
+            family
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+                .filter(|t| !t.is_empty() && !is_generic(t))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|family| !family.is_empty())
+        .collect::<Vec<_>>();
+    if families.is_empty() {
         Scope::Plan
     } else {
-        Scope::Model(leftover.join(" "))
+        Scope::Model(families.join("/"))
     }
 }
 
@@ -178,6 +189,8 @@ impl Usage {
         [
             "waiting for auth",
             "sign in",
+            "sign-in",
+            "expired",
             "signed out",
             "not signed in",
             "not logged in",
@@ -220,7 +233,8 @@ pub fn parse_usage(agent: AgentId, text: &str, now: i64, stale_after_secs: u64) 
             continue;
         };
         let text_of = |k: &str| item.get(k).and_then(|x| x.as_str()).unwrap_or("");
-        let label = match (text_of("label"), text_of("title")) {
+        let title = text_of("title").trim();
+        let label = match (text_of("label").trim(), title) {
             ("", "") => "Limit",
             ("", t) => t,
             (l, _) => l,
@@ -231,8 +245,14 @@ pub fn parse_usage(agent: AgentId, text: &str, now: i64, stale_after_secs: u64) 
             .find_map(|k| item.get(*k).and_then(|x| x.as_str()))
             .and_then(crate::date::rfc3339_to_epoch);
         windows.push(Window {
-            duration_secs: window_duration_secs(&label),
-            scope: window_scope(&label),
+            duration_secs: window_duration_secs(&label).or_else(|| window_duration_secs(title)),
+            // Codex reuses the general duration label for model-specific buckets.
+            scope: match window_scope(&label) {
+                Scope::Plan if !title.is_empty() && !label.eq_ignore_ascii_case("spend limit") => {
+                    window_scope(title)
+                }
+                scope => scope,
+            },
             label,
             used,
             resets_at,
@@ -377,6 +397,50 @@ mod tests {
     }
 
     const NOW: i64 = 1_797_375_400; // 2026-12-15T22:56:40Z
+
+    #[test]
+    fn codex_titles_scope_generic_labels_but_spend_limits_apply_to_every_model() {
+        let usage = parse_usage(
+            AgentId::Codex,
+            r#"{"ready":true,"limitsFetchedAt":1797375400000,"limits":[
+            {"label":"Weekly (7-day)","title":"GPT-5.3-Codex Weekly","percent":0.99,"resetsAt":"2026-12-22T20:59:59Z"},
+            {"label":"5h window","title":"Spark Session","percent":0.88,"resetsAt":"2026-12-16T02:59:59Z"},
+            {"label":"Spend limit","title":"Spend limit","percent":0.76,"resetsAt":"2026-12-22T20:59:59Z"}
+        ]}"#,
+            NOW,
+            900,
+        );
+        assert!(usage.complete_limits);
+        assert_eq!(usage.windows[0].duration_secs, Some(7 * D));
+        assert_eq!(usage.windows[1].duration_secs, Some(5 * H));
+        assert_eq!(usage.peak(Some("gpt-5.3-codex"), NOW), Some(0.99));
+        assert_eq!(usage.peak(Some("gpt-5.2-codex"), NOW), Some(0.76));
+        assert_eq!(usage.peak(Some("spark"), NOW), Some(0.88));
+        assert_eq!(usage.peak(None, NOW), Some(0.76));
+        assert_eq!(window_scope("SPEND LIMIT"), Scope::Plan);
+    }
+
+    #[test]
+    fn agy_shared_buckets_match_either_family_and_grok_reports_expired_sign_in() {
+        let usage = parse_usage(
+            AgentId::Agy,
+            r#"{"limits":[
+            {"label":"Claude/GPT Weekly","title":"Claude/GPT Weekly","percent":0.99,"resetsAt":"2026-12-22T20:59:59Z"},
+            {"label":"Claude/GPT Session","title":"Claude/GPT Session","percent":0.95,"resetsAt":"2026-12-16T02:59:59Z"}
+        ]}"#,
+            NOW,
+            900,
+        );
+        for window in usage.windows {
+            assert!(window.applies_to(Some("claude-opus")));
+            assert!(window.applies_to(Some("gpt-5.3-codex")));
+            assert!(!window.applies_to(Some("gemini-pro")));
+        }
+        for status in ["Sign-in expired", "Sign-in required", "Session expired"] {
+            let text = format!(r#"{{"ready":false,"usageStatusText":"{status}","limits":[]}}"#);
+            assert!(parse_usage(AgentId::Grok, &text, NOW, 900).auth_issue());
+        }
+    }
 
     fn claude_fixture(fetched_ms: i64, stale: bool, status: &str) -> String {
         format!(

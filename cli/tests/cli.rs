@@ -1021,7 +1021,7 @@ fn dev_fails_fast_when_a_declared_port_is_busy() {
         "names the busy port and process: {stderr}"
     );
     assert!(
-        !stderr.contains("--kill-ports") && stderr.contains("freed manually"),
+        stderr.contains("--kill-ports") && stderr.contains("freed manually"),
         "explains orphan cleanup: {stderr}"
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1103,7 +1103,7 @@ fn dev_fails_fast_when_a_project_leftover_holds_a_port() {
         "names the leftover port: {stderr}"
     );
     assert!(
-        !stderr.contains("--kill-ports") && stderr.contains("freed manually"),
+        stderr.contains("--kill-ports") && stderr.contains("freed manually"),
         "explains orphan cleanup: {stderr}"
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1140,10 +1140,34 @@ fn dev_kill_ports_refuses_unowned_project_leftover() {
 }
 
 #[test]
-fn dev_kill_ports_refuses_unowned_declared_port() {
+fn dev_kill_ports_frees_a_declared_project_leftover() {
     let dev_home = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let (port, mut holder) = spawn_port_holder(dir.path());
+    fs::write(
+        dir.path().join("midas.toml"),
+        format!(
+            "[standard]\nversion = \"0.1.0\"\n[dev]\nprocesses = [\n\
+             {{ name = \"api\", cmd = \"echo hi-from-api\", port = {port} }},\n]\n"
+        ),
+    )
+    .unwrap();
+    let out = dev_fixture(&dev_home)
+        .args(["--no-color", "dev", "--kill-ports"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("hi-from-api"));
+    assert!(!holder.wait().unwrap().success());
+}
+
+#[test]
+fn dev_kill_ports_refuses_unowned_declared_port() {
+    let dev_home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let (port, mut holder) = spawn_port_holder(outside.path());
     fs::write(
         dir.path().join("midas.toml"),
         format!(

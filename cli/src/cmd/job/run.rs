@@ -1,3 +1,4 @@
+use super::budget::Admission;
 use super::{expected, project::Project, store, task, workspace, Brief, Check, Job, Status, Store};
 use crate::agent::adapter::{self, Invocation, RunSpec};
 use crate::agent::classify::classify;
@@ -277,7 +278,7 @@ pub(super) fn begin(
     env: &Env,
     store: &mut Store,
     prep: Prepared,
-    selection: Selection,
+    selection: Vec<Selection>,
     dispatch: Option<super::queue::Dispatch>,
 ) -> CliResult {
     store.maintain(ctx, env);
@@ -295,7 +296,7 @@ pub(super) fn begin(
         policy_sha,
     } = prep;
     let name = brief.branch.clone().expect("prepared branch");
-    let (agent, model, preflight) = selection;
+    let (agent, model) = selection[0].clone();
     let worktree = match &existing {
         Some(path) => path.clone(),
         None => workspace::new_path(&repo, &name).map_err(expected)?,
@@ -397,7 +398,7 @@ pub(super) fn begin(
             store,
             &mut job,
             &settings,
-            preflight,
+            selection,
             Launch::Start(&mut published),
         )
     })();
@@ -424,7 +425,7 @@ fn lock(state: &Path, path: &Path) -> Result<store::Owner, CliError> {
     store::owner(&dir)?.ok_or_else(|| CliError::expected("another job owns this checkout"))
 }
 
-type Selection = (AgentId, Option<String>, Option<(Status, String)>);
+type Selection = (AgentId, Option<String>);
 
 fn route_job(
     ctx: &Ctx,
@@ -434,7 +435,7 @@ fn route_job(
     settings: &Settings,
     forced: Option<AgentId>,
     scope: Option<&Project>,
-) -> Result<Selection, CliError> {
+) -> Result<Vec<Selection>, CliError> {
     for w in &settings.warnings {
         ctx.out.warn(w);
     }
@@ -446,7 +447,7 @@ fn route_job(
         &candidates,
         &route::Request {
             permission,
-            // Resume pins the writer. Never read outcomes from the caller’s cwd.
+            // On resume, never read outcomes from the caller’s cwd.
             outcomes: scope
                 .map(|project| super::stats::learning(ctx, env, project, classification.task))
                 .unwrap_or_default(),
@@ -461,17 +462,13 @@ fn route_job(
         },
     )
     .map_err(CliError::expected)?;
-    let agent = decision.selected;
-    let usage = &candidates[&agent].usage;
-    let score = decision.score(agent).expect("selected agent is ranked");
-    let preflight = if usage.auth_issue() {
-        Some((Status::Auth, format!("{agent}: {}", usage.status_text)))
-    } else if score.blocked == Some(route::Blocked::Exhausted) {
-        Some((Status::Limited, score.warnings.join(", ")))
-    } else {
-        None
-    };
-    Ok((agent, decision.model, preflight))
+    // Forced and all-exhausted decisions each have exactly one candidate.
+    // Budget admission (including concurrent usage) happens under the lock.
+    Ok(decision
+        .fallback_order
+        .iter()
+        .map(|&id| (id, decision.score(id).expect("ranked agent").model.clone()))
+        .collect())
 }
 
 enum Launch<'a> {
@@ -485,7 +482,7 @@ fn launch(
     store: &mut Store,
     job: &mut Job,
     settings: &Settings,
-    preflight: Option<(Status, String)>,
+    selection: Vec<Selection>,
     launch: Launch<'_>,
 ) -> CliResult {
     let dir = store.dir(job);
@@ -495,11 +492,6 @@ fn launch(
         .create(true)
         .append(true)
         .open(dir.join("output.log"))?;
-    writeln!(
-        log,
-        "\n--- {} attempt {} · {} ---",
-        job.id, job.attempt, job.agent
-    )?;
     let queued = job.queue_id.is_some() && job.attempt == 1;
     let admission = store.admission()?;
     if queued {
@@ -509,11 +501,26 @@ fn launch(
         }
     }
     let reviewing = job.pending_review_index.is_some();
-    let preflight = if !reviewing && !queued && preflight.is_none() {
-        super::budget::check(ctx, store, settings, job.agent, job.model.as_deref())?
-    } else {
-        preflight
-    };
+    let mut preflight = None;
+    if !reviewing && !queued {
+        match super::budget::select(
+            ctx,
+            store,
+            settings,
+            selection
+                .iter()
+                .map(|(agent, model)| (*agent, model.as_deref())),
+            false,
+        )? {
+            Admission::Admit(index) => (job.agent, job.model) = selection[index].clone(),
+            Admission::Refuse(status, reason) => preflight = Some((status, reason)),
+        }
+    }
+    writeln!(
+        log,
+        "\n--- {} attempt {} · {} ---",
+        job.id, job.attempt, job.agent
+    )?;
     if !reviewing && preflight.is_none() {
         if !job.contributors.contains(&job.agent) {
             job.contributors.push(job.agent);
@@ -611,7 +618,11 @@ fn launch(
     let oom = run.store.stop_units(job);
     let result = result.and_then(|outcome| {
         if outcome.0 == Status::ReadyForReview {
-            cleanup.context("preview teardown still pending")?;
+            // A slow preview has already received its stop request and its
+            // scope was stopped above. Keep real I/O and integrity failures fatal.
+            if !matches!(&cleanup, Err(e) if e.kind() == std::io::ErrorKind::TimedOut) {
+                cleanup.context("preview teardown still pending")?;
+            }
             // A preview shutdown hook could have written to the checkout.
             workspace::check_local(job)?;
             workspace::unchanged(job, &run.attempt)?;
@@ -939,31 +950,21 @@ impl Run<'_> {
                 patch: &patch,
             },
         )?;
-        let reviewer = review.members[0].agent;
         let admission = self.store.admission()?;
-        if let Some((status, reason)) = super::budget::check(
+        let choice = super::budget::select(
             self.ctx,
             self.store,
             self.settings,
-            reviewer,
-            review.members[0].model.as_deref(),
-        )? {
-            return Ok((status, format!("reviewer {reason}")));
-        }
-        if job.queue_id.is_some()
-            && job.attempt == 1
-            && !super::queue::review_fits(
-                self.store,
-                self.settings,
-                reviewer,
-                review.members[0].model.as_deref(),
-            )?
-        {
-            return Ok((
-                Status::Limited,
-                format!("reviewer {reviewer} lacks fresh backfill headroom"),
-            ));
-        }
+            review.members.iter().map(|m| (m.agent, m.model.as_deref())),
+            job.queue_id.is_some() && job.attempt == 1,
+        )?;
+        let index = match choice {
+            Admission::Admit(index) => index,
+            Admission::Refuse(status, reason) => return Ok((status, format!("reviewer {reason}"))),
+        };
+        // Only the admitted reviewer may execute or appear in the report.
+        review.members = vec![review.members.swap_remove(index)];
+        let reviewer = review.members[0].agent;
         review.members[0].enable_usage()?;
         job.usage.push(super::CallUsage {
             finished_at: None,
@@ -982,6 +983,7 @@ impl Run<'_> {
             &prompt,
             self.interrupted.clone(),
             Some(&step),
+            |_, _| (), // Already reserved in the job document.
         )?;
         job.usage.last_mut().unwrap().finished_at = Some(quota::now_epoch());
         let member = &review.members[0];
@@ -1049,7 +1051,7 @@ pub(super) fn resume(
     workspace::validate_config(&job.worktree, &job.project).map_err(expected)?;
     let settings = workspace::settings(&repo, &job.project, env, shared).map_err(expected)?;
     let previous = dir.join(format!("attempt-{}", job.attempt));
-    super::stop_previews(&previous, true).map_err(expected)?;
+    super::stop_previews(&previous, true).map_err(|e| expected(e.into()))?;
     if adopt_changes {
         if job.permission == Permission::ReadOnly || job.result_tree.is_none() {
             return Err(CliError::expected(
@@ -1087,25 +1089,18 @@ pub(super) fn resume(
     let report = job.report();
     let handoff = super::context::handoff(&job);
     let next = dir.join(format!("attempt-{}", job.attempt + 1));
-    let preflight = if resume_review {
+    let selection = if resume_review {
         let patch = workspace::review_patch(&job, &previous).map_err(expected)?;
         store::private_dir(&next)?;
         fs::write(next.join("changes.patch"), patch)?;
-        None
+        Vec::new()
     } else {
-        let (writer, model, preflight) = route_job(
-            ctx,
-            env,
-            &job.brief,
-            job.permission,
-            &settings,
-            Some(agent.unwrap_or(job.agent)),
-            None,
-        )?;
+        let mut ranked = route_job(ctx, env, &job.brief, job.permission, &settings, agent, None)?;
         store::private_dir(&next)?;
         job.pending_review_index = None;
-        job.agent = writer;
-        job.model = model;
+        // Prefer continuity on resume. Only an explicit --agent pins admission.
+        ranked.sort_by_key(|(id, _)| *id != job.agent);
+        (job.agent, job.model) = ranked[0].clone();
         job.checks.clear();
         job.changed_paths.clear();
         job.scope_drift.clear();
@@ -1113,7 +1108,7 @@ pub(super) fn resume(
         job.result_tree = None;
         job.patch_sha256 = None;
         job.patch_file = None;
-        preflight
+        ranked
     };
     fs::write(next.join("previous.md"), report)?;
     job.no_context |= no_context;
@@ -1128,7 +1123,7 @@ pub(super) fn resume(
         store,
         &mut job,
         &settings,
-        preflight,
+        selection,
         Launch::Resume(handoff),
     )
 }

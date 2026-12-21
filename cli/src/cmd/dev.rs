@@ -15,7 +15,7 @@
 //! after a killed `midas` is the usual case, and it will not have been declared if the process
 //! omitted `port`. A stale listener would otherwise surface as a mid-startup `AddrInUse` panic,
 //! or worse, a dev server silently hopping to another port while everything configured against
-//! the real one breaks. Only a live preview in this project can honor a port reclaim request.
+//! the real one breaks. Reclaim declared project listeners through their preview when managed.
 //!
 //! Each git worktree is its own instance (`flow::instance`): a linked worktree's slot shifts every
 //! declared port and the tunnel's, each process gets `PORT` plus the rendered `[dev] env`, and with
@@ -61,15 +61,15 @@ pub struct Options {
     /// Disable watch and restart.
     #[arg(long)]
     no_watch: bool,
-    /// Ask this project's midas previews to release their declared ports.
+    /// Release declared ports held by this project's previews or leftover processes.
     #[arg(long)]
     kill_ports: bool,
     /// Exempt this preview from idle shutdown.
     #[arg(long)]
     pin: bool,
-    /// Stop after this much inactivity, unless pinned.
-    #[arg(long,default_value_t=1800,value_parser=clap::value_parser!(u64).range(1..))]
-    idle_seconds: u64,
+    /// Stop after this much inactivity, unless pinned (default: 1800 for jobs, never otherwise).
+    #[arg(long,value_parser=clap::value_parser!(u64).range(1..))]
+    idle_seconds: Option<u64>,
     /// Attach to a running job in this checkout. Handoff stops even pinned previews.
     #[arg(long)]
     job: Option<String>,
@@ -227,13 +227,6 @@ pub fn run(ctx: &Ctx, opts: Options) -> CliResult {
             ctx.out
                 .warn(format!("could not register {host} with the proxy: {e}"));
             route = None;
-        }
-    }
-    if let Some(p) = &mut preview {
-        let declared = procs.iter().any(|p| p.name != "db" && p.port.is_some());
-        if p.auto_pin(opts.pin, route.is_some(), declared) {
-            ctx.out
-                .warn("preview pinned because no proxy route or observable app port is available");
         }
     }
     if !url.is_empty() {
@@ -639,7 +632,7 @@ fn ensure_js_deps(ctx: &Ctx, procs: &[DevProcess], root: &Path) -> CliResult {
 /// listening, even if the process never declared `port`. The alternative failure modes are
 /// strictly worse: the api panics with `AddrInUse` mid-startup, and Vite silently hops to a
 /// free port while everything configured against the declared one (ORIGIN, callback URLs)
-/// keeps pointing at the stale listener. Only registered supervisors can reclaim ports.
+/// keeps pointing at the stale listener. Leave undeclared or unrelated listeners alone.
 fn ensure_ports_free(
     ctx: &Ctx,
     procs: &[DevProcess],
@@ -675,14 +668,22 @@ fn ensure_ports_free(
             msg.push_str(&format!("  :{port} ({name}) — {}\n", describe(holders)));
         }
         msg.push_str(
-            "stop each listener through its owner. Orphaned listeners must be freed manually",
+            "use --kill-ports for declared project listeners. Other listeners must be freed manually",
         );
         return Err(CliError::expected(msg));
     }
 
-    for (name, port, _) in &busy {
-        if !preview::reclaim(root, *port)? {
-            return Err(CliError::expected(format!(":{port} ({name}) is not registered to a live midas preview here, refusing to signal its holder")));
+    for (name, port, holders) in &busy {
+        if !ports::listening(*port) {
+            continue;
+        }
+        if !preview::reclaim(root, *port)?
+            && (!procs.iter().any(|p| p.port == Some(*port))
+                || !ports::release_leftovers(ports::holders(*port), holders, root, others)?)
+        {
+            return Err(CliError::expected(format!(
+                ":{port} ({name}) has no verified project owner, refusing to signal its holder"
+            )));
         }
         ctx.out
             .step(format!("requested release of :{port} ({name})"));
@@ -953,6 +954,83 @@ mod ports {
     /// Current working directory of `pid`, when the platform lets us read it.
     pub fn cwd_of(pid: u32) -> Option<PathBuf> {
         cwd_of_impl(pid)
+    }
+
+    /// A declared port is explicit evidence of intent. Recheck ownership
+    /// immediately before signalling, and never kill a whole process group.
+    pub fn release_leftovers(
+        current: Vec<(u32, String)>,
+        original: &[(u32, String)],
+        root: &Path,
+        others: &[PathBuf],
+    ) -> std::io::Result<bool> {
+        let owned = |pid: u32| {
+            let paths = [cwd_of(pid), exe_of(pid)];
+            let mut paths = paths.iter().flatten();
+            !paths
+                .clone()
+                .any(|p| others.iter().any(|o| under_root(p, o)))
+                && paths.any(|p| under_root(p, root))
+        };
+        if current.is_empty()
+            || current.iter().any(|(pid, _)| {
+                *pid <= 1
+                    || *pid == std::process::id()
+                    || !original.iter().any(|(p, _)| p == pid)
+                    || !owned(*pid)
+            })
+        {
+            return Ok(false);
+        }
+        for (pid, _) in current {
+            #[cfg(unix)]
+            {
+                let pid = i32::try_from(pid).map_err(std::io::Error::other)?;
+                if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() != Some(libc::ESRCH) {
+                        return Err(err);
+                    }
+                }
+            }
+            #[cfg(windows)]
+            if !Command::new("taskkill")
+                .args(["/F", "/PID", &pid.to_string()])
+                .output()?
+                .status
+                .success()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    #[test]
+    fn release_requires_unchanged_holders_in_this_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let mut child = Command::new("sleep")
+            .arg("5")
+            .current_dir(&nested)
+            .spawn()
+            .unwrap();
+        let holders = vec![(child.id(), "sleep".to_owned())];
+        let release = |original: &[(u32, String)], root: &Path, others: &[PathBuf]| {
+            release_leftovers(holders.clone(), original, root, others).unwrap()
+        };
+        assert!(!release(&[], dir.path(), &[]));
+        assert!(!release(
+            &holders,
+            dir.path(),
+            std::slice::from_ref(&nested)
+        ));
+        assert!(!release(&holders, &dir.path().join("other"), &[]));
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(release(&holders, dir.path(), &[]));
+        assert!(!child.wait().unwrap().success());
     }
 
     fn is_project_leftover(

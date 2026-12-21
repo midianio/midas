@@ -1716,21 +1716,22 @@ fn failed_registration_rolls_back_only_a_new_branch() {
 }
 
 #[test]
-fn human_preview_without_ports_is_pinned_and_pin_is_a_process_name() {
+fn human_preview_without_ports_honors_explicit_timeout_and_pin_is_a_process_name() {
     let s = fixture(
         r#"[dev]
 processes=[{name="pin",cmd="sleep 1.3; echo completed"},{name="unpin",cmd="exit 9"}]"#,
     );
-    let out = dev_command(&s, &s.project)
-        .args(["pin", "--idle-seconds", "1"])
-        .output()
-        .unwrap();
+    let out = dev_command(&s, &s.project).arg("pin").output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         out.status.success() && String::from_utf8_lossy(&out.stdout).contains("completed"),
         "{out:?}"
     );
-    assert_eq!(err.matches("preview pinned").count(), 1);
+    let timed = dev_command(&s, &s.project)
+        .args(["pin", "--idle-seconds", "1"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&timed.stderr).contains("idle timeout"));
     assert!(!err.contains("started unpin"));
     for key in ["MIDAS_JOB_ID", "XDG_STATE_HOME"] {
         let out = dev_command(&s, &s.project)
@@ -2081,11 +2082,14 @@ for i in $(seq 1 160); do test -e "$HOME/release" && exit 0; sleep 0.05; done; e
         assert_eq!(b["status"], "limited");
         assert!(b["reason"].as_str().unwrap().contains("5.0% in flight"));
         let id = b["id"].as_str().unwrap();
-        assert_eq!(result(&s, &["resume", id], 2)["status"], "limited");
+        assert_eq!(
+            result(&s, &["resume", id, "--agent", "claude"], 2)["status"],
+            "limited"
+        );
         assert_eq!(s.log().lines().count(), 1);
         write(&s.home, "release", "");
         let first = a.join().unwrap();
-        let blocked = result(&s, &["resume", id], 2);
+        let blocked = result(&s, &["resume", id, "--agent", "claude"], 2);
         assert!(blocked["reason"]
             .as_str()
             .unwrap()
@@ -2101,7 +2105,10 @@ for i in $(seq 1 160); do test -e "$HOME/release" && exit 0; sleep 0.05; done; e
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         s.usage_file("claude", 0.80);
-        assert_eq!(result(&s, &["resume", id], 0)["status"], "ready-for-review");
+        assert_eq!(
+            result(&s, &["resume", id, "--agent", "claude"], 0)["status"],
+            "ready-for-review"
+        );
     });
 }
 
@@ -2804,4 +2811,325 @@ fn start_resume_and_accept_each_expire_history_without_losing_a_resumable_job() 
     result(&s, &["accept", id], 0);
     assert!(!dir(&s, &settled[2]).exists());
     assert_eq!(result(&s, &["status"], 0).as_array().unwrap().len(), 1);
+}
+
+fn with_state(s: &Sandbox) -> Command {
+    let mut command = s.midas();
+    command
+        .env("XDG_STATE_HOME", s.home.join("state"))
+        .arg("--json");
+    command
+}
+
+#[test]
+fn collector_titles_and_shared_families_reach_routing_and_job_budget() {
+    let s = fixture("");
+    let explain = || {
+        json(
+            &s.midas()
+                .args(["agent", "explain", "-p", "inspect", "--json"])
+                .output()
+                .unwrap(),
+        )
+    };
+    s.local(
+        &["codex"],
+        &[(
+            "codex",
+            "model='gpt-5.3-codex'\nfallback_models=['gpt-6.3-astra']",
+        )],
+    );
+    write(
+        &s.usage,
+        "codex.json",
+        r#"{"limits":[{"label":"Weekly (7-day)","title":"GPT-5.3-Codex Weekly","percent":1.0,"resetsAt":"2099-01-01T00:00:00Z"}]}"#,
+    );
+    assert_eq!(explain()["model"], "gpt-6.3-astra");
+    let args = [
+        "start",
+        "SWA-1",
+        "--goal",
+        "inspect",
+        "--permission",
+        "read-only",
+        "-a",
+        "codex",
+    ];
+    assert_eq!(result(&s, &args, 0)["model"], "gpt-6.3-astra");
+    write(
+        &s.usage,
+        "codex.json",
+        r#"{"limits":[{"label":"Spend limit","title":"Spend limit","percent":0.95,"resetsAt":"2099-01-01T00:00:00Z"}]}"#,
+    );
+    assert_eq!(explain()["recovery"], true);
+    assert_eq!(result(&s, &args, 2)["status"], "limited");
+
+    write(
+        &s.usage,
+        "agy.json",
+        r#"{"limits":[{"label":"Claude/GPT Weekly","title":"Claude/GPT Weekly","percent":1.0,"resetsAt":"2099-01-01T00:00:00Z"}]}"#,
+    );
+    for model in ["claude-opus", "gpt-5.3", "gemini-pro"] {
+        s.local(&["agy"], &[("agy", &format!("model='{model}'"))]);
+        assert_eq!(explain()["recovery"], model != "gemini-pro");
+    }
+    s.local(&["grok"], &[]);
+    write(
+        &s.usage,
+        "grok.json",
+        r#"{"ready":false,"usageStatusText":"Sign-in expired","limits":[]}"#,
+    );
+    assert_eq!(
+        result(
+            &s,
+            &[
+                "start",
+                "SWA-2",
+                "--goal",
+                "inspect",
+                "--permission",
+                "read-only"
+            ],
+            2
+        )["status"],
+        "blocked: auth"
+    );
+}
+
+#[test]
+fn direct_run_is_advisory_and_paces_job_start_and_resume() {
+    let s = fixture("[agents.routing]\nstrategy='quality'");
+    s.local(
+        &["claude", "codex"],
+        &[("claude", "preference=1.0"), ("codex", "preference=0.0")],
+    );
+    s.usage_file("claude", 0.79);
+    s.usage_file("codex", 0.70);
+    s.fake("claude", r#"cat >/dev/null; touch "$HOME/direct"
+for i in $(seq 1 200); do test -e "$HOME/release" && echo done && exit 0; sleep 0.05; done; exit 1"#);
+    let goal = "refactor the parser module and debug the deadlock";
+    let ranking = json(
+        &with_state(&s)
+            .args(["agent", "explain", "-p", goal, "--permission", "read-only"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        ranking["fallback_order"],
+        serde_json::json!(["claude", "codex"])
+    );
+    let budget =
+        || json(&with_state(&s).arg("budget").output().unwrap())["plans"][0]["windows"][0].clone();
+    std::thread::scope(|scope| {
+        let call = scope.spawn(|| {
+            with_state(&s)
+                .args(["agent", "run", "-a", "claude", "-p", "inspect"])
+                .output()
+                .unwrap()
+        });
+        wait_for_file(&s.home.join("direct"));
+        assert_eq!(budget()["in_flight"], 0.05);
+        let args = [
+            "start",
+            "SWA-1",
+            "--goal",
+            goal,
+            "--permission",
+            "read-only",
+        ];
+        let job = result(&s, &args, 0);
+        assert_eq!(job["agent"], "codex");
+        assert_eq!(job["contributors"], serde_json::json!(["codex"]));
+        let mut forced = args.to_vec();
+        forced.extend(["-a", "claude"]);
+        let blocked = result(&s, &forced, 2);
+        assert_eq!(blocked["status"], "limited");
+        write(&s.home, "release", "");
+        assert!(call.join().unwrap().status.success());
+        assert_eq!(budget()["in_flight"], 0.0);
+        assert_eq!(budget()["pending"], 0.05);
+        assert_eq!(
+            result(&s, &["resume", blocked["id"].as_str().unwrap()], 0)["agent"],
+            "codex"
+        );
+    });
+    // All plans inside reserve: direct routing still runs the least-used one.
+    s.usage_file("claude", 0.93);
+    s.usage_file("codex", 0.89);
+    let out = with_state(&s)
+        .args(["agent", "run", "-p", "inspect"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(json(&out)["agent"], "codex");
+}
+
+#[test]
+fn council_and_review_record_actual_calls_and_advise_backfill_of_completions() {
+    let s = fixture("");
+    s.local(&["codex", "claude"], &[]);
+    for id in ["claude", "codex"] {
+        s.fake(id, "cat >/dev/null; echo findings");
+        s.usage_file(id, 0.1);
+    }
+    #[cfg(target_os = "linux")]
+    usage_snapshot(&s, "codex", 1800, 0.1);
+    let council = || {
+        with_state(&s)
+            .args([
+                "agent",
+                "council",
+                "review this",
+                "--lenses",
+                "arch,ux",
+                "--synthesizer",
+                "codex",
+            ])
+            .output()
+            .unwrap()
+    };
+    with_state(&s)
+        .args(["agent", "council", "inspect", "--dry-run"])
+        .assert()
+        .success();
+    assert!(!s.home.join("state/midas/state.sqlite3").exists());
+    let out = council();
+    assert!(out.status.success(), "{out:?}");
+    let v = json(&with_state(&s).arg("budget").output().unwrap());
+    assert_eq!(v["plans"][0]["windows"][0]["pending"], 0.05);
+    assert_eq!(v["plans"][1]["windows"][0]["pending"], 0.10);
+    #[cfg(target_os = "linux")]
+    {
+        // Otherwise due, but the snapshot predates the council.
+        result(
+            &s,
+            &["queue", "add", "SWA-1", "--goal", "inspect", "-a", "codex"],
+            0,
+        );
+        assert_eq!(result(&s, &["queue", "run-due"], 0)["ran"], false);
+    }
+    write(&s.project, "old", "changed\n");
+    git(&s.project, &["commit", "-qam", "change"], None);
+    with_state(&s)
+        .args(["agent", "review", "--base", "HEAD~1", "--exclude", "claude"])
+        .assert()
+        .success();
+    state_sql(
+        &s,
+        "CREATE TEMP TABLE verify(n CHECK(n=1));
+        INSERT INTO verify SELECT count(*)=4 AND count(finished)=4 FROM direct_calls;
+        INSERT INTO verify SELECT count(*)=2 FROM last_call WHERE finished>0;
+        INSERT INTO verify SELECT count(*)=0 FROM jobs;",
+    );
+}
+
+#[test]
+fn reviewer_tries_the_next_affordable_independent_provider() {
+    let s = fixture(&format!(
+        "{VERIFY}\n[agents.review]\nrequired=true\n[agents.routing]\nstrategy='quality'"
+    ));
+    s.local(
+        &["claude", "codex", "grok"],
+        &[
+            ("codex", "preference=1.0"),
+            ("grok", "preference=0.0\nreserve=0.15"),
+        ],
+    );
+    s.usage_file("codex", 0.79);
+    s.usage_file("grok", 0.79);
+    s.fake(
+        "grok",
+        r#"cat >/dev/null; echo '{"text":"MIDAS_REVIEW: PASS"}'"#,
+    );
+    with_state(&s)
+        .args(["agent", "run", "-a", "codex", "-p", "inspect"])
+        .assert()
+        .success();
+    let job = start(&s, 0);
+    assert_eq!(job["usage"][1]["agent"], "grok");
+    assert_eq!(job["usage"].as_array().unwrap().len(), 2);
+    assert_eq!(s.log().lines().count(), 3);
+}
+
+#[test]
+fn job_status_leaves_finished_exports_untouched_and_repairs_missing_manifest() {
+    let s = fixture(VERIFY);
+    let v = start(&s, 0);
+    let manifest = dir(&s, &v).join("manifest.json");
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&manifest)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let id = v["id"].as_str().unwrap();
+    assert_eq!(result(&s, &["status"], 0)[0]["id"], id);
+    assert_eq!(result(&s, &["status", id], 0)["status"], "ready-for-review");
+    assert_eq!(manifest.metadata().unwrap().modified().unwrap(), old);
+    fs::remove_file(&manifest).unwrap();
+    result(&s, &["status", id], 0);
+    assert!(manifest.is_file());
+}
+
+#[test]
+fn missing_running_directory_releases_reservations_and_unblocks_admission() {
+    let s = fixture(VERIFY);
+    s.usage_file("claude", 0.1);
+    let v = start(&s, 0);
+    fs::remove_dir_all(dir(&s, &v)).unwrap();
+    state_sql(&s, "UPDATE jobs SET document=json_set(document,'$.status','running','$.usage[0].finished_at',NULL)");
+    let budget = json(&with_state(&s).arg("budget").output().unwrap());
+    assert_eq!(budget["plans"][0]["windows"][0]["in_flight"], 0.0);
+    let job = &result(&s, &["status"], 0)[0];
+    assert_eq!(job["status"], "interrupted");
+    assert!(job["reason"]
+        .as_str()
+        .unwrap()
+        .contains("missing job directory"));
+    state_sql(
+        &s,
+        "CREATE TEMP TABLE verify(n CHECK(n=0));
+        INSERT INTO verify SELECT count(*) FROM jobs WHERE document->>'$.status'='running';",
+    );
+    #[cfg(target_os = "linux")]
+    {
+        usage_snapshot(&s, "codex", 1800, 0.1);
+        result(
+            &s,
+            &[
+                "queue", "add", "SWA-2", "--goal", "inspect", "-a", "codex", "--verify", "custom",
+            ],
+            0,
+        );
+        assert_eq!(result(&s, &["queue", "run-due"], 0)["agent"], "codex");
+    }
+}
+
+#[test]
+fn verified_review_survives_a_preview_lease_that_outlasts_teardown() {
+    let s = fixture(&format!("{VERIFY}\n[agents.review]\nrequired=true"));
+    s.fake(
+        "claude",
+        r#"mkdir src; touch src/result "$HOME/waiting"
+for i in $(seq 1 200); do test -e "$HOME/release" && exit 0; sleep 0.05; done; exit 1"#,
+    );
+    std::thread::scope(|scope| {
+        let job = scope.spawn(|| start(&s, 0));
+        wait_for_file(&s.home.join("waiting"));
+        let running = &result(&s, &["status"], 0)[0];
+        let attempt = dir(&s, running).join("attempt-1");
+        let lease = fs::File::create(attempt.join("previews.lock")).unwrap();
+        lease.lock_shared().unwrap();
+        write(&s.home, "release", "");
+        let v = job.join().unwrap();
+        assert_eq!(v["status"], "ready-for-review");
+        assert!(v["review"].as_str().unwrap().contains("MIDAS_REVIEW: PASS"));
+        assert!(v["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("preview still stopping")));
+        assert!(attempt.join("stop-previews").is_file());
+    });
 }

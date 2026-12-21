@@ -212,25 +212,44 @@ impl Plan {
     }
 }
 
-pub(super) fn check(
+pub(super) enum Admission {
+    Admit(usize),
+    Refuse(Status, String),
+}
+
+/// Caller holds admission through publication. Retain the first refusal if
+/// no provider fits, and never retry after a provider actually starts.
+pub(super) fn select<'a>(
     ctx: &Ctx,
     store: &mut Store,
     settings: &Settings,
-    agent: AgentId,
-    model: Option<&str>,
-) -> anyhow::Result<Option<(Status, String)>> {
+    ranked: impl Iterator<Item = (AgentId, Option<&'a str>)>,
+    backfill_review: bool,
+) -> anyhow::Result<Admission> {
     store.active()?;
-    let plan = Plan::read(settings, agent, Some(store), quota::now_epoch())?;
-    if plan.stale || !plan.windows.iter().any(|a| applies(&a.window, model)) {
-        ctx.out.warn(format!(
-            "{agent} has stale or missing limits, reserve cannot be guaranteed"
-        ));
+    let now = quota::now_epoch();
+    let mut first = None;
+    for (index, (agent, model)) in ranked.enumerate() {
+        let plan = Plan::read(settings, agent, Some(store), now)?;
+        if plan.stale || !plan.windows.iter().any(|a| applies(&a.window, model)) {
+            ctx.out.warn(format!(
+                "{agent} has stale or missing limits, reserve cannot be guaranteed"
+            ));
+        }
+        let refusal = if let Some(reason) = plan.refusal(model) {
+            reason
+        } else if backfill_review && !plan.backfill(model, now, store.last_call(agent)?, false) {
+            (
+                Status::Limited,
+                format!("{agent} lacks fresh backfill headroom"),
+            )
+        } else {
+            return Ok(Admission::Admit(index));
+        };
+        ctx.out.warn(&refusal.1);
+        first.get_or_insert(Admission::Refuse(refusal.0, refusal.1));
     }
-    let refusal = plan.refusal(model);
-    if let Some((_, reason)) = &refusal {
-        ctx.out.warn(reason);
-    }
-    Ok(refusal)
+    first.ok_or_else(|| anyhow::anyhow!("no ranked candidates for admission"))
 }
 
 pub(crate) fn show(ctx: &Ctx) -> CliResult {

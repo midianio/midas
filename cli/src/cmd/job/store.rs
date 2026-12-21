@@ -1,13 +1,13 @@
 //! SQLite owns transitions. A per-job file lock serializes writers and is released on
 //! process death, so recovery never has to guess whether a recorded PID still belongs to us.
 use super::{task, Job, Status};
-use crate::agent::{config::Env, quota};
+use crate::agent::{config::Env, quota, AgentId};
 use crate::core::CliError;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::json;
 use sqlx::{sqlite::SqliteConnectOptions, Connection, SqliteConnection};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use tokio::runtime::Runtime;
 
@@ -66,16 +66,19 @@ impl Drop for Owner {
     }
 }
 
-pub(in crate::cmd) fn owner(dir: &Path) -> Result<Option<Owner>> {
-    ensure!(dir.symlink_metadata()?.is_dir(), "invalid job directory");
-    let file = File::options()
+// Windows LockFileEx requires a read/write handle, not append-only.
+fn lock_file(path: &Path) -> std::io::Result<File> {
+    File::options()
         .create(true)
-        // read + write, not append: Windows LockFileEx rejects
-        // append-only handles (FILE_APPEND_DATA, os error 5).
         .read(true)
         .write(true)
         .truncate(false)
-        .open(dir.join("owner.lock"))?;
+        .open(path)
+}
+
+pub(in crate::cmd) fn owner(dir: &Path) -> Result<Option<Owner>> {
+    ensure!(dir.symlink_metadata()?.is_dir(), "invalid job directory");
+    let file = lock_file(&dir.join("owner.lock"))?;
     match file.try_lock() {
         Ok(()) => Ok(Some(Owner(file))),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
@@ -96,6 +99,55 @@ pub(super) fn writer(dir: &Path) -> Result<Owner> {
 
 pub(super) fn publication_error(error: anyhow::Error) -> CliError {
     error.downcast::<CliError>().unwrap_or_else(CliError::tool)
+}
+
+/// Only the provider process lifetime is reserved. A dead supervisor releases
+/// the lock, allowing the next budget or queue inspection to finish the call.
+pub(in crate::cmd) struct DirectCall {
+    store: Store,
+    id: i64,
+    _owner: File,
+}
+
+impl DirectCall {
+    pub(in crate::cmd) fn start(
+        root: PathBuf,
+        agent: AgentId,
+        model: Option<&str>,
+    ) -> Result<Self> {
+        let mut store = Store::open(root)?;
+        let _admission = store.direct_admission()?;
+        let (id, file) = store.rt.block_on(async {
+            let mut tx = store.db.begin_with("BEGIN IMMEDIATE").await?;
+            sqlx::query("DELETE FROM direct_calls WHERE finished < ?")
+                .bind(quota::now_epoch() - super::retention::WINDOW)
+                .execute(&mut *tx)
+                .await?;
+            let id = sqlx::query("INSERT INTO direct_calls(agent,model) VALUES(?,?)")
+                .bind(agent.as_str())
+                .bind(model)
+                .execute(&mut *tx)
+                .await?
+                .last_insert_rowid();
+            let file = lock_file(&store.root.join(format!("direct-{id}.lock")))?;
+            file.try_lock()?;
+            tx.commit().await?;
+            Ok::<_, anyhow::Error>((id, file))
+        })?;
+        Ok(Self {
+            store,
+            id,
+            _owner: file,
+        })
+    }
+}
+
+impl Drop for DirectCall {
+    fn drop(&mut self) {
+        if let Ok(_admission) = self.store.direct_admission() {
+            let _ = self.store.finish_direct(self.id);
+        }
+    }
 }
 
 impl Store {
@@ -122,7 +174,7 @@ impl Store {
         let version: i64 =
             rt.block_on(sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut db))?;
         ensure!(
-            (1..=5).contains(&version),
+            (1..=6).contains(&version),
             "unsupported job database version {version}, upgrade midas"
         );
         Ok(Some(Self { root, db, rt }))
@@ -155,7 +207,7 @@ impl Store {
                         .execute(&mut *tx)
                         .await?;
                 }
-                1..=5 => {}
+                1..=6 => {}
                 _ => bail!("unsupported job database version {version}, upgrade midas"),
             }
             if version < 2 {
@@ -175,6 +227,11 @@ impl Store {
             }
             if version < 5 {
                 sqlx::raw_sql(include_str!("history.sql"))
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            if version < 6 {
+                sqlx::raw_sql(include_str!("direct_calls.sql"))
                     .execute(&mut *tx)
                     .await?;
             }
@@ -225,7 +282,7 @@ impl Store {
             == 1)
     }
 
-    pub fn last_call(&mut self, agent: crate::agent::AgentId) -> Result<Option<i64>> {
+    pub fn last_call(&mut self, agent: AgentId) -> Result<Option<i64>> {
         Ok(self.rt.block_on(
             sqlx::query_scalar("SELECT finished FROM last_call WHERE agent=?")
                 .bind(agent.as_str())
@@ -235,16 +292,37 @@ impl Store {
 
     /// Held from the quota/idle check through the SQL publication of the call.
     pub fn admission(&self) -> Result<File> {
-        let lock = File::options()
-            .create(true)
-            // read + write, not append: Windows LockFileEx rejects
-            // append-only handles (FILE_APPEND_DATA, os error 5).
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(self.root.join("admission.lock"))?;
+        let lock = lock_file(&self.root.join("admission.lock"))?;
         lock.lock()?;
         Ok(lock)
+    }
+
+    // Let parallel council calls serialize their inserts. A busy store must
+    // never hold up an interactive command indefinitely.
+    fn direct_admission(&self) -> Result<File> {
+        let lock = lock_file(&self.root.join("admission.lock"))?;
+        for _ in 0..25 {
+            match lock.try_lock() {
+                Ok(()) => return Ok(lock),
+                Err(fs::TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        bail!("admission busy")
+    }
+
+    fn finish_direct(&mut self, id: i64) -> Result<()> {
+        // The completion trigger advances last_call in the same transaction.
+        self.rt.block_on(
+            sqlx::query("UPDATE direct_calls SET finished=? WHERE id=? AND finished IS NULL")
+                .bind(quota::now_epoch())
+                .bind(id)
+                .execute(&mut self.db),
+        )?;
+        let _ = fs::remove_file(self.root.join(format!("direct-{id}.lock")));
+        Ok(())
     }
 
     /// Call with admission held. Never wait for an owner, which may itself need admission.
@@ -256,7 +334,19 @@ impl Store {
             )
             .fetch_all(&mut self.db),
         )?;
+        let direct: Vec<i64> = self.rt.block_on(
+            sqlx::query_scalar("SELECT id FROM direct_calls WHERE finished IS NULL")
+                .fetch_all(&mut self.db),
+        )?;
         let mut active = false;
+        for id in direct {
+            let file = lock_file(&self.root.join(format!("direct-{id}.lock")))?;
+            match file.try_lock() {
+                Ok(()) => self.finish_direct(id)?,
+                Err(fs::TryLockError::WouldBlock) => active = true,
+                Err(e) => return Err(e.into()),
+            }
+        }
         for id in ids {
             let job = self.inspect(&id)?;
             active |= job.status == Status::Running || !job.cleanup_pending.is_empty();
@@ -268,17 +358,20 @@ impl Store {
     /// be missed or double counted. Previous attempts remain in the latest job document.
     pub fn estimates(
         &mut self,
-        agent: crate::agent::AgentId,
+        agent: AgentId,
         fetched: Option<i64>,
     ) -> Result<Vec<(Option<String>, bool)>> {
         Ok(self.rt.block_on(
             sqlx::query_as(
                 "SELECT c.value->>'$.model', c.value->>'$.finished_at' IS NULL
              FROM jobs j, json_each(j.document,'$.usage') c
-             WHERE c.value->>'$.agent' = ? AND (
-               c.value->>'$.finished_at' >= ? OR
+             WHERE c.value->>'$.agent' = ?1 AND (
+               c.value->>'$.finished_at' >= ?2 OR
                (c.value->>'$.finished_at' IS NULL AND j.document->>'$.status'='running'
-                AND c.value->>'$.attempt'=j.document->>'$.attempt'))",
+                AND c.value->>'$.attempt'=j.document->>'$.attempt'))
+             UNION ALL
+             SELECT model, finished IS NULL FROM direct_calls
+             WHERE agent=?1 AND (finished IS NULL OR finished >= ?2)",
             )
             .bind(agent.as_str())
             .bind(fetched)
@@ -407,9 +500,22 @@ impl Store {
     pub fn inspect(&mut self, id: &str) -> Result<Job> {
         let mut job = self.load(id)?;
         let dir = self.dir(&job);
-        if !dir.try_exists()? {
-            job.reason = format!("{} (missing job directory)", job.reason);
-            return Ok(job);
+        let missing = !dir.try_exists()?;
+        if job.status != Status::Running && job.cleanup_pending.is_empty() {
+            if missing {
+                if !job.reason.contains("missing job directory") {
+                    job.reason.push_str(" (missing job directory)");
+                }
+                return Ok(job);
+            }
+            if dir.join("manifest.json").try_exists()? {
+                return Ok(job);
+            }
+        }
+        // Serialize recovery even when the original owner.lock disappeared.
+        // Rebuild the private export directory from SQLite, never the checkout.
+        if missing {
+            private_dir(&dir)?;
         }
         if let Some(_owner) = owner(&dir)? {
             // The old owner may have finished while we acquired the lock.
@@ -426,6 +532,9 @@ impl Store {
                 job.reason =
                     "supervisor exited before completion; inspect the checkout before resuming"
                         .into();
+                if missing {
+                    job.reason.push_str(" (missing job directory)");
+                }
                 if oom {
                     job.reason.push_str(" (oom_kill)");
                 }
@@ -443,10 +552,10 @@ impl Store {
                         job.cleanup_pending.join(", ")
                     );
                     self.save(&mut job, "cleanup-warning")?;
-                } else {
+                } else if !dir.join("manifest.json").try_exists()? {
                     self.export(&job)?;
                 }
-            } else {
+            } else if !dir.join("manifest.json").try_exists()? {
                 self.export(&job)?;
             }
             return Ok(job);
@@ -513,9 +622,16 @@ impl Store {
         // Append the missing suffix on a normal run. Repair a torn or corrupt export
         // from committed events, without ever importing data from a sidecar.
         let events = dir.join("events.jsonl");
-        let mut file = File::options().create(true).append(true).open(&events)?;
-        let existing = fs::read(events)?;
+        let mut file = File::options()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(events)?;
+        let mut existing = Vec::new();
+        file.read_to_end(&mut existing)?;
         if !lines.starts_with(&existing) {
+            file.seek(SeekFrom::Start(0))?;
             file.set_len(0)?;
             file.write_all(&lines)?;
         } else {
@@ -625,6 +741,34 @@ mod tests {
     }
 
     #[test]
+    fn abandoned_direct_call_is_recovered_and_requires_a_new_collector_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(temp.path().into()).unwrap();
+        let agent = AgentId::Codex;
+        let call = DirectCall::start(store.root.clone(), agent, Some("spark")).unwrap();
+        let _admission = store.admission().unwrap();
+        assert!(store.active().unwrap());
+        assert_eq!(
+            store.estimates(agent, None).unwrap(),
+            [(Some("spark".into()), true)]
+        );
+        // Releasing the per-call lock without recording a finish simulates process death.
+        call._owner.unlock().unwrap();
+        assert!(!store.active().unwrap());
+        let finished = store.last_call(agent).unwrap().unwrap();
+        assert_eq!(
+            store.estimates(agent, Some(finished)).unwrap(),
+            [(Some("spark".into()), false)]
+        );
+        assert!(store
+            .estimates(agent, Some(finished + 1))
+            .unwrap()
+            .is_empty());
+        drop(_admission);
+        drop(call);
+    }
+
+    #[test]
     fn migrations_reopen_and_refuse_future_versions() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().to_owned();
@@ -634,14 +778,14 @@ mod tests {
         let mut store = Store::open(root.clone()).unwrap();
         store
             .rt
-            .block_on(sqlx::query("PRAGMA user_version=6").execute(&mut store.db))
+            .block_on(sqlx::query("PRAGMA user_version=7").execute(&mut store.db))
             .unwrap();
         drop(store);
         assert!(Store::open(root)
             .err()
             .unwrap()
             .to_string()
-            .contains("version 6, upgrade midas"));
+            .contains("version 7, upgrade midas"));
     }
 
     #[test]
@@ -734,6 +878,7 @@ mod tests {
         assert!(lines.starts_with(&first));
         assert_eq!(lines.lines().count(), 3);
         fs::write(&path, &lines[..lines.len() - 3]).unwrap();
+        fs::remove_file(dir.join("manifest.json")).unwrap();
         store.inspect("J1").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), lines);
     }

@@ -165,7 +165,14 @@ fn run(
             .step(format!("Saving {} to {}", report.kind, dir.display()));
         let parent = dir.parent().unwrap().to_owned();
         let interrupted = interrupt_flag();
-        report.execute(&workspace, &env, &input.prompt, interrupted.clone(), None)?;
+        report.execute(
+            &workspace,
+            &env,
+            &input.prompt,
+            interrupted.clone(),
+            None,
+            super::track_calls(&env, &workspace),
+        )?;
         if let Err(e) = crate::agent::council::prune(&parent) {
             ctx.out.warn(format!("council retention: {e}"));
         }
@@ -241,7 +248,8 @@ fn plan(
             reasons.join(" · ")
         )));
     };
-    let artifact_dir = if job_dir.is_some() {
+    let job_review = job_dir.is_some();
+    let artifact_dir = if job_review {
         job_dir
     } else if args.dry_run {
         None
@@ -268,27 +276,35 @@ fn plan(
             synthesis,
         )
     };
-    let count = if review {
-        1
-    } else {
-        eligible.len().min(MAX_MEMBERS).min(input.lenses.len())
-    };
-    let mut groups = vec![Vec::new(); count];
-    for (i, lens) in input.lenses.iter().enumerate() {
-        groups[i % count].push(lens.trim().to_owned());
-    }
-    // Prefer specialists for each focus, without spending two calls on the same provider.
-    let mut members = Vec::with_capacity(count);
-    for lenses in groups {
-        let mut focus = request.clone();
-        if !review {
-            focus.classification.focus(&lenses);
+    let mut members = Vec::new();
+    if review {
+        // Jobs choose one affordable reviewer under the admission lock.
+        // Direct review always uses the first eligible agent.
+        let count = if job_review { eligible.len() } else { 1 };
+        let lenses = input
+            .lenses
+            .iter()
+            .map(|lens| lens.trim().to_owned())
+            .collect::<Vec<_>>();
+        for score in eligible.iter().take(count) {
+            members.push(plan(score, lenses.clone(), false)?);
         }
-        let score = route::rank(&agents, &focus)
-            .into_iter()
-            .find(|s| s.eligible && !members.iter().any(|m: &Member| m.agent == s.agent))
-            .ok_or_else(|| CliError::expected("no distinct agent for this lens"))?;
-        members.push(plan(&score, lenses, false)?);
+    } else {
+        let count = eligible.len().min(MAX_MEMBERS).min(input.lenses.len());
+        let mut groups = vec![Vec::new(); count];
+        for (i, lens) in input.lenses.iter().enumerate() {
+            groups[i % count].push(lens.trim().to_owned());
+        }
+        // Prefer specialists for each focus, without spending two calls on the same provider.
+        for lenses in groups {
+            let mut focus = request.clone();
+            focus.classification.focus(&lenses);
+            let score = route::rank(&agents, &focus)
+                .into_iter()
+                .find(|s| s.eligible && !members.iter().any(|m| m.agent == s.agent))
+                .ok_or_else(|| CliError::expected("no distinct agent for this lens"))?;
+            members.push(plan(&score, lenses, false)?);
+        }
     }
     let synthesis = if input.synthesize {
         let score = match input.synthesizer {

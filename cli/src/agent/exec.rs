@@ -695,11 +695,12 @@ pub struct Plan<'a> {
 
 /// Run the first attempt; move to the next only when [`verdict`] says it is safe. `tree` reports
 /// the work-tree fingerprint; `note` receives a human line for each fallback.
-pub fn run_with_fallback(
+pub fn run_with_fallback<G>(
     plan: &Plan,
     runner: &mut dyn Runner,
     tree: &mut dyn FnMut() -> Option<String>,
     note: &mut dyn FnMut(String),
+    track: impl Fn(AgentId, Option<&str>) -> G,
 ) -> std::io::Result<RunReport> {
     let initial = tree();
     if plan.in_git && initial.is_none() {
@@ -728,12 +729,14 @@ pub fn run_with_fallback(
         for (path, body) in &inv.files {
             std::fs::write(path, body)?;
         }
+        let call = track(attempt.agent, attempt.model.as_deref());
         let outcome = runner.run(
             &inv,
             plan.cwd,
             &child_env(plan.env, attempt.agent, plan.permission),
             plan.timeout,
         );
+        drop(call);
         let after = tree();
         let v = verdict(&VerdictInput {
             outcome: &outcome,
@@ -1107,8 +1110,14 @@ mod tests {
             last.clone()
         };
         let mut notes = Vec::new();
-        let report =
-            run_with_fallback(&plan, &mut runner, &mut tree, &mut |n| notes.push(n)).unwrap();
+        let report = run_with_fallback(
+            &plan,
+            &mut runner,
+            &mut tree,
+            &mut |n| notes.push(n),
+            |_, _| (),
+        )
+        .unwrap();
         (report, runner, notes)
     }
 

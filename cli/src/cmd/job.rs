@@ -35,7 +35,7 @@ pub enum JobCmd {
     /// Continue a stopped job in the same checkout with its original brief.
     Resume {
         id: String,
-        /// Explicitly change provider (defaults to the last attempt's provider).
+        /// Require this provider (otherwise prefer the previous writer when affordable).
         #[arg(long, short = 'a', value_enum)]
         agent: Option<AgentId>,
         /// Snapshot inspected edits after a stopped writing attempt, retaining its original patch.
@@ -487,17 +487,22 @@ fn preview_lease(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
         .open(dir.join("previews.lock"))
 }
 
-fn stop_previews(attempt: &std::path::Path, wait: bool) -> anyhow::Result<()> {
+fn stop_previews(attempt: &std::path::Path, wait: bool) -> std::io::Result<()> {
     std::fs::write(attempt.join("stop-previews"), b"")?;
     let lease = preview_lease(attempt)?;
     let start = std::time::Instant::now();
     loop {
         match lease.try_lock() {
             Ok(()) => return Ok(()),
-            Err(std::fs::TryLockError::WouldBlock) if wait && start.elapsed().as_secs() < 5 => {
+            Err(std::fs::TryLockError::WouldBlock) if wait && start.elapsed().as_secs() < 15 => {
                 std::thread::sleep(std::time::Duration::from_millis(50))
             }
-            Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!("preview still stopping"),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "preview still stopping",
+                ))
+            }
             Err(e) => return Err(e.into()),
         }
     }
