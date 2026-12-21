@@ -731,7 +731,11 @@ impl Run<'_> {
         self.store.save(job, "queued")?;
         let file = File::options()
             .create(true)
-            .append(true)
+            // read + write, not append: Windows LockFileEx rejects
+            // append-only handles (FILE_APPEND_DATA, os error 5).
+            .read(true)
+            .write(true)
+            .truncate(false)
             .open(self.store.root.join("heavy.lock"))?;
         loop {
             ensure!(

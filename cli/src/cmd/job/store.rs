@@ -70,7 +70,11 @@ pub(in crate::cmd) fn owner(dir: &Path) -> Result<Option<Owner>> {
     ensure!(dir.symlink_metadata()?.is_dir(), "invalid job directory");
     let file = File::options()
         .create(true)
-        .append(true)
+        // read + write, not append: Windows LockFileEx rejects
+        // append-only handles (FILE_APPEND_DATA, os error 5).
+        .read(true)
+        .write(true)
+        .truncate(false)
         .open(dir.join("owner.lock"))?;
     match file.try_lock() {
         Ok(()) => Ok(Some(Owner(file))),
@@ -233,7 +237,11 @@ impl Store {
     pub fn admission(&self) -> Result<File> {
         let lock = File::options()
             .create(true)
-            .append(true)
+            // read + write, not append: Windows LockFileEx rejects
+            // append-only handles (FILE_APPEND_DATA, os error 5).
+            .read(true)
+            .write(true)
+            .truncate(false)
             .open(self.root.join("admission.lock"))?;
         lock.lock()?;
         Ok(lock)
@@ -280,7 +288,11 @@ impl Store {
     pub fn cap_slice(&mut self, bytes: u64, restore: bool) -> Result<()> {
         let lock = File::options()
             .create(true)
-            .append(true)
+            // read + write, not append: Windows LockFileEx rejects
+            // append-only handles (FILE_APPEND_DATA, os error 5).
+            .read(true)
+            .write(true)
+            .truncate(false)
             .open(self.root.join("slice.lock"))?;
         lock.lock()?;
         if restore {

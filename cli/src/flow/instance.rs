@@ -109,7 +109,11 @@ impl Repo {
         };
         let lock = File::options()
             .create(true)
-            .append(true)
+            // read + write, not append: Windows LockFileEx rejects
+            // append-only handles (FILE_APPEND_DATA, os error 5).
+            .read(true)
+            .write(true)
+            .truncate(false)
             .open(self.common_dir.join("midas-instances.lock"))?;
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {

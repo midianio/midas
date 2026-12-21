@@ -122,7 +122,7 @@ impl Store {
         match probe(&dir)? {
             JobDir::Busy => return Ok(()),
             JobDir::Missing => {}
-            JobDir::Locked(_owner) => {
+            JobDir::Locked(owner) => {
                 let expired: bool = self.rt.block_on(
                     sqlx::query_scalar(
                         "SELECT EXISTS(SELECT 1 FROM expired_job_dirs d WHERE d.id=?
@@ -135,7 +135,17 @@ impl Store {
                 if !expired {
                     return Ok(());
                 }
-                fs::remove_dir_all(dir)?;
+                // Windows will not delete owner.lock while this handle is open.
+                // Drop it first; a writer that takes the directory meanwhile keeps it.
+                drop(owner);
+                match probe(&dir)? {
+                    JobDir::Busy => return Ok(()),
+                    JobDir::Missing => {}
+                    JobDir::Locked(relocked) => {
+                        drop(relocked);
+                        fs::remove_dir_all(dir)?;
+                    }
+                }
             }
         }
         self.rt.block_on(
