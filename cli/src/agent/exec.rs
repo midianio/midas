@@ -615,6 +615,9 @@ pub fn verdict(i: &VerdictInput) -> Verdict {
             Verdict::Fallback(signal)
         }
     };
+    if i.tree_before.is_some() && i.tree_after.is_none() {
+        return Verdict::Stop("could not verify the working tree after the run".into());
+    }
     if let Some(e) = &o.spawn_error {
         // Nothing ran, so nothing can be repeated.
         return can_move(format!("could not start: {e}"));
@@ -628,7 +631,8 @@ pub fn verdict(i: &VerdictInput) -> Verdict {
     // Unknown tree state (not a git repo) is only acceptable when the agent could not write.
     let unchanged = match (i.tree_before, i.tree_after) {
         (Some(a), Some(b)) => a == b,
-        _ => i.permission == Permission::ReadOnly,
+        (None, None) => i.permission == Permission::ReadOnly,
+        _ => false,
     };
     if !unchanged {
         return Verdict::Stop(format!(
@@ -698,6 +702,11 @@ pub fn run_with_fallback(
     note: &mut dyn FnMut(String),
 ) -> std::io::Result<RunReport> {
     let initial = tree();
+    if plan.in_git && initial.is_none() {
+        return Err(std::io::Error::other(
+            "could not fingerprint git working tree",
+        ));
+    }
     let mut before = initial.clone();
     let mut reports: Vec<AttemptReport> = Vec::new();
     let mut last: Option<(Attempt, i32, String)> = None;
@@ -754,11 +763,11 @@ pub fn run_with_fallback(
         });
         last = Some((attempt.clone(), exit_code, output));
 
+        before = after;
         match v {
             Verdict::Fallback(signal) => {
                 let next = plan.attempts[idx + 1].agent;
                 note(format!("{} → {next}: {signal}", attempt.agent));
-                before = after;
             }
             Verdict::Done | Verdict::Stop(_) => break,
         }
@@ -766,9 +775,11 @@ pub fn run_with_fallback(
 
     let (attempt, exit_code, output) =
         last.ok_or_else(|| std::io::Error::other("no agent to run"))?;
-    let tree_changed = match (&initial, &tree()) {
-        (Some(a), Some(b)) => Some(a != b),
-        _ => None,
+    // Use the same observation as the fallback decision. A later successful
+    // probe must not mask a lost Git fingerprint.
+    let tree_changed = match (&initial, &before) {
+        (None, None) => None,
+        _ => Some(initial != before),
     };
     Ok(RunReport {
         agent: attempt.agent,
@@ -1175,6 +1186,20 @@ mod tests {
         );
         assert_eq!(report.output, "final message from codex");
         assert_eq!(runner.seen[0].stdin.as_deref(), Some("do it"));
+    }
+
+    #[test]
+    fn losing_a_git_fingerprint_blocks_fallback_and_invalidates_read_only_results() {
+        for outcome in [ok("reviewed"), failed(LIMIT)] {
+            let (report, runner, _) = run_plan(
+                &[AgentId::Claude, AgentId::Grok],
+                Permission::ReadOnly,
+                vec![outcome],
+                vec![Some("t0"), None, Some("t0")],
+            );
+            assert_eq!(runner.seen.len(), 1);
+            assert!(report.read_only_violation);
+        }
     }
 
     #[test]

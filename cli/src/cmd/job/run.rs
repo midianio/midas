@@ -301,6 +301,7 @@ pub(super) fn begin(
         None => workspace::new_path(&repo, &name).map_err(expected)?,
     };
     let _checkout = lock(&store.root, &worktree)?;
+    store.check_checkout(&worktree).map_err(expected)?;
     let created = if existing.is_none() {
         Some(
             workspace::create(&repo, &name, &policy_sha, &store.root, &project, &worktree)
@@ -349,6 +350,7 @@ pub(super) fn begin(
             local_state: None,
             limits: None,
             units: vec![],
+            cleanup_pending: vec![],
             warnings: vec![],
             slice_active: false,
             contributors: vec![],
@@ -369,6 +371,7 @@ pub(super) fn begin(
             changed_paths: vec![],
             scope_drift: vec![],
             checks: vec![],
+            pending_review_index: None,
             review: None,
             outcome: None,
         };
@@ -505,15 +508,16 @@ fn launch(
             return Err(CliError::expected(reason));
         }
     }
-    let preflight = if !queued && preflight.is_none() {
+    let reviewing = job.pending_review_index.is_some();
+    let preflight = if !reviewing && !queued && preflight.is_none() {
         super::budget::check(ctx, store, settings, job.agent, job.model.as_deref())?
     } else {
         preflight
     };
-    if preflight.is_none() && !job.contributors.contains(&job.agent) {
-        job.contributors.push(job.agent);
-    }
-    if preflight.is_none() {
+    if !reviewing && preflight.is_none() {
+        if !job.contributors.contains(&job.agent) {
+            job.contributors.push(job.agent);
+        }
         job.usage.push(super::CallUsage {
             finished_at: None,
             attempt: job.attempt,
@@ -528,7 +532,7 @@ fn launch(
     job.units.clear();
     job.warnings.clear();
     job.slice_active = preflight.is_none() && resources::available();
-    job.reason = "agent".into();
+    job.reason = if reviewing { "review" } else { "agent" }.into();
     store
         .commit(job, "started")
         .map_err(store::publication_error)?;
@@ -758,6 +762,14 @@ impl Run<'_> {
         preflight: Option<(Status, String)>,
         handoff: Option<&str>,
     ) -> Result<(Status, String)> {
+        if job.pending_review_index.is_some() {
+            workspace::unchanged(job, &self.attempt)?;
+            return self.review(job);
+        }
+        let read_only = job.permission == Permission::ReadOnly;
+        if read_only {
+            workspace::require_clean(job)?;
+        }
         let baseline = exec::tree_state(&job.worktree).context("could not fingerprint checkout")?;
         let mut failure = preflight;
         if failure.is_none() {
@@ -822,17 +834,22 @@ impl Run<'_> {
                         }),
                     )
                 });
+            } else if read_only && answer.trim().is_empty() {
+                failure = Some((
+                    Status::Failed,
+                    "read-only agent returned an empty answer".into(),
+                ));
             }
         }
         workspace::check_local(job)?;
+        if read_only && exec::tree_state(&job.worktree).as_ref() != Some(&baseline) {
+            workspace::record_violation(job, &self.attempt)
+                .context("worktree changed during read-only job, could not save diagnostic diff")?;
+            bail!("worktree changed during read-only job");
+        }
         workspace::snapshot(job, &self.attempt, false)?;
         self.store.save(job, "checkpoint")?;
         workspace::validate(job)?;
-        let read_only = job.permission == Permission::ReadOnly;
-        ensure!(
-            !read_only || exec::tree_state(&job.worktree).as_ref() == Some(&baseline),
-            "worktree changed during read-only job"
-        );
         if let Some(reason) = failure {
             return Ok(reason);
         }
@@ -897,6 +914,7 @@ impl Run<'_> {
         }
         workspace::unchanged(job, &self.attempt)?;
         if self.settings.shared.config.review.required {
+            job.pending_review_index = Some(workspace::index_digest(job)?);
             return self.review(job);
         }
         Ok((Status::ReadyForReview, "ready for review".into()))
@@ -905,6 +923,7 @@ impl Run<'_> {
     fn review(&mut self, job: &mut Job) -> Result<(Status, String)> {
         job.reason = "review".into();
         self.store.save(job, "reviewing")?;
+        let patch = workspace::review_patch(job, &self.attempt)?;
         let workspace = Workspace::new(job.worktree.clone())?;
         let (mut review, prompt) = agent::plan_job_review(
             self.ctx,
@@ -917,6 +936,7 @@ impl Run<'_> {
                 contributors: &job.contributors,
                 brief: serde_json::to_string(&job.brief)?,
                 answer: &job.answer,
+                patch: &patch,
             },
         )?;
         let reviewer = review.members[0].agent;
@@ -991,6 +1011,7 @@ impl Run<'_> {
             "review did not explicitly pass"
         );
         workspace::unchanged(job, &self.attempt)?;
+        job.pending_review_index = None;
         Ok((Status::ReadyForReview, "ready for review".into()))
     }
 }
@@ -1008,6 +1029,7 @@ pub(super) fn resume(
     let dir = store.dir(&job);
     let _owner = store::writer(&dir).map_err(expected)?;
     let mut job = store.load(id).map_err(expected)?;
+    job.ensure_cleaned_up()?;
     if !matches!(
         job.status,
         Status::Auth | Status::Limited | Status::Failed | Status::Interrupted | Status::Cancelled
@@ -1018,6 +1040,7 @@ pub(super) fn resume(
         job.brief.swa = link.ready(store)?.swa;
     }
     let _checkout = lock(&store.root, &job.worktree)?;
+    store.check_checkout(&job.worktree).map_err(expected)?;
     workspace::validate(&job).map_err(expected)?;
     workspace::check_local(&job).map_err(expected)?;
     let repo = Repo::at(&job.worktree).map_err(expected)?;
@@ -1033,45 +1056,72 @@ pub(super) fn resume(
                 "--adopt-changes needs a stopped writing checkpoint",
             ));
         }
+        job.pending_review_index = None;
         workspace::snapshot(&mut job, &previous, true)?;
         store.save(&mut job, "adopted")?;
     } else if job.result_tree.is_some() {
         workspace::unchanged(&job, &previous).map_err(expected)?;
+    } else if job.permission == Permission::ReadOnly {
+        workspace::require_clean(&job).map_err(expected)?;
     } else {
         // A hard crash may leave edits before the first checkpoint. Save them
         // against the abandoned attempt before permitting another launch.
         workspace::snapshot(&mut job, &previous, false)?;
         store.save(&mut job, "recovered")?;
     }
-    let (agent, model, preflight) = route_job(
-        ctx,
-        env,
-        &job.brief,
-        job.permission,
-        &settings,
-        Some(agent.unwrap_or(job.agent)),
-        None,
-    )?;
-    let previous = job.report();
+    // A saved phase is reusable only with the same verified tree and checks.
+    // Explicitly adopted edits and changes to the verification profile require a new run.
+    let policy = &settings.shared.config;
+    let commands = job
+        .brief
+        .verification
+        .as_ref()
+        .map(|name| policy.verify[name].commands.as_slice())
+        .unwrap_or_default();
+    let resume_review = job.pending_review_index.is_some()
+        && policy.review.required
+        && job.result_tree.is_some()
+        && job.scope_drift.is_empty()
+        && job.checks.iter().all(|check| check.exit_code == 0)
+        && job.checks.iter().map(|check| &check.command).eq(commands);
+    let report = job.report();
     let handoff = super::context::handoff(&job);
+    let next = dir.join(format!("attempt-{}", job.attempt + 1));
+    let preflight = if resume_review {
+        let patch = workspace::review_patch(&job, &previous).map_err(expected)?;
+        store::private_dir(&next)?;
+        fs::write(next.join("changes.patch"), patch)?;
+        None
+    } else {
+        let (writer, model, preflight) = route_job(
+            ctx,
+            env,
+            &job.brief,
+            job.permission,
+            &settings,
+            Some(agent.unwrap_or(job.agent)),
+            None,
+        )?;
+        store::private_dir(&next)?;
+        job.pending_review_index = None;
+        job.agent = writer;
+        job.model = model;
+        job.checks.clear();
+        job.changed_paths.clear();
+        job.scope_drift.clear();
+        job.answer.clear();
+        job.result_tree = None;
+        job.patch_sha256 = None;
+        job.patch_file = None;
+        preflight
+    };
+    fs::write(next.join("previous.md"), report)?;
     job.no_context |= no_context;
     job.attempt += 1;
-    let attempt = dir.join(format!("attempt-{}", job.attempt));
-    store::private_dir(&attempt)?;
-    fs::write(attempt.join("previous.md"), previous)?;
     job.policy_sha = sha;
-    job.agent = agent;
-    job.model = model;
     job.status = Status::Running;
     job.duration_ms = 0;
-    job.checks.clear();
-    job.changed_paths.clear();
-    job.scope_drift.clear();
     job.review = None;
-    job.answer.clear();
-    job.result_tree = None;
-    job.patch_sha256 = None;
-    job.patch_file = None;
     launch(
         ctx,
         env,

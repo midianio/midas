@@ -288,6 +288,165 @@ fn failed_verification_and_missing_review_approval_block_readiness() {
     }
 }
 
+fn read_only_job(s: &Sandbox, code: i32) -> Value {
+    result(
+        s,
+        &[
+            "start",
+            "SWA-10",
+            "--goal",
+            "inspect",
+            "--permission",
+            "read-only",
+            "-a",
+            "claude",
+        ],
+        code,
+    )
+}
+
+#[test]
+fn read_only_violation_is_diagnostic_and_resume_requires_a_clean_index_and_tree() {
+    let s = fixture("");
+    s.fake(
+        "claude",
+        "echo staged >old; git add old; echo violation >old; echo done",
+    );
+    let job = read_only_job(&s, 2);
+    assert_eq!(job["status"], "failed");
+    assert!(job["reason"].as_str().unwrap().contains("read-only job"));
+    assert!(job["result_tree"].is_null() && job["patch_sha256"].is_null());
+    let attempt = dir(&s, &job).join("attempt-1");
+    assert!(fs::read_to_string(attempt.join("violation.patch"))
+        .unwrap()
+        .contains("+violation"));
+    assert!(fs::read_to_string(attempt.join("violation-index.patch"))
+        .unwrap()
+        .contains("+staged"));
+    let id = job["id"].as_str().unwrap();
+    s.fake("claude", "echo inspected");
+    cmd(&s).args(["resume", id]).assert().code(2);
+    git(
+        &s.project,
+        &["restore", "--source=HEAD", "--worktree", "old"],
+        None,
+    );
+    cmd(&s).args(["resume", id]).assert().code(2);
+    assert_eq!(s.log().lines().count(), 1);
+    git(&s.project, &["restore", "--staged", "old"], None);
+    let resumed = result(&s, &["resume", id], 0);
+    assert_eq!(resumed["answer"].as_str().unwrap().trim(), "inspected");
+    assert_eq!(resumed["status"], "ready-for-review");
+    assert!(attempt.join("violation.patch").is_file());
+}
+
+#[test]
+fn empty_or_undecodable_read_only_answers_fail_before_verification() {
+    for script in ["exit 0", "echo '{bad json'", r#"echo '{"result":"  "}'"#] {
+        let s = fixture("[agents.verify.default]\ncommands=['touch $HOME/verified']");
+        s.fake("claude", script);
+        let job = read_only_job(&s, 2);
+        assert_eq!(job["status"], "failed");
+        assert!(job["reason"].as_str().unwrap().contains("empty answer"));
+        assert!(!s.home.join("verified").exists());
+    }
+}
+
+#[test]
+fn review_refuses_patch_tampered_with_by_verification() {
+    let s = fixture(
+        r#"[agents.verify.default]
+commands=['echo forged > "$HOME/state/midas/jobs/$MIDAS_JOB_ID/attempt-$MIDAS_JOB_ATTEMPT/changes.patch"']
+[agents.review]
+required=true"#,
+    );
+    let job = start(&s, 2);
+    assert_eq!(job["status"], "failed");
+    assert!(job["reason"].as_str().unwrap().contains("digest mismatch"));
+    cmd(&s)
+        .args(["resume", job["id"].as_str().unwrap()])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("digest mismatch"));
+    assert!(!s.home.join("review").exists());
+    assert_eq!(s.log().lines().count(), 1);
+}
+
+#[test]
+fn review_authenticates_raw_non_utf8_patch_before_lossy_decoding() {
+    let s = fixture(&format!("{VERIFY}\n[agents.review]\nrequired=true"));
+    s.fake(
+        "claude",
+        r"mkdir src; printf 'caf\351\n' >src/result; echo done",
+    );
+    let job = start(&s, 0);
+    assert_eq!(job["status"], "ready-for-review");
+    let patch = fs::read(dir(&s, &job).join("attempt-1/changes.patch")).unwrap();
+    assert!(patch.contains(&0xe9));
+    assert!(fs::read_to_string(s.home.join("review"))
+        .unwrap()
+        .contains("+caf�"));
+}
+
+#[test]
+fn limited_reviewer_resumes_without_reinvoking_writer_or_verification() {
+    let s = fixture("[agents.verify.default]\ncommands=['echo check >>$HOME/verified']\n[agents.review]\nrequired=true");
+    s.usage_file("codex", 0.81);
+    let job = start(&s, 2);
+    assert_eq!(job["status"], "limited");
+    assert!(job["pending_review_index"].is_string());
+    assert_eq!(job["checks"][0]["exit_code"], 0);
+    let id = job["id"].as_str().unwrap();
+    let wt = checkout(&job);
+    git(&wt, &["add", "src/result"], None);
+    cmd(&s)
+        .args(["resume", id])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("index changed"));
+    git(&wt, &["restore", "--staged", "src/result"], None);
+    let patch = dir(&s, &job).join("attempt-1/changes.patch");
+    let bytes = fs::read(&patch).unwrap();
+    let mut tampered = bytes.clone();
+    tampered[0] ^= 1;
+    fs::write(&patch, tampered).unwrap();
+    cmd(&s)
+        .args(["resume", id])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("digest mismatch"));
+    fs::write(&patch, &bytes).unwrap();
+    s.usage_file("claude", 1.0);
+    s.usage_file("codex", 0.10);
+    let next = result(&s, &["resume", id], 0);
+    assert_eq!(next["status"], "ready-for-review");
+    assert_eq!(next["attempt"], 2);
+    assert!(next["pending_review_index"].is_null());
+    for field in [
+        "answer",
+        "agent",
+        "contributors",
+        "checks",
+        "result_tree",
+        "patch_sha256",
+        "changed_paths",
+    ] {
+        assert_eq!(next[field], job[field], "{field}");
+    }
+    assert_eq!(next["usage"].as_array().unwrap().len(), 2);
+    assert_eq!(next["usage"][1]["role"], "review");
+    assert_eq!(
+        fs::read(dir(&s, &job).join("attempt-2/changes.patch")).unwrap(),
+        bytes
+    );
+    assert_eq!(
+        fs::read_to_string(s.home.join("verified")).unwrap(),
+        "check\n"
+    );
+    assert_eq!(s.log().matches("claude -p").count(), 1);
+    assert_eq!(s.log().matches("codex exec").count(), 1);
+}
+
 #[test]
 fn file_brief_and_named_verification_use_read_only_flags_in_primary() {
     let s = fixture(VERIFY);
@@ -932,7 +1091,7 @@ fn scoped_failures_do_not_replay_and_foreign_labels_never_stop() {
     let s = fixture(VERIFY);
     fake_systemd(&s);
     write(&s.home, "foreign", "");
-    let v = start(&s, 0);
+    let v = start(&s, 2);
     assert!(v["warnings"][0].as_str().unwrap().contains("unowned"));
     assert!(!fs::read_to_string(s.home.join("ctl"))
         .unwrap()
@@ -1075,6 +1234,12 @@ fn cancel_during_verification_or_review_stops_only_owned_scopes() {
             let ctl = fs::read_to_string(s.home.join("ctl")).unwrap();
             assert_eq!(ctl.matches("--user stop ").count(), 2);
             assert!(!ctl.contains("stop midas.slice"));
+            if review {
+                s.fake("codex", "cat >/dev/null; echo 'MIDAS_REVIEW: PASS'");
+                let next = result(&s, &["resume", v["id"].as_str().unwrap()], 0);
+                assert_eq!(next["checks"], v["checks"]);
+                assert_eq!(s.log().matches("claude -p").count(), 1);
+            }
         });
     }
 }
@@ -1355,7 +1520,7 @@ sleep 2"#
                     0,
                 );
                 let deferred = result(&s, &["queue", "run-due"], 0);
-                assert!(!deferred["reason"].as_str().unwrap().contains("active"));
+                assert!(deferred["reason"].as_str().unwrap().contains("active"));
             } else {
                 s.usage_file("claude", 0.80);
                 let budget = json(
@@ -1376,13 +1541,18 @@ sleep 2"#
             let manifest: Value =
                 serde_json::from_slice(&fs::read(jobdir.join("manifest.json")).unwrap()).unwrap();
             assert_eq!(manifest["status"], "interrupted");
-            assert!(task::task(&s, &["show", "1"])["job_id"].is_null());
+            assert_eq!(
+                task::task(&s, &["show", "1"])["job_id"].is_string(),
+                fail_stop
+            );
         }
         let jobs = result(&s, &["status"], 0);
         let v = &jobs[0];
         assert_eq!(v["status"], "interrupted", "{out:?}");
         assert_eq!(v["task"]["generation"], 1);
-        assert_eq!(task::task(&s, &["ready"])[0]["id"], 1);
+        if !fail_stop {
+            assert_eq!(task::task(&s, &["ready"])[0]["id"], 1);
+        }
         assert_eq!(v["result_tree"].is_null(), signal == "KILL");
         let first_unit = v["units"][0]["name"].as_str().unwrap();
         assert!(fs::read_to_string(s.home.join("ctl"))
@@ -1394,6 +1564,35 @@ sleep 2"#
                 .as_str()
                 .unwrap()
                 .contains("could not stop"));
+            assert_eq!(v["cleanup_pending"][0], first_unit);
+            let id = v["id"].as_str().unwrap();
+            state_sql(&s, "UPDATE tasks SET expires_at=0");
+            assert_eq!(task::task(&s, &["ready"]), serde_json::json!([]));
+            assert_eq!(task::task(&s, &["show", "1"])["job_id"], id);
+            for args in [
+                vec!["resume", id],
+                vec!["start", "--task", "1", "-a", "claude"],
+            ] {
+                cmd(&s)
+                    .args(args)
+                    .assert()
+                    .code(2)
+                    .stderr(predicate::str::contains(first_unit));
+            }
+            for args in [
+                vec!["claim", "1", "--owner", "other"],
+                vec!["release", "1", "--owner", id, "--generation", "1"],
+                vec!["remove", "1"],
+            ] {
+                s.midas()
+                    .env("XDG_STATE_HOME", s.home.join("state"))
+                    .arg("task")
+                    .args(args)
+                    .assert()
+                    .code(2)
+                    .stderr(predicate::str::contains(first_unit));
+            }
+            assert_eq!(s.log().lines().count(), 1);
             fs::remove_file(s.home.join("fail-stop")).unwrap();
         }
         s.fake(
@@ -1615,14 +1814,40 @@ processes=[{{name="fake",port={},cmd="touch $HOME/ready; sleep 6"}}]"#,
 #[test]
 fn scope_stop_errors_are_events_and_oom_is_diagnosed() {
     for oom in [false, true] {
-        let s = fixture(VERIFY);
+        let s = fixture("[agents.verify.default]\nheavy=true\ncommands=['true']");
         fake_systemd(&s);
         write(&s.home, "fail-stop", "");
         if oom {
             write(&s.home, "oom", "");
             s.fake("claude", "exit 137");
         }
-        let v = start(&s, if oom { 2 } else { 0 });
+        let v = start(&s, 2);
+        assert_eq!(v["status"], "failed");
+        let scope = v["units"][0]["name"].as_str().unwrap();
+        assert_eq!(v["cleanup_pending"][0], scope);
+        assert!(v["reason"].as_str().unwrap().contains(scope));
+        cmd(&s)
+            .args(["resume", v["id"].as_str().unwrap()])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains(scope));
+        cmd(&s)
+            .args([
+                "start",
+                "SWA-9",
+                "--goal",
+                "another",
+                "--branch",
+                "feat/work",
+                "--allow",
+                "src/",
+                "-a",
+                "claude",
+            ])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains(scope));
+        assert_eq!(s.log().lines().count(), 1);
         assert_eq!(v["reason"].as_str().unwrap().contains("oom_kill"), oom);
         assert!(v["warnings"][0]
             .as_str()
@@ -1631,7 +1856,24 @@ fn scope_stop_errors_are_events_and_oom_is_diagnosed() {
         assert!(fs::read_to_string(dir(&s, &v).join("events.jsonl"))
             .unwrap()
             .contains("cleanup-warning"));
-        assert_eq!(result(&s, &["status", v["id"].as_str().unwrap()], 0), v);
+        let id = v["id"].as_str().unwrap();
+        assert_eq!(result(&s, &["status", id], 0), v);
+        if !oom {
+            // The first scope was collected. The second must retain its original step number.
+            let second = v["units"][1]["name"].as_str().unwrap();
+            fs::remove_file(s.home.join(scope)).unwrap();
+            let partial = result(&s, &["status", id], 0);
+            assert_eq!(partial["cleanup_pending"], serde_json::json!([second]));
+        }
+        fs::remove_file(s.home.join("fail-stop")).unwrap();
+        if oom {
+            fs::remove_file(s.home.join("oom")).unwrap();
+        }
+        s.fake("claude", "mkdir -p src; echo fixed >src/result");
+        let next = result(&s, &["resume", id], 0);
+        assert_eq!(next["attempt"], 2);
+        assert!(next["cleanup_pending"].is_null());
+        assert!(!s.home.join(scope).exists());
     }
 }
 
@@ -2070,7 +2312,7 @@ fn queue_respects_live_foreground_work_across_branches() {
         &["queue", "add", "SWA-2", "--goal", "opinion", "-a", "codex"],
         0,
     );
-    s.fake("claude",r#"touch "$HOME/active"; for i in $(seq 1 150); do test -e "$HOME/release" && exit 0; sleep 0.05; done; exit 1"#);
+    s.fake("claude",r#"touch "$HOME/active"; for i in $(seq 1 150); do test -e "$HOME/release" && { echo inspected; exit 0; }; sleep 0.05; done; exit 1"#);
     std::thread::scope(|scope| {
         let fg = scope.spawn(|| {
             result(

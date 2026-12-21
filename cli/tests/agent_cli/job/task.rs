@@ -398,7 +398,7 @@ fn waiting_job() -> Sandbox {
     s.fake(
         "codex",
         r#"touch "$HOME/started"
-for i in $(seq 1 300); do test -e "$HOME/finish" && exit 0; sleep 0.05; done; exit 1"#,
+for i in $(seq 1 300); do test -e "$HOME/finish" && { echo inspected; exit 0; }; sleep 0.05; done; exit 1"#,
     );
     s
 }

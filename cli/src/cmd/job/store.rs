@@ -251,13 +251,15 @@ impl Store {
     pub fn active(&mut self) -> Result<bool> {
         let ids: Vec<String> = self.rt.block_on(
             sqlx::query_scalar(
-                "SELECT id FROM jobs WHERE json_extract(document,'$.status')='running'",
+                "SELECT id FROM jobs WHERE document->>'$.status'='running'
+                 OR json_array_length(document,'$.cleanup_pending')>0",
             )
             .fetch_all(&mut self.db),
         )?;
         let mut active = false;
         for id in ids {
-            active |= self.inspect(&id)?.status == Status::Running;
+            let job = self.inspect(&id)?;
+            active |= job.status == Status::Running || !job.cleanup_pending.is_empty();
         }
         Ok(active)
     }
@@ -297,7 +299,9 @@ impl Store {
         lock.lock()?;
         if restore {
             let busy: bool = self.rt.block_on(sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM jobs WHERE json_extract(document,'$.status')='running' AND json_extract(document,'$.slice_active') AND json_extract(document,'$.limits.slice_memory_max')=?)"
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE (document->>'$.status'='running'
+                    OR json_array_length(document,'$.cleanup_pending')>0)
+                    AND json_extract(document,'$.slice_active') AND json_extract(document,'$.limits.slice_memory_max')=?)"
             ).bind(i64::try_from(bytes)?).fetch_one(&mut self.db))?;
             if busy {
                 return Ok(());
@@ -306,18 +310,63 @@ impl Store {
         crate::agent::resources::cap_slice(bytes, restore)
     }
 
+    /// Called with the checkout lock held. A dead supervisor released its
+    /// file lock, but its managed scopes can still be writing to this path.
+    pub fn check_checkout(&mut self, path: &Path) -> Result<()> {
+        let ids: Vec<String> = self.rt.block_on(
+            sqlx::query_scalar(
+                "SELECT id FROM jobs WHERE document->>'$.worktree'=? AND
+                 (document->>'$.status'='running' OR json_array_length(document,'$.cleanup_pending')>0)",
+            )
+            .bind(path.to_str().context("expected UTF-8 checkout path")?)
+            .fetch_all(&mut self.db),
+        )?;
+        for id in ids {
+            let job = self.inspect(&id)?;
+            job.ensure_cleaned_up()?;
+            ensure!(
+                job.status != Status::Running,
+                "another job owns this checkout"
+            );
+        }
+        Ok(())
+    }
+
     pub fn stop_units(&mut self, job: &mut Job) -> bool {
         let mut oom = false;
-        for (i, unit) in job.units.iter().enumerate() {
-            if let Err(e) = unit.stop(&job.id, job.attempt, i, &mut oom) {
-                job.warnings.push(format!("scope cleanup: {e:#}"));
-            }
+        if job.cleanup_pending.is_empty() {
+            job.cleanup_pending = job.units.iter().map(|unit| unit.name.clone()).collect();
         }
+        job.cleanup_pending.retain(|name| {
+            let stopped = job
+                .units
+                .iter()
+                .enumerate()
+                .find(|(_, unit)| unit.name == *name)
+                .context("missing stored scope identity")
+                .and_then(|(i, unit)| unit.stop(&job.id, job.attempt, i, &mut oom));
+            if let Err(e) = stopped {
+                let warning = format!("scope cleanup: {name}: {e:#}");
+                if !job.warnings.contains(&warning) {
+                    job.warnings.push(warning);
+                }
+                return true;
+            }
+            false
+        });
         oom
     }
 
     pub fn finish(&mut self, job: &mut Job, kind: &str) -> Result<()> {
-        let restore = std::mem::take(&mut job.slice_active);
+        if let Err(error) = job.ensure_cleaned_up() {
+            if job.status == Status::ReadyForReview {
+                job.status = Status::Failed;
+                job.reason = error.to_string();
+            } else {
+                job.reason.push_str(&format!(" ({error})"));
+            }
+        }
+        let restore = job.cleanup_pending.is_empty() && std::mem::take(&mut job.slice_active);
         self.save(job, kind)?;
         if let Some(limits) = job.limits.filter(|_| restore) {
             if let Err(e) = self.cap_slice(limits.slice_memory_max, true) {
@@ -381,6 +430,22 @@ impl Store {
                     job.reason.push_str(" (oom_kill)");
                 }
                 self.finish(&mut job, "interrupted")?;
+            } else if !job.cleanup_pending.is_empty() {
+                let pending = job.cleanup_pending.clone();
+                let warnings = job.warnings.len();
+                self.stop_units(&mut job);
+                if job.cleanup_pending.is_empty() {
+                    job.reason = "scope cleanup completed after stopped attempt".into();
+                    self.finish(&mut job, "cleaned-up")?;
+                } else if job.cleanup_pending != pending || job.warnings.len() != warnings {
+                    job.reason = format!(
+                        "scope cleanup pending for {}",
+                        job.cleanup_pending.join(", ")
+                    );
+                    self.save(&mut job, "cleanup-warning")?;
+                } else {
+                    self.export(&job)?;
+                }
             } else {
                 self.export(&job)?;
             }

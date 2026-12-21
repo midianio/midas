@@ -4022,6 +4022,118 @@ mod agent_cli {
     const CODEX_OK: &str = "cat > /dev/null\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then printf 'FAKE ANSWER' > \"$2\"; fi\n  shift\ndone\necho transcript";
 
     #[test]
+    fn explicit_root_controls_policy_outcomes_adapter_execution_and_change_detection() {
+        let a = Sandbox::new();
+        let b = Sandbox::new();
+        for (repo, permission) in [(&a, "workspace-write"), (&b, "read-only")] {
+            init_git(&repo.project);
+            git(&repo.project, &["branch", "-M", "main"], None);
+            write(&repo.project, "midas.toml", &format!("[flow]\ntrunk='main'\n[agents.permissions]\ndefault='{permission}'\nmax='{permission}'\n"));
+            git(&repo.project, &["add", "midas.toml"], None);
+            git(&repo.project, &["commit", "-qm", "policy"], None);
+        }
+        b.local(&["codex"], &[]);
+        b.fake("codex", "cat >/dev/null; touch evidence; pwd");
+        let invoke = |cmd: &str| {
+            b.midas()
+                .current_dir(&a.project)
+                .args(["--json", "agent", cmd, "-p", "inspect", "-a", "codex"])
+                .output()
+                .unwrap()
+        };
+        let explain = json(&invoke("explain"));
+        let root = b.project.canonicalize().unwrap();
+        assert_eq!(explain["permission"], "read-only");
+        assert_eq!(explain["outcome_project"], root.to_str().unwrap());
+        assert!(explain["command"]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == root.to_str().unwrap()));
+        let run = invoke("run");
+        assert_eq!(run.status.code(), Some(2));
+        assert_eq!(json(&run)["read_only_violation"], true);
+        assert!(b.project.join("evidence").exists());
+        assert!(!a.project.join("evidence").exists());
+    }
+
+    #[test]
+    fn losing_git_after_a_successful_agent_exit_fails_closed() {
+        for permission in ["read-only", "workspace-write"] {
+            let s = Sandbox::new();
+            init_git(&s.project);
+            s.local(&["claude"], &[]);
+            s.fake("claude", "cat >/dev/null; mv .git saved-git; echo done");
+            let out = s
+                .midas()
+                .args([
+                    "agent",
+                    "run",
+                    "--json",
+                    "-p",
+                    "inspect",
+                    "--permission",
+                    permission,
+                    "-a",
+                    "claude",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+            let report = json(&out);
+            assert_eq!(report["attempts"][0]["exit_code"], 0);
+            assert_eq!(report["attempts"][0]["result"], "failed");
+            assert_eq!(report["read_only_violation"], permission == "read-only");
+        }
+    }
+
+    #[test]
+    fn forced_agent_cannot_be_excluded_and_keeps_its_model() {
+        let s = Sandbox::new();
+        s.fake("codex", CODEX_OK);
+        s.local(&["codex"], &[]);
+        for cmd in ["run", "explain"] {
+            let args = [
+                "agent",
+                cmd,
+                "--json",
+                "-p",
+                "hello",
+                "--agent",
+                "codex",
+                "--model",
+                "custom-model",
+            ];
+            s.midas()
+                .args([
+                    "agent",
+                    cmd,
+                    "-p",
+                    "hello",
+                    "--agent",
+                    "codex",
+                    "--exclude",
+                    "codex",
+                ])
+                .assert()
+                .code(2);
+            s.midas()
+                .args(args)
+                .args(["--exclude", "claude,codex"])
+                .assert()
+                .code(2)
+                .stderr(predicate::str::contains(
+                    "--agent codex conflicts with --exclude codex",
+                ));
+            let out = s.midas().args(args).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(json(&out)["model"], "custom-model");
+        }
+        assert_eq!(s.log().lines().count(), 1);
+        assert!(s.log().contains("-m custom-model"));
+    }
+
+    #[test]
     fn config_check_reports_what_is_in_effect() {
         let s = Sandbox::new();
         s.fake("codex", "exit 0");

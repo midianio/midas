@@ -152,7 +152,7 @@ fn run(
 ) -> CliResult {
     let env = Env::from_process();
     exec::nested_guard(&env, args.allow_nested).map_err(CliError::expected)?;
-    let workspace = Workspace::new(crate::manifest::resolve_root(&ctx.global)?.canonicalize()?)?;
+    let workspace = super::execution_workspace(ctx)?;
     let settings = Settings::load(&workspace.root, &env).map_err(config_error)?;
     let input = input(&workspace, &settings)?;
     let mut report = plan(ctx, &args, &env, &workspace, &settings, &input, None)?;
@@ -388,6 +388,7 @@ pub(in crate::cmd) struct JobReview<'a> {
     pub contributors: &'a [AgentId],
     pub brief: String,
     pub answer: &'a str,
+    pub patch: &'a [u8],
 }
 
 pub(in crate::cmd) fn plan_job_review(
@@ -396,12 +397,7 @@ pub(in crate::cmd) fn plan_job_review(
     env: &Env,
     job: JobReview<'_>,
 ) -> anyhow::Result<(Report, String)> {
-    let patch = job.dir.join("changes.patch");
-    anyhow::ensure!(
-        patch.metadata()?.len() <= crate::agent::council::MAX_DIFF_BYTES as u64,
-        "review diff exceeds 1 MiB"
-    );
-    let diff = std::fs::read_to_string(patch)?;
+    let diff = String::from_utf8_lossy(job.patch);
     let prompt = format!("Independent code review of this job result against its brief. Check correctness, conventions, scope, tests and compatibility. Cite defects with evidence. End with the exact line MIDAS_REVIEW: PASS only if no blocking issues remain, otherwise MIDAS_REVIEW: FAIL.\n--- Brief ---\n{}\n--- Result ---\n{}\n--- Diff ---\n{diff}",
         job.brief,job.answer);
     let review = Review {

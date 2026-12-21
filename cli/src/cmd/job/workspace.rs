@@ -9,6 +9,7 @@ use anyhow::{bail, ensure, Context, Result};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -394,9 +395,87 @@ pub(super) fn tree(job: &Job, dir: &Path) -> Result<String> {
     Ok(result)
 }
 
+fn write_patch(job: &Job, dir: &Path, result: &str, patch: &Path) -> Result<()> {
+    let status = snapshot_cmd(job, dir)?
+        .args([
+            "diff",
+            "--binary",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-renames",
+            &job.base_sha,
+            result,
+            "--",
+        ])
+        .stdout(Stdio::from(File::create(patch)?))
+        .status()?;
+    ensure!(status.success(), "could not write job patch");
+    Ok(())
+}
+
+pub(super) fn require_clean(job: &Job) -> Result<()> {
+    ensure!(
+        git_bytes(
+            git_cmd(&job.worktree),
+            &["status", "--porcelain", "-z", "--untracked-files=all"]
+        )?
+        .is_empty(),
+        "restore the original clean worktree and index before resuming a read-only job"
+    );
+    Ok(())
+}
+
+/// Keep evidence separate from the patch and tree used to authorize resume.
+pub(super) fn record_violation(job: &Job, dir: &Path) -> Result<()> {
+    let result = tree(job, dir)?;
+    write_patch(job, dir, &result, &dir.join("violation.patch"))?;
+    let staged = git_bytes(
+        git_cmd(&job.worktree),
+        &[
+            "diff",
+            "--cached",
+            "--binary",
+            "--no-ext-diff",
+            "--no-textconv",
+            &job.base_sha,
+            "--",
+        ],
+    )?;
+    if !staged.is_empty() {
+        fs::write(dir.join("violation-index.patch"), staged)?;
+    }
+    Ok(())
+}
+
+/// Bound the read, authenticate the original bytes, and pass those same bytes
+/// to the reviewer. Never reopen the file between verification and decoding.
+pub(super) fn review_patch(job: &Job, dir: &Path) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(dir.join("changes.patch"))?
+        .take(crate::agent::council::MAX_DIFF_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= crate::agent::council::MAX_DIFF_BYTES,
+        "review diff exceeds 1 MiB"
+    );
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    ensure!(
+        job.patch_sha256.as_ref() == Some(&digest),
+        "changes.patch digest mismatch"
+    );
+    Ok(bytes)
+}
+
 pub(super) fn snapshot(job: &mut Job, dir: &Path, adopted: bool) -> Result<()> {
     let result = tree(job, dir)?;
     let root = &job.worktree;
+    if job.permission == Permission::ReadOnly {
+        ensure!(
+            result == git(root, &["rev-parse", &format!("{}^{{tree}}", job.base_sha)])?,
+            "worktree changed during read-only snapshot"
+        );
+    }
     let names = git_output(
         snapshot_cmd(job, dir)?,
         &[
@@ -415,21 +494,7 @@ pub(super) fn snapshot(job: &mut Job, dir: &Path, adopted: bool) -> Result<()> {
         "changes.patch".to_owned()
     };
     let patch = dir.join(&filename);
-    let status = snapshot_cmd(job, dir)?
-        .args([
-            "diff",
-            "--binary",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--no-renames",
-            &job.base_sha,
-            &result,
-            "--",
-        ])
-        .stdout(Stdio::from(File::create(&patch)?))
-        .status()?;
-    ensure!(status.success(), "could not write job patch");
+    write_patch(job, dir, &result, &patch)?;
     fs::copy(&patch, dir.parent().unwrap().join("changes.patch"))?;
     let mut hash = Sha256::new();
     std::io::copy(&mut File::open(&patch)?, &mut hash)?;
@@ -466,8 +531,22 @@ pub(super) fn snapshot(job: &mut Job, dir: &Path, adopted: bool) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn index_digest(job: &Job) -> Result<String> {
+    let index = git_bytes(git_cmd(&job.worktree), &["ls-files", "--stage", "-z"])?;
+    Ok(format!("{:x}", Sha256::digest(index)))
+}
+
 pub(super) fn unchanged(job: &Job, dir: &Path) -> Result<()> {
     validate(job)?;
+    if let Some(index) = &job.pending_review_index {
+        ensure!(
+            *index == index_digest(job)?,
+            "index changed since verification"
+        );
+    }
+    if job.permission == Permission::ReadOnly {
+        require_clean(job)?;
+    }
     if Some(tree(job, dir)?) != job.result_tree {
         bail!("worktree changed since the checkpoint");
     }

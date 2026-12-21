@@ -7,6 +7,7 @@ pub(super) use council::{plan_job_review, JobReview};
 use crate::agent::adapter::{self, RunSpec};
 use crate::agent::classify::classify;
 use crate::agent::config::{self, Env, Settings, LOCAL_NAME};
+use crate::agent::council::Workspace;
 use crate::agent::exec::{self, Attempt, Plan, ProcessRunner};
 use crate::agent::quota::{self, human_duration, Scope, Usage};
 use crate::agent::route::{self, Candidate, Decision, Request};
@@ -182,17 +183,27 @@ pub(super) fn candidates(settings: &Settings, now: i64) -> BTreeMap<AgentId, Can
 struct Routed {
     settings: Settings,
     env: Env,
-    cwd: PathBuf,
+    workspace: Workspace,
     prompt: String,
     permission: Permission,
     decision: Decision,
     outcome_project: Option<PathBuf>,
 }
 
+fn execution_workspace(ctx: &Ctx) -> Result<Workspace, CliError> {
+    let root = crate::manifest::resolve_root(&ctx.global)?.canonicalize()?;
+    Ok(Workspace::new(root)?)
+}
+
 fn route_prompt(ctx: &Ctx, args: &RouteArgs, allow_nested: bool) -> Result<Routed, CliError> {
-    let root = crate::manifest::resolve_root(&ctx.global)?;
+    if let Some(agent) = args.agent.filter(|id| args.exclude.contains(id)) {
+        return Err(CliError::expected(format!(
+            "usage: --agent {agent} conflicts with --exclude {agent}"
+        )));
+    }
+    let workspace = execution_workspace(ctx)?;
     let env = Env::from_process();
-    let settings = Settings::load(&root, &env).map_err(config_error)?;
+    let settings = Settings::load(&workspace.root, &env).map_err(config_error)?;
     let policy = &settings.shared.config;
 
     let mut context = String::new();
@@ -237,7 +248,7 @@ fn route_prompt(ctx: &Ctx, args: &RouteArgs, allow_nested: bool) -> Result<Route
     let candidates = candidates(&settings, now);
     let classification = classify(prompt, &context);
     let (outcome_project, outcomes) =
-        crate::cmd::job::stats::prompt_learning(ctx, &env, classification.task);
+        crate::cmd::job::stats::prompt_learning(ctx, &env, &workspace.root, classification.task);
     let decision = route::route(
         &candidates,
         &Request {
@@ -256,7 +267,7 @@ fn route_prompt(ctx: &Ctx, args: &RouteArgs, allow_nested: bool) -> Result<Route
     .map_err(CliError::expected)?;
 
     Ok(Routed {
-        cwd: std::env::current_dir()?,
+        workspace,
         settings,
         env,
         prompt: full_prompt,
@@ -318,9 +329,9 @@ fn explain(ctx: &Ctx, args: RouteArgs) -> CliResult {
         model: attempt.model.as_deref(),
         effort: attempt.effort.as_deref(),
         prompt: "<prompt>",
-        cwd: &r.cwd,
+        cwd: &r.workspace.root,
         scratch: Path::new("<scratch>"),
-        in_git: exec::tree_state(&r.cwd).is_some(),
+        in_git: r.workspace.in_git,
     })?;
     let prompt_via = if inv.stdin.is_some() { "stdin" } else { "argv" };
 
@@ -453,21 +464,21 @@ fn run_agent(ctx: &Ctx, args: RunArgs) -> CliResult {
         interrupted,
         echo: Some(ctx.out),
     };
-    let cwd = r.cwd.clone();
+    let cwd = &r.workspace.root;
     let report = exec::run_with_fallback(
         &Plan {
             attempts: &attempts,
             permission: r.permission,
             prompt: &r.prompt,
-            cwd: &cwd,
-            in_git: exec::tree_state(&cwd).is_some(),
+            cwd,
+            in_git: r.workspace.in_git,
             fallback,
             timeout,
             scratch: &scratch,
             env: &r.env,
         },
         &mut runner,
-        &mut || exec::tree_state(&cwd),
+        &mut || exec::tree_state(cwd),
         &mut |line| ctx.out.warn(format!("falling back — {line}")),
     );
     let _ = std::fs::remove_dir_all(&scratch);
@@ -478,11 +489,16 @@ fn run_agent(ctx: &Ctx, args: RunArgs) -> CliResult {
 
     if report.read_only_violation {
         return Err(CliError::expected(format!(
-            "{} ran read-only but the working tree changed — inspect `git status` before trusting this run",
+            "{} ran read-only but the working tree changed or could not be verified — inspect `git status` before trusting this run",
             report.agent
         )));
     }
-    if report.exit_code != 0 {
+    // A provider can exit successfully even when the supervisor lost Git.
+    if report.exit_code == 0 {
+        if let Some(failure) = report.attempts.last().and_then(|a| a.detail.as_deref()) {
+            return Err(CliError::expected(failure));
+        }
+    } else {
         let why = report
             .attempts
             .last()

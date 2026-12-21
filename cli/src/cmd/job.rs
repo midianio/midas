@@ -142,6 +142,10 @@ struct Job {
     limits: Option<crate::agent::config::Limits>,
     #[serde(default)]
     units: Vec<crate::agent::resources::Unit>,
+    // Names reference the original units, whose labels and step numbers
+    // must survive until ownership has been verified and cleanup succeeds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cleanup_pending: Vec<String>,
     #[serde(default)]
     slice_active: bool,
     #[serde(default)]
@@ -166,11 +170,26 @@ struct Job {
     changed_paths: Vec<String>,
     scope_drift: Vec<String>,
     checks: Vec<Check>,
+    // Present only between successful verification and independent approval.
+    // result_tree covers file contents, but not staged-only changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_review_index: Option<String>,
     review: Option<String>,
     outcome: Option<Outcome>,
 }
 
 impl Job {
+    fn ensure_cleaned_up(&self) -> CliResult {
+        if !self.cleanup_pending.is_empty() {
+            return Err(CliError::expected(format!(
+                "job {} has scope cleanup pending for {}",
+                self.id,
+                self.cleanup_pending.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
     fn line(&self) -> String {
         let status = serde_json::to_value(self.status).unwrap();
         format!(

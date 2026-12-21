@@ -10,8 +10,10 @@ use crate::core::exit::{CliError, CliResult};
 use crate::core::Ctx;
 use crate::manifest::Manifest;
 use crate::registry::Registry;
+use anyhow::Context;
 use serde::Serialize;
 use serde_json::json;
+use std::io::{ErrorKind, Read, Write};
 
 /// Files AGT-0001 requires: the managed block must be present and current.
 pub(crate) const REQUIRED_TARGETS: &[&str] = &["AGENTS.md"];
@@ -64,12 +66,6 @@ pub(crate) fn write_blocks(root: &std::path::Path) -> Result<(String, Vec<String
     Ok((version, changed))
 }
 
-/// Sync manages `.gitignore` only where there is something to ignore *from*: a git work tree (a
-/// `.git` dir, or the `.git` file of a linked worktree) or an existing `.gitignore`.
-fn manages_gitignore(root: &std::path::Path) -> bool {
-    root.join(".git").exists() || root.join(GITIGNORE).is_file()
-}
-
 /// `.gitignore` text with every missing managed entry appended; `None` when all are present.
 fn next_gitignore(existing: Option<&str>) -> Option<String> {
     let text = existing.unwrap_or("");
@@ -85,10 +81,15 @@ fn next_gitignore(existing: Option<&str>) -> Option<String> {
     if missing.is_empty() {
         return None;
     }
-    let mut next = text.trim_end_matches(['\n', ' ', '\t', '\r']).to_string();
+    let mut next = text.to_owned();
     for (entry, comment) in missing {
         if !next.is_empty() {
-            next.push_str("\n\n");
+            if !next.ends_with('\n') {
+                next.push('\n');
+            }
+            if !next.ends_with("\n\n") {
+                next.push('\n');
+            }
         }
         next.push_str(&format!("# {comment}\n{entry}"));
     }
@@ -96,30 +97,58 @@ fn next_gitignore(existing: Option<&str>) -> Option<String> {
     Some(next)
 }
 
-/// Whether the managed ignores are in place (`Current` where sync does not manage `.gitignore`).
-pub(crate) fn gitignore_status(root: &std::path::Path) -> BlockStatus {
-    let existing = std::fs::read_to_string(root.join(GITIGNORE)).ok();
-    if manages_gitignore(root) && next_gitignore(existing.as_deref()).is_some() {
-        BlockStatus::Missing
-    } else {
-        BlockStatus::Current
+/// None means there is neither a Git checkout nor an existing ignore file.
+/// Otherwise return whether a managed entry was missing before this call.
+fn sync_gitignore(root: &std::path::Path, check_only: bool) -> Result<Option<bool>, CliError> {
+    let path = root.join(GITIGNORE);
+    let mut text = String::new();
+    let permissions = match path.symlink_metadata() {
+        Ok(meta) => {
+            if meta.is_symlink() {
+                return Err(CliError::expected(
+                    "refusing to follow a .gitignore symlink",
+                ));
+            }
+            if !meta.is_file() {
+                return Err(CliError::expected(".gitignore must be a regular file"));
+            }
+            let mut options = std::fs::File::options();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NOFOLLOW);
+            }
+            options
+                .open(&path)
+                .and_then(|mut file| file.read_to_string(&mut text))
+                .with_context(|| format!("read {}", path.display()))?;
+            Some(meta.permissions())
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if !root.join(".git").try_exists()? {
+                return Ok(None);
+            }
+            None
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let Some(next) = next_gitignore(Some(&text)) else {
+        return Ok(Some(false));
+    };
+    if !check_only {
+        let mut tmp = tempfile::NamedTempFile::new_in(root)?;
+        tmp.write_all(next.as_bytes())?;
+        if let Some(permissions) = permissions {
+            tmp.as_file().set_permissions(permissions)?;
+        }
+        tmp.persist(&path).map_err(|e| e.error)?;
     }
+    Ok(Some(true))
 }
 
-/// Append any missing managed ignore to the root `.gitignore`. Returns whether it wrote.
-pub(crate) fn write_gitignore(root: &std::path::Path) -> Result<bool, CliError> {
-    if !manages_gitignore(root) {
-        return Ok(false);
-    }
-    let path = root.join(GITIGNORE);
-    let existing = std::fs::read_to_string(&path).ok();
-    match next_gitignore(existing.as_deref()) {
-        Some(next) => {
-            std::fs::write(&path, next)?;
-            Ok(true)
-        }
-        None => Ok(false),
-    }
+fn write_gitignore(root: &std::path::Path) -> Result<bool, CliError> {
+    Ok(sync_gitignore(root, false)?.unwrap_or(false))
 }
 
 /// Like [`write_blocks`], but stamps agent docs with an explicit version (used by the release
@@ -198,11 +227,11 @@ pub fn run(ctx: &Ctx, check_only: bool) -> CliResult {
         });
     }
 
-    if manages_gitignore(&root) {
-        let status = if check_only {
-            gitignore_status(&root)
+    if let Some(missing) = sync_gitignore(&root, check_only)? {
+        let status = if missing && check_only {
+            BlockStatus::Missing
         } else {
-            if write_gitignore(&root)? {
+            if missing {
                 changed.push(GITIGNORE.to_string());
             }
             BlockStatus::Current
@@ -354,18 +383,62 @@ mod tests {
         // Neither `.git` nor `.gitignore`: sync leaves the directory alone.
         assert!(!write_gitignore(dir.path()).unwrap());
         assert!(!dir.path().join(GITIGNORE).exists());
-        assert!(gitignore_status(dir.path()) == BlockStatus::Current);
+        assert_eq!(sync_gitignore(dir.path(), true).unwrap(), None);
 
         std::fs::create_dir(dir.path().join(".git")).unwrap();
-        assert!(gitignore_status(dir.path()) == BlockStatus::Missing);
+        assert_eq!(sync_gitignore(dir.path(), true).unwrap(), Some(true));
         let (_, changed) = write_blocks(dir.path()).unwrap();
         assert!(changed.contains(&GITIGNORE.to_string()));
         let text = std::fs::read_to_string(dir.path().join(GITIGNORE)).unwrap();
         assert!(text.lines().any(|l| l == "midas.local.toml"));
-        assert!(gitignore_status(dir.path()) == BlockStatus::Current);
+        assert_eq!(sync_gitignore(dir.path(), true).unwrap(), Some(false));
         assert!(
             !write_gitignore(dir.path()).unwrap(),
             "second sync is a no-op"
         );
+    }
+
+    #[test]
+    fn invalid_gitignore_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(GITIGNORE);
+        let bytes = b"pattern\xff\n";
+        std::fs::write(&path, bytes).unwrap();
+        for check in [true, false] {
+            assert!(sync_gitignore(dir.path(), check).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gitignore_symlinks_are_refused_even_when_dangling() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(GITIGNORE);
+        let target = dir.path().join("elsewhere");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(write_gitignore(dir.path()).is_err());
+        assert!(!target.exists());
+        std::fs::write(&target, "private").unwrap();
+        for check in [true, false] {
+            assert!(sync_gitignore(dir.path(), check)
+                .unwrap_err()
+                .to_string()
+                .contains("symlink"));
+            assert!(path.is_symlink());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "private");
+        }
+    }
+
+    #[test]
+    fn gitignore_preserves_user_bytes_including_escaped_spaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(GITIGNORE);
+        for prefix in ["pattern\\ ", "pattern \t\r\n\r\n\r\n", "  \t"] {
+            std::fs::write(&path, prefix).unwrap();
+            assert!(write_gitignore(dir.path()).unwrap());
+            assert!(std::fs::read_to_string(&path).unwrap().starts_with(prefix));
+            assert!(!write_gitignore(dir.path()).unwrap());
+        }
     }
 }

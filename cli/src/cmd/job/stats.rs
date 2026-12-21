@@ -224,12 +224,13 @@ pub fn show(ctx: &Ctx, args: Args) -> CliResult {
 pub(in crate::cmd) fn prompt_learning(
     ctx: &Ctx,
     env: &Env,
+    workspace: &std::path::Path,
     category: Task,
 ) -> (
     Option<std::path::PathBuf>,
     BTreeMap<AgentId, crate::agent::route::Outcomes>,
 ) {
-    match Project::current(ctx, env, None) {
+    match Project::at(ctx, env, workspace, None) {
         Ok(Some(project)) => {
             let data = learning(ctx, env, &project, category);
             (Some(project.path), data)

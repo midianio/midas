@@ -277,7 +277,7 @@ fn directory_state(root: &Path) -> Result<String> {
 pub struct Workspace {
     pub root: PathBuf,
     top: PathBuf,
-    in_git: bool,
+    pub in_git: bool,
 }
 
 impl Workspace {

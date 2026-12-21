@@ -40,7 +40,16 @@ pub(super) struct Project {
 impl Project {
     pub fn current(ctx: &Ctx, env: &Env, root: Option<&Path>) -> Result<Option<Self>, CliError> {
         let cwd = crate::manifest::resolve_root(&ctx.global)?.canonicalize()?;
-        let Ok(repo) = Repo::at(&cwd) else {
+        Self::at(ctx, env, &cwd, root)
+    }
+
+    pub fn at(
+        ctx: &Ctx,
+        env: &Env,
+        cwd: &Path,
+        root: Option<&Path>,
+    ) -> Result<Option<Self>, CliError> {
+        let Ok(repo) = Repo::at(cwd) else {
             return Ok(None);
         };
         let rel = cwd.strip_prefix(&repo.toplevel).map_err(CliError::tool)?;

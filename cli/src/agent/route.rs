@@ -488,7 +488,7 @@ pub fn route(candidates: &BTreeMap<AgentId, Candidate>, req: &Request) -> Result
             .find(|s| s.agent == forced)
             .ok_or_else(|| format!("agent {forced} is not available"))?;
         return match score.blocked {
-            Some(Blocked::UnsupportedPermission) => {
+            Some(Blocked::UnsupportedPermission | Blocked::Excluded) => {
                 Err(format!("--agent {forced}: {}", score.warnings.join("; ")))
             }
             Some(Blocked::NotInstalled) => {
@@ -497,8 +497,7 @@ pub fn route(candidates: &BTreeMap<AgentId, Candidate>, req: &Request) -> Result
             Some(Blocked::Disabled) => Err(format!(
                 "--agent {forced}: it is disabled in midas.local.toml"
             )),
-            // An explicit --agent outranks an exclusion or an exhausted window; the run will say so.
-            _ => Ok(decision(score, true, false, vec![forced])),
+            None | Some(Blocked::Exhausted) => Ok(decision(score, true, false, vec![forced])),
         };
     }
 
@@ -768,6 +767,8 @@ mod tests {
         assert_eq!(d.model.as_deref(), Some("gpt-6.3-astra"));
         // The override belongs to the forced agent only.
         assert_eq!(d.score(AgentId::Claude).unwrap().model, None);
+        req.excluded.insert(AgentId::Codex, "excluded".into());
+        assert!(route(&c, &req).unwrap_err().contains("excluded"));
     }
 
     /// Regression from air: stale data must cost, and must not earn a pacing bonus.

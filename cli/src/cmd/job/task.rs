@@ -263,6 +263,7 @@ async fn execute(
     | Command::BlockOn { id, .. }
     | Command::Unblock { id, .. } = &cmd
     {
+        ensure_scope_cleanup(&mut tx, key, *id).await?;
         let job: Option<String> = sqlx::query_scalar(
             "SELECT job_id FROM tasks WHERE project=? AND id=? AND status='open'
              AND job_id IS NOT NULL",
@@ -376,6 +377,7 @@ async fn execute(
             Some(*id)
         }
         Command::Heartbeat(token) | Command::Release(token) | Command::Close(token) => {
+            ensure_scope_cleanup(&mut tx, key, token.id).await?;
             let change = match cmd {
                 Command::Heartbeat(_) => "expires_at=unixepoch()+lease_seconds",
                 Command::Release(_) => "owner=NULL,expires_at=NULL,lease_seconds=NULL",
@@ -458,12 +460,15 @@ async fn select(
     unlinked: bool,
 ) -> Result<Vec<Task>> {
     let rows = sqlx::query(
-        "SELECT t.*, t.expires_at>unixepoch() AS live,
+        "SELECT t.*, (t.expires_at>unixepoch() OR scoped.id IS NOT NULL) AS live,
             (SELECT json_group_array(blocker ORDER BY blocker) FROM task_edges WHERE task=t.id) AS blockers,
             (SELECT json_group_array(blocker ORDER BY blocker) FROM unresolved WHERE task=t.id) AS remaining
-        FROM tasks t WHERE project=? AND (
-            (? AND status='open' AND (expires_at IS NULL OR expires_at<=unixepoch()))
-            OR id=? OR (? IS NULL AND id IN (SELECT id FROM ready_tasks)))
+        FROM tasks t LEFT JOIN jobs scoped ON scoped.id=t.job_id AND
+            (json_array_length(scoped.document,'$.cleanup_pending')>0 OR
+            (scoped.document->>'$.status'='running' AND json_array_length(scoped.document,'$.units')>0))
+        WHERE t.project=? AND (
+            (? AND status='open' AND (expires_at IS NULL OR expires_at<=unixepoch()) AND scoped.id IS NULL)
+            OR t.id=? OR (? IS NULL AND scoped.id IS NULL AND t.id IN (SELECT id FROM ready_tasks)))
         ORDER BY t.id",
     )
     .bind(key)
@@ -642,7 +647,33 @@ impl Link {
     }
 }
 
+/// An expired lease cannot fence an orphaned systemd scope. Check the
+/// authoritative job in the same transaction as any takeover or release.
+async fn ensure_scope_cleanup(db: &mut SqliteConnection, project: &str, id: i64) -> CliResult {
+    let doc: Option<String> = sqlx::query_scalar(
+        "SELECT j.document FROM tasks t JOIN jobs j ON j.id=t.job_id
+         WHERE t.project=? AND t.id=? AND t.status='open'",
+    )
+    .bind(project)
+    .bind(id)
+    .fetch_optional(db)
+    .await
+    .map_err(CliError::tool)?;
+    if let Some(doc) = doc {
+        let job: super::Job = serde_json::from_str(&doc).map_err(CliError::tool)?;
+        job.ensure_cleaned_up()?;
+        if job.status == super::Status::Running && !job.units.is_empty() {
+            return Err(CliError::expected(format!(
+                "task {id} still has a scoped job {}, check job status before takeover",
+                job.id
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn ready_brief(db: &mut SqliteConnection, project: &str, id: i64) -> Result<Brief, CliError> {
+    ensure_scope_cleanup(db, project, id).await?;
     let doc: String = sqlx::query_scalar("SELECT brief FROM ready_tasks WHERE project=? AND id=?")
         .bind(project)
         .bind(id)
@@ -683,7 +714,7 @@ pub(super) async fn transition(
             )
             .await?;
         }
-        "finished" | "interrupted" => {
+        "finished" | "interrupted" | "cleaned-up" if job.cleanup_pending.is_empty() => {
             let review = job.status == Status::ReadyForReview;
             let result = sqlx::query(
                 "UPDATE tasks SET status=?, job_id=?, owner=NULL,expires_at=NULL,lease_seconds=NULL
