@@ -186,8 +186,8 @@ mod tests {
             effort: None,
             prompt,
             private_prompt: false,
-            cwd: Path::new("/work/repo"),
-            scratch: Path::new("/tmp/scratch"),
+            cwd: Path::new("repo"),
+            scratch: Path::new("scratch"),
             in_git: true,
         }
     }
@@ -206,10 +206,12 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn private_prompts_use_stdin_with_exact_read_only_arguments() {
+        let result = Path::new("scratch").join("last-message.txt");
+        let codex = format!("exec -s read-only -C repo -o {} -", result.display());
         for (agent, expected) in [
-            (AgentId::Grok, "--cwd /work/repo --output-format plain --sandbox read-only --always-approve --prompt-file /dev/stdin"),
+            (AgentId::Grok, "--cwd repo --output-format plain --sandbox read-only --always-approve --prompt-file /dev/stdin"),
             (AgentId::Claude, "-p --output-format text --permission-mode plan"),
-            (AgentId::Codex, "exec -s read-only -C /work/repo -o /tmp/scratch/last-message.txt -"),
+            (AgentId::Codex, codex.as_str()),
         ] {
             let inv = build(&RunSpec {private_prompt: true, ..spec(agent, Permission::ReadOnly, "private")}).unwrap();
             assert_eq!(inv.args, expected.split_whitespace().collect::<Vec<_>>());
@@ -250,6 +252,7 @@ mod tests {
         let mut s = spec(AgentId::Codex, Permission::WorkspaceWrite, "do the thing");
         s.model = Some("gpt-6.3-astra");
         s.effort = Some("high");
+        let result = s.scratch.join("last-message.txt");
         let inv = build(&s).unwrap();
         assert_eq!(inv.program, "codex");
         assert_eq!(
@@ -263,17 +266,14 @@ mod tests {
                 "-s",
                 "workspace-write",
                 "-C",
-                "/work/repo",
+                "repo",
                 "-o",
-                "/tmp/scratch/last-message.txt",
+                result.to_str().unwrap(),
                 "-",
             ]
         );
         assert_eq!(inv.stdin.as_deref(), Some("do the thing"));
-        assert_eq!(
-            inv.result_file.as_deref(),
-            Some(Path::new("/tmp/scratch/last-message.txt"))
-        );
+        assert_eq!(inv.result_file, Some(result));
         assert!(has_seq(
             &args(AgentId::Codex, Permission::ReadOnly),
             &["-s", "read-only"]
@@ -295,7 +295,7 @@ mod tests {
             &ro,
             &["--sandbox", "read-only", "--always-approve"]
         ));
-        assert!(has_seq(&ro, &["--cwd", "/work/repo"]));
+        assert!(has_seq(&ro, &["--cwd", "repo"]));
         assert!(has_seq(&ro, &["-p", "do the thing"]));
         assert!(has_seq(
             &args(AgentId::Grok, Permission::WorkspaceWrite),
@@ -363,11 +363,14 @@ mod tests {
             let in_file = inv.files.iter().any(|(_, body)| body == &big);
             assert!(on_stdin || in_file, "{agent} lost the prompt");
         }
-        let grok = build(&spec(AgentId::Grok, Permission::ReadOnly, &big)).unwrap();
+        let s = spec(AgentId::Grok, Permission::ReadOnly, &big);
+        let prompt = s.scratch.join("prompt.md");
+        let grok = build(&s).unwrap();
         assert!(has_seq(
             &grok.args,
-            &["--prompt-file", "/tmp/scratch/prompt.md"]
+            &["--prompt-file", prompt.to_str().unwrap()]
         ));
+        assert_eq!(grok.files, [(prompt, big)]);
     }
 
     #[test]

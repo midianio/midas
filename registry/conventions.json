@@ -61,7 +61,7 @@
     { "id": "CLI-0001", "title": "Agent-runnable: non-interactive by default; every prompt has a flag path.", "layer": "cli", "stack": "rust", "tier": "review", "escape": "hard", "doc": "cli/conventions.md" },
     { "id": "CLI-0002", "title": "Dual output: --json with a stable, documented schema on every data-returning command.", "layer": "cli", "stack": "rust", "tier": "review", "escape": "hard", "doc": "cli/conventions.md" },
     { "id": "CLI-0003", "title": "stdout = data, stderr = logs/progress/prompts.", "layer": "cli", "stack": "rust", "tier": "review", "escape": "hard", "doc": "cli/conventions.md" },
-    { "id": "CLI-0004", "title": "Typed, documented exit codes (0/1/2/3/4).", "layer": "cli", "stack": "rust", "tier": "review", "escape": "hard", "doc": "cli/conventions.md" },
+    { "id": "CLI-0004", "title": "Typed, documented exit codes (0/1/2/3/4/130).", "layer": "cli", "stack": "rust", "tier": "review", "escape": "hard", "doc": "cli/conventions.md" },
     { "id": "CLI-0005", "title": "Built on one internal CLI contract kernel (clap derive); not re-implemented per command.", "layer": "cli", "stack": "rust", "tier": "review", "escape": "hard", "doc": "cli/conventions.md" },
     { "id": "CLI-0006", "title": "Project config read through the shared loader from midas.toml; no secrets in argv.", "layer": "cli", "stack": "rust", "tier": "review", "escape": "ledgered", "doc": "cli/conventions.md" },
     { "id": "CLI-0007", "title": "Single static binary (musl/rustls); the binary embeds its standard version.", "layer": "cli", "stack": "rust", "tier": "review", "escape": "advisory", "doc": "cli/conventions.md" },

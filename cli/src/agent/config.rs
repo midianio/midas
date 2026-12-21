@@ -1009,7 +1009,7 @@ memory_max = "6G"
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("claude.json"), "{}").unwrap();
         let d = detect(
-            |name| (name == "claude" || name == "codex").then(|| PathBuf::from("/bin").join(name)),
+            |name| (name == "claude" || name == "codex").then(|| PathBuf::from("bin").join(name)),
             Some(dir.path().to_path_buf()),
             Some("MemTotal:       32010240 kB\nMemFree:         9000000 kB\n"),
         );
@@ -1034,7 +1034,7 @@ memory_max = "6G"
     #[test]
     fn missing_local_file_warns_and_uses_detected_defaults() {
         let d = detect(
-            |name| (name == "codex").then(|| PathBuf::from("/bin/codex")),
+            |name| (name == "codex").then(|| PathBuf::from("bin").join(name)),
             None,
             Some("MemTotal: 16777216 kB\n"),
         );
@@ -1070,7 +1070,7 @@ memory_max = "6G"
             "[agents.claude]\npremium = false\n[agents.codex]\nenabled = false\nreserve = 0.25\n[agents.grok]\npremium = true\n[resources]\nmemory_max = \"6G\"\n",
         )
         .unwrap();
-        let d = detect(|n| Some(PathBuf::from("/bin").join(n)), None, None);
+        let d = detect(|n| Some(PathBuf::from("bin").join(n)), None, None);
         let mut shared = shared_default();
         shared.config.resources.memory_max = Some("8G".into());
         let s = Settings::resolve(

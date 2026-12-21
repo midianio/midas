@@ -10,7 +10,8 @@
 //! - **CLI-0002** dual output — [`Output::data`] serializes `--json` or renders human text.
 //! - **CLI-0003** stdout = data, stderr = logs — [`Output`] is the only writer; data goes to stdout,
 //!   every progress/warn/step line to stderr.
-//! - **CLI-0004** typed exit codes — [`CliError`] maps to `0/1/2/3/4` via [`exit::finish`].
+//! - **CLI-0004** typed exit codes — [`exit::finish`] maps success to `0` and [`CliError`] to
+//!   `1/2/3/4/130`.
 //! - **CLI-0005** one CLI, one kernel — every command is built on this module, so the contract is
 //!   enforced once, centrally.
 //!

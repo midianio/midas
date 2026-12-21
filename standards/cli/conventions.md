@@ -41,6 +41,7 @@ first commandment, four parts, all `hard`:
   | `2` | **expected negative result** (drift found, check failed, "no") — a *clean* non-zero |
   | `3` | usage error (bad args, would-prompt-but-no-TTY) |
   | `4` | advisory finding (non-blocking; e.g. semantic concerns) |
+  | `130` | interrupted (e.g. Ctrl-C while supervising a child process) |
 
   A script/agent branches on the code; `2` means "ran fine, answer is no/dirty" and is distinct from
   `1` "the tool broke". (Mirrors the backend parity harness's exit-code discipline.)

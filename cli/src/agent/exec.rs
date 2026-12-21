@@ -1075,7 +1075,7 @@ mod tests {
             attempts: &attempts,
             permission,
             prompt: "do it",
-            cwd: Path::new("/work"),
+            cwd: Path::new("work"),
             in_git: true,
             fallback: true,
             timeout: Duration::from_secs(5),

@@ -53,7 +53,7 @@ agent-runnable contract is enforced once, centrally, not re-implemented per comm
 | `midas agent council [question]` | `--lenses`, `--skill`, `--stdin`, `--synthesizer`, `--no-synthesis`, `--dry-run` | [council report](#read-only-councils-and-reviews) | 0 / 1 / 2 / 3 / 130 | **built** |
 | `midas agent review` | `--base`, `--focus`, `--dry-run` | same report with `review{base, base_sha, head_sha, dirty}` | 0 / 1 / 2 / 3 / 130 | **built** |
 | `midas agent explain -p <prompt>` | same routing flags | `{selected, model, fallback_order, classification, ranking[], outcome_project, command, policy_source}` | 0 / 2 / 3 | **shipped** (launches nothing) |
-| `midas agent status` | `--refresh` | `{agents[]{installed, enabled, plan, windows[], stale…}}` | 0 / 3 | **shipped** |
+| `midas agent status` | `--refresh` | `{agents[]{installed, enabled, plan, windows[], stale…}}` | 0 / 1 / 3 / 130 | **shipped** (130 on interrupted refresh) |
 | `midas agent config check` | — | `{ok, errors[], warnings[], shared, local, detection, agents, effective}` | 0 / 2 | **shipped** (fail-closed validation of `midas.toml [agents]` and `midas.local.toml`) |
 | `midas budget` | `--json` | [plans and windows](#subscription-budget-and-backfill) | 0 / 1 / 2 / 3 | **built** |
 | `midas job queue <verb>` | add · list · remove · run-due | [queue entries, deferral or job](#subscription-budget-and-backfill) | 0 / 1 / 2 / 3 / 130 | **built** |
@@ -66,9 +66,11 @@ agent-runnable contract is enforced once, centrally, not re-implemented per comm
 | `midas upgrade` | `--to <ver>`, `--dry-run` | applied codemods + residuals | 0 / 1 | deferred |
 
 Exit codes per `CLI-0004`: `0` ok · `1` tool error · `2` expected-negative (drift/dirty/no) · `3`
-usage · `4` advisory. `4` stays in the shared taxonomy for CLIs that have an in-process advisory arm,
-but **`midas check` never emits it** — it's mechanical-only (`0`/`2`/`3`, `1` on tool error) and owns
-the CI gate at exit `2`. The semantic / review-tier arm is **delegated to an external review agent,
+usage · `4` advisory · `130` interrupted. An interrupted child of `midas agent run` has
+`exit_code: 130` in the report. The command itself exits `2` when the final attempt fails.
+
+**`midas check` is mechanical-only** (`0`/`2`/`3`, `1` on tool error) and owns the CI gate at
+exit `2`. The semantic / review-tier arm is **delegated to an external review agent,
 out-of-process**, so it can't block the gate; `[check] semantic_strict` is surfaced in `--json` for
 that agent / CI to escalate on its own.
 
@@ -736,18 +738,17 @@ OPS-0012), and `managed-block` (the version-stamped agent-doc block, AGT-0001) a
 the registry (BE-0014/FE-0006/OPS-0003) but deferred — the engine reports it `skipped`;
 `provenance-drift` and `clippy` exist in the engine's vocabulary but no entry uses them yet (clippy
 runs directly in CI via `[lints]`). A rule is `check`-tier **only if it carries a real spec**.
-**Semantic** (`tier: review`): delegated to the **external review agent** (not run by `midas`),
+**Semantic** (`tier: review`): delegated to the **external review agent** (never run by `midas check`),
 prompt in `standards/review-agent-prompt.md`.
 
 ## Semantic pass — delegated, not embedded
 
-`midas` ships **no agent and no adapter.** The semantic (`review`-tier) pass is **inverted** from the
-earlier design: the agent platform is the host, `midas` is a tool it invokes. Whatever review agent
-the team already runs — Cursor, Claude, CodeRabbit, Copilot:
+The CLI adapters used by `midas agent` are separate from the mechanical gate. For the semantic
+(`review`-tier) pass, the team's review agent (Cursor, Claude, CodeRabbit, Copilot) acts as host.
 
-- **reads `standards/`** for the `review`-tier convention text (each entry's `doc` points at it;
-  the turnkey prompt is `standards/review-agent-prompt.md`),
-- **calls `midas check --json`** for the mechanical baseline + the deviation ledger, then combs the
+- It **reads `standards/`** for the `review`-tier convention text (each entry's `doc` points at it;
+  the turnkey prompt is `standards/review-agent-prompt.md`).
+- It **calls `midas check --json`** for the mechanical baseline + the deviation ledger, then combs the
   diff itself.
 
 `midas check`'s `--json` reports only a **delegated count** in its `semantic` block
@@ -805,5 +806,5 @@ runs `codemods/<from>-<to>/`.
    factory becomes real"). The stable convention IDs + the `midas.toml` version pin are the cheap
    anchors kept meanwhile.
 8. **Semantic pass** — runs out-of-process via the team's review agent (consumes `midas check --json`
-   + reads `standards/`, prompt in `standards/review-agent-prompt.md`); **no in-binary adapter**.
+   + reads `standards/`, prompt in `standards/review-agent-prompt.md`).
    ⏸ no midas work beyond the `--json` contract.

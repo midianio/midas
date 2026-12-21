@@ -8,7 +8,7 @@ pub type CliResult = Result<(), CliError>;
 /// code: `2` means "ran fine, the answer is no/dirty/drift" — distinct from `1` "the tool broke".
 #[derive(Debug)]
 pub enum CliError {
-    /// User interrupted supervised children.
+    /// User interrupted supervised children. **Exit 130.**
     Interrupted,
     /// Internal / tool failure (a bug, an IO error). **Exit 1.**
     Tool(anyhow::Error),

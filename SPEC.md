@@ -147,6 +147,11 @@ CLI standard, [`standards/cli/`](./standards/cli/)).
 | `midas dev [names…] [--no-watch] [--kill-ports] [--pin] [--idle-seconds N] [--job ID]` | Idle previews stop after 30 minutes by default. `dev pin` and `dev unpin` control live previews. Job handoff stops attached previews. Run `[dev].processes` concurrently with prefixed streaming output + one teardown on Ctrl-C, SIGTERM or SIGHUP (each process leads its own group, so closing the terminal does not orphan children). A process with `watch` paths is restarted (debounced, whole tree) when they change — the reload loop for `cargo run`; Vite/Bun reload themselves. Declared `port`s (and the tunnel's) are preflighted before anything spawns, as are leftover listeners whose cwd or executable lives under this project — so an orphaned `cargo run` child is found even when the process omitted `port`. A busy port fails the run naming its holder (`--kill-ports` can request release from a live midas preview here), rather than a mid-startup `AddrInUse` panic or a dev server silently hopping ports. When `[dev].tunnel`, raises the pscale tunnel (reusing `[flow]` + the paired branch) first, then applies pending migrations (`[dev].migrate`, on by default). Replaces `turbo run dev` + the tunnel sidecar. Each git worktree is an instance: a linked worktree's slot shifts every declared port and the tunnel's by `10 × slot`, each process gets `PORT` plus the rendered `[dev].env` templates, and with `[dev].proxy` the instance is served at `<name>.<project>.localhost`. | **shipped** |
 | `midas proxy [--port]` | The machine-wide `.localhost` front door: forwards each connection by `Host` to the port a running `midas dev` registered (in `~/.midas/routes.json`), WebSockets included. Loopback clients only. Started on demand by `midas dev`; listens on 80 (`MIDAS_PROXY_PORT` overrides). | **shipped** |
 | `midas migrate [apply\|status]` | Apply the forward-only `db/migrations/` to the **local tunnel only** (OPS-0009 guard: refuses non-local targets), or report applied/pending. Checksum-ledgered; also run automatically by `midas dev`. | **shipped** |
+| `midas agent run·explain·status·config check` | Route a headless prompt to an installed CLI (claude · codex · grok · agy) by task fit and quota, explain the choice without launching, inspect usage (`--refresh` runs collectors), or validate shared and local settings. | **built** |
+| `midas agent council·review` | Run a read-only panel with optional synthesis or ask one independent reviewer to inspect `<base>...HEAD`. Both support `--dry-run`. | **built** |
+| `midas budget` | Show cached subscription windows, reset times, reserves and available headroom after in-flight and pending job estimates. | **built** |
+| `midas job <verb>` | Run, inspect and resume local jobs with verification and human review. `job queue run-due` starts at most one queued job when the machine is idle and quota permits. | **built** |
+| `midas task <verb>` · `midas context <id>` · `midas stats` | Track local tasks, dependencies and claims, preview a bounded brief, or inspect project outcomes and costs. | **built** |
 | `midas setup` / `midas teardown` | Bootstrap / tear down local dev (deps, pscale proxy, env, hooks). | later |
 | `midas gen types` | Regenerate the TS client from the backend OpenAPI. | later |
 | `midas upgrade [--to <ver>]` | Move to a newer standard version; run codemods; report residuals. | deferred |
@@ -343,7 +348,8 @@ SEMANTIC    (review-tier · delegated out-of-process — count only)
 The earlier design had `midas` embed an agent adapter and *drive* the semantic pass. That is
 **inverted**: the agent platform is the **host**, `midas` is a **tool** it invokes (`midas check
 --json`) plus **docs** it reads (`standards/`). Whatever review agent the team already runs — Cursor,
-Claude, CodeRabbit, Copilot — combs the diff itself; the binary ships **no agent and no adapter.**
+Claude, CodeRabbit, Copilot — combs the diff itself. The CLI adapters behind `midas agent` run
+external tools on explicit request. `midas check` never invokes them.
 Why: combing a PR for high-value review points is a **fast-commoditizing** capability, so we
 **buy/wrap it, not build it.** The defensible, build-it-ourselves core is the other half — the
 deterministic, convention-specific mechanical checks plus conformant-by-construction scaffolding.
@@ -362,10 +368,9 @@ gate** — only mechanical drift does. `midas check` emits `0/1/2/3`:
 | `2` | **mechanical drift** | **fail (blocks)** |
 | `3` | usage error | fail |
 
-Exit `4` (advisory) stays in the shared CLI exit-code taxonomy (`standards/cli/conventions.md`) for
-tools that *do* have an in-process advisory arm — but `midas check` never emits it. `[check]
-semantic_strict` is surfaced in `--json` for the external review agent / CI to escalate its own
-findings to blocking; `midas check` itself stays mechanical.
+The shared CLI exit-code table (`standards/cli/conventions.md`, CLI-0004) also defines `4` (advisory)
+and `130` (interrupted). Neither applies to `midas check`. Its `--json` surfaces `[check] semantic_strict`
+so the external review agent or CI can escalate its own findings.
 
 ### Agent-playbook delivery
 
@@ -409,7 +414,7 @@ pass them.
 | **1 · Observe** | `midas check` (read-only) against **both midian and prayer**; `midas.toml` in each, pinning 0.1. No enforcement. | `check` runs clean (or every failure ledgered) on both — the disagreements are the signal. |
 | **2 · Scaffold + CLI** | Build `midas` in Rust: `midas flow` (ported midflow), mechanical `midas check`, `midas sync`, `midas doctor`, `midas touch` (`state`/`migration`/`component`/`module`), and `midas touch project` (profile-based project init, which lays down runnable `rust-service` + `svelte-app` skeletons) **shipped** on the internal `core` contract kernel. | Human + agent scaffold a piece via the identical command. |
 | **3 · Share** | Every shared seam **vendored-with-provenance**, drift-flagged; a seam graduates from a vendored copy to a real `packages/` package only on evidence (stable across both consumers). | A vendored-seam divergence is flagged in both consumers; the first seam graduates. |
-| **4 · Reconcile** *(deferred)* | `midas upgrade` + codemods; the external review agent wired against `midas check --json` (no in-binary adapter). | A version bump carries both projects forward with one command. |
+| **4 · Reconcile** *(deferred)* | `midas upgrade` + codemods; the external review agent wired against `midas check --json`. | A version bump carries both projects forward with one command. |
 | **5 · Prayer ports** | prayer re-runs `playbooks/go-to-rust.md` → its backend conforms to `backend/`. | The migration playbook is validated by a second run; the backend standard has two conformant consumers. |
 
 ---

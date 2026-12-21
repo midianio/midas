@@ -16,7 +16,7 @@ midas/
 ├── Cargo.toml                 workspace (one member: cli)
 ├── cli/                       the one-stop `midas` binary
 │   ├── build.rs               embeds registry/conventions.json + stamps version
-│   └── src/{main, manifest, registry, core/*, flow/*, cmd/*, checks/*}
+│   └── src/{main, manifest, registry, core/*, flow/*, agent/*, cmd/*, checks/*}
 │       └── core/              agent-runnable contract kernel (CLI-0001..0005 by construction)
 ├── registry/conventions.json  machine-readable catalog (mirror of standards/README.md)
 ├── packages/                  graduated shared seams (empty until a seam earns it)
@@ -30,7 +30,7 @@ Legend: ✅ done · 🚧 in progress · ⬜ todo · ⏸ deferred
 ### Core kernel — `cli/src/core/` ✅ (compiles, clippy-clean)
 - ✅ `global.rs` GlobalArgs (`--json/--yes/--quiet/--verbose/--no-color`)
 - ✅ `output.rs` Output writer (data→stdout, logs/progress→stderr, `--json`)
-- ✅ `exit.rs` CliError → exit codes 0/1/2/3/4
+- ✅ `exit.rs` command result → exit codes 0/1/2/3/4/130 (interrupted)
 - ✅ `confirm.rs` + `prompt.rs` TTY-gated (non-TTY + no flag → exit 3)
 - ✅ `config.rs` find-up + typed toml loader
 - ✅ `style.rs` minimal ANSI (no dep)
@@ -111,7 +111,7 @@ Legend: ✅ done · 🚧 in progress · ⬜ todo · ⏸ deferred
      reviewer (AGT-0006): consumes `midas check --json` + `standards/`, outputs findings keyed to IDs,
      precision-over-coverage, advisory-not-blocking.
 
-### Agents — `midas agent` (air folded in) 🚧 Phases 1–2 ✅
+### Agents — `midas agent` and local jobs ✅ [Phases 1–7](docs/plans/plan.cli.agents.md)
 - ✅ `cli/src/agent/{config,quota,classify,route,adapter,exec}.rs` + `cmd/agent.rs`:
      `agent run · explain · status · config check` (all `--json`).
 - ✅ Config split: committed `midas.toml [agents]` (policy, read from the base branch) + git-ignored
@@ -122,8 +122,12 @@ Legend: ✅ done · 🚧 in progress · ⬜ todo · ⏸ deferred
      fan-out, built-in and project skills, optional synthesis and private reports outside the checkout.
      Fake CLI tests in `cli/tests/agent_cli/council.rs` cover dry runs, admission, parallel execution,
      tree changes, timeout cleanup, partial failure, review scope and skill precedence.
-- ⬜ Phases 3–7 (jobs + SQLite store, systemd resources, budget, tasks/claims, context):
-     planned in `docs/plans/plan.cli.agents.md`.
+- ✅ `midas job` persists attempts, verification, reviews and human decisions in SQLite.
+     Active work uses systemd user scopes where available, with a process-group fallback.
+- ✅ `midas budget` shows cached plan windows, reserves and headroom after job estimates.
+     `agent status --refresh` runs collectors. `job queue run-due` checks quota and machine load.
+- ✅ `midas task` tracks dependencies and claims. `midas context` builds bounded briefs.
+     `midas stats` reports project outcomes and costs.
 
 ### Shipped & verified
 - ✅ installed on PATH: `~/.cargo/bin/midas` (v0.1.0) — `midas <cmd>` works globally
@@ -133,7 +137,7 @@ Legend: ✅ done · 🚧 in progress · ⬜ todo · ⏸ deferred
 - ✅ docs reconciled: SPEC/README/cli-README match built reality (inverted reviewer, mechanical-only
      gate exit 0/1/2/3, vendor-with-provenance default, upgrade/codemods deferred)
 
-### Surface: dev · flow · migrate · agent · check (--changed) · drift · sync · explain · conventions · deviate · touch (project + pieces, templates) · adopt · doctor (--fix) · completions. Both code templates built + verified.
+### Surface: dev · flow · migrate · agent · budget · job · task · context · stats · check (--changed) · drift · sync · explain · conventions · deviate · touch (project + pieces, templates) · adopt · doctor (--fix) · completions. Both code templates built + verified.
 Remaining work needs a decision or touches another repo:
 - **Template depth** — the `rust-service` + `svelte-app` starters are deliberately minimal. Growing
   them (sqlx + offline cache BE-0018, utoipa OpenAPI BE-0014, Clerk auth/billing STK-0005) needs
